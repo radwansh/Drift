@@ -1,14 +1,34 @@
 # Sample payroll files
 
-Everything here is a synthetic, anonymised upload fixture. Three sets, for three
-different jobs.
+Everything here is a synthetic, anonymised upload fixture. Every name, figure
+and date is invented, and no file carries a tax file number, a social security
+number, a bank detail or an email address outside `.test`.
 
 | Path | What it is | Use it for |
 |---|---|---|
 | `payroll_june_2026.csv`, `payroll_july_2026.csv` | Two hand-written monthly registers, ~20 people | The comparison pipeline: upload June, then July, then run a comparison |
 | `2025/` | Twelve generated monthly registers, ~150 people — see `2025/README.md` | The annual dashboard: a full year with growth, a restructuring, a merit review and bonuses |
 | `employee-file/` | Three small generated registers | The Employee File's two upload-path traps. Documented below |
-| `au/` | Six hand-written fortnightly registers, 8 people — see `au/README.md` | Australian column vocabulary and the Payday Super check. **Clarivo refuses all six today, and the files are correct** — see `docs/AU_PAYROLL_SPEC.md` |
+| `au/` | Six hand-written fortnightly registers, 8 people — see `au/README.md` | Australian column vocabulary and the Payday Super check, across three payroll systems. All six are accepted today — see `docs/AU_PAYROLL_SPEC.md` |
+| `au-construction-fy2027/` | Twelve monthly registers, 44–50 people, Xero headings — see its `README.md` and `ANSWER_KEY.md` | **A whole Australian fiscal year with seven mistakes planted in it.** What `apps/web/test/review-au-us.test.ts` runs end to end: every upload check, ingest, comparison and the annual summary |
+
+### `au-construction-fy2027/` — a year with known answers
+
+A fictional Brisbane builder, July 2026 to June 2027, monthly, AUD. Seven
+mistakes are planted and `ANSWER_KEY.md` names each one, who it affects, what
+it costs and where Clarivo is meant to catch it — three super errors worth
+AUD 11,312.46 together, a mistyped hourly rate, a salary paid twice, a negative
+net, and an employee ID reissued to a new hire.
+
+`corrected/payroll_2027_04_april_corrected.csv` is payroll's fix for the
+negative net. Ingest **that** one; the original April file is there so the gate
+can be shown refusing it, which is what `review-au-us.test.ts` does.
+
+**The matching US year is not here yet.** The review this fixture came from also
+describes `us-biweekly-2025-2026/` — 48 bi-weekly registers with Gusto/ADP
+headings, and its own answer key — which most of the US findings can only be
+pinned against. That pack has not been supplied. Do not write stand-in files
+for it: fixtures built to match the expected answers would prove nothing.
 
 ## A warning about the 2026 pair
 

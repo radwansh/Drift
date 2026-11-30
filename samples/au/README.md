@@ -216,14 +216,22 @@ below is produced by the current code on the current files, not estimated.
 | `employment_hero_…10-18` | 14 — every row, on both identities | **0.00** | 50.00 of 2,781.97 |
 | `employment_hero_…11-01` | 14 | **0.00** | 50.00 of 2,519.52 |
 
-**The upload gate refuses all six.** That is not a defect in the fixtures. The
-files are arithmetically correct — the verification above proves it — and the
-product cannot read them. This is the opposite of `samples/payroll_july_2026.csv`,
-which is wrong on purpose so the gate can catch it. Here the gate is catching
-Clarivo.
+**The upload gate accepted all six once the Australian vocabulary landed, and
+that is where this stands today.** Each of the six goes through
+`payrollPeriods.checkData` as an AUD company with no category answers and comes
+back `valid`, with no row errors and no open questions. `au-payroll.test.ts`
+pins the Xero fortnight end to end — through the gate, into the database, with
+every control total ticking — and `apps/web/test/review-au-us.test.ts` does the
+same for a full twelve-month Australian year.
 
-The individual misreadings, each reproducible with
-`classifyComponent(header)`:
+Nothing on these six files is open.
+
+**The table below is the record of what was wrong, not of what is wrong.** It
+is kept because the headings are the evidence for the rules in
+`docs/AU_PAYROLL_SPEC.md`, and because a future change to `classifyComponent`
+that reverted one of them would be hard to recognise without it. Every row in
+it has since been fixed; if you are reading it to find out today's behaviour,
+run `classifyComponent(header)` instead.
 
 | Heading | Clarivo today | Should be | Cost |
 |---|---|---|---|
