@@ -34,7 +34,21 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ received: true });
     }
 
-    console.log("zoho-webhook: received Pre-Qualified for email:", email, "leadId:", leadId);
+    /**
+     * **The lead's email address does not go in the log.** This handler used
+     * to print it here and again below, and Vercel's logs are retained,
+     * searchable and readable by anyone with project access — which is a wider
+     * audience than the people who may see a prospect's contact details. The
+     * Zoho lead id identifies the same record and is not personal data, so it
+     * is what gets logged; `hasEmail` is enough to debug the lookup below,
+     * which matches on email first and falls back to the lead id.
+     */
+    console.log(
+      "zoho-webhook: received Pre-Qualified, leadId:",
+      leadId ?? "(none)",
+      "hasEmail:",
+      Boolean(email),
+    );
 
     const db = requireDb();
 
@@ -56,7 +70,17 @@ export async function POST(req: NextRequest) {
     const trialLink = `${process.env.NEXT_PUBLIC_APP_URL ?? "http://localhost:3000"}/signup?trial=${request.id}`;
     const expiresAt = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000);
 
-    console.log("zoho-webhook: sending email to", request.email, "with link", trialLink);
+    /**
+     * **The trial link is a credential, so it never reaches the log.**
+     * `/signup?trial=<request.id>` is the whole of the authorisation: anyone
+     * holding that URL can claim the trial as this lead. Printing it put a
+     * working bearer token into a log store, where it outlives the email and
+     * is readable by more people than the inbox it was sent to.
+     *
+     * The request id alone is enough to trace a delivery, and it is already
+     * the thing the row is keyed on.
+     */
+    console.log("zoho-webhook: sending trial email for request", request.id);
 
     const { sendTrialApprovedEmail } = await import("@/lib/resend");
     await sendTrialApprovedEmail({
@@ -67,7 +91,8 @@ export async function POST(req: NextRequest) {
 
     console.log("zoho-webhook: email sent, updating DB...");
 
-    await db.update(trialRequests)
+    await db
+      .update(trialRequests)
       .set({
         status: "approved",
         trialLink,
