@@ -31,6 +31,15 @@ function makeSummary(overrides: Partial<AggregatedSummary> = {}): AggregatedSumm
     employeesAffected: { total: 100, increased: 30, decreased: 10, unchanged: 60 },
     newEmployees: 3,
     departedEmployees: 2,
+    /**
+     * Null, not 0: this fixture maps no hire or termination dates, and the
+     * by-date counts mean "no row in either register carried the date". A 0
+     * would be a claim that nobody joined or left, which is the mistake the
+     * nullable type exists to prevent.
+     */
+    joinedByDate: null,
+    leftByDate: null,
+    lifeEvents: { leaving: 0, firstFullPeriod: 0, idReused: 0 },
     largestIncrease: { employeeName: "Alice Smith", department: "Engineering", amount: 2500 },
     largestDecrease: { employeeName: "Bob Jones", department: "Sales", amount: -1800 },
     averageChange: { absolute: 150, percentage: 2.1 },
