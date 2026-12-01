@@ -22,6 +22,7 @@ import {
   type PeriodType,
   type ComponentAggregate,
   type DepartmentTotalsInput,
+  type EmploymentRowInput,
   fiscalYearInterval,
   fiscalYearOf,
   resolveFiscalStartMonth,
@@ -29,7 +30,14 @@ import {
 import { generateAnnualInsights, DEFAULT_MODEL, isAiAvailable, type AnnualInsightPayload } from "@saas/ai";
 import { memberProcedure, editorProcedure, payDetailProcedure, router, type MemberContext } from "../trpc";
 import { mergeCompanySettings } from "../company-settings";
-import { parseRows, Numeric, IntLike, toIsoDate, toIsoTimestamp } from "../parse-rows";
+import {
+  parseRows,
+  Numeric,
+  IntLike,
+  toIsoDate,
+  toIsoDateOrNull,
+  toIsoTimestamp,
+} from "../parse-rows";
 import { CategoryEnum } from "../categories";
 import { buildAnnualWorkbook, annualWorkbookSheets } from "../export/annual-workbook";
 import { limitInsightGeneration } from "../rate-limit";
@@ -60,7 +68,7 @@ const CurrencyCodeSchema = z
 // `server/parse-rows.ts`: the Employee File's queries need all four, and a
 // second copy is a second thing to keep in step with the alias-and-parse rule.
 // Re-exported here so nothing that reached for them through this module breaks.
-export { Numeric, IntLike, toIsoDate, toIsoTimestamp };
+export { Numeric, IntLike, toIsoDate, toIsoDateOrNull, toIsoTimestamp };
 
 const PeriodRowSchema = z.object({
   id: z.string(),
@@ -86,7 +94,31 @@ const ComponentRowSchema = z.object({
   posRows: IntLike,
 });
 
+/**
+ * One employee in one period, with the two dates the employment definitions
+ * need (PR 6.1).
+ *
+ * `hireDate` and `terminationDate` ride on the query that already selected the
+ * roster, so `getSummary` still costs **two** batched round trips —
+ * `test/annual-router.test.ts` asserts that exactly, not `<=`.
+ */
 const EmployeeRowSchema = z.object({
+  id: z.string(),
+  employeeExternalId: z.string(),
+  employeeName: z.string().nullable(),
+  hireDate: z.union([z.string(), z.date()]).nullable().transform(toIsoDateOrNull),
+  terminationDate: z.union([z.string(), z.date()]).nullable().transform(toIsoDateOrNull),
+  gross: Numeric,
+});
+
+/**
+ * The prior year's closing roster: ids only.
+ *
+ * Kept separate from `EmployeeRowSchema` because that query selects one period's
+ * worth of ids and nothing else — adding the dates and the gross to it would
+ * widen a query whose only consumer is the no-hire-date joiner fallback.
+ */
+const RosterRowSchema = z.object({
   id: z.string(),
   employeeExternalId: z.string(),
 });
@@ -148,7 +180,12 @@ function validPeriodsCte(
     snaps AS (
       SELECT DISTINCT ON (payroll_period_id, employee_external_id)
              id, payroll_period_id, employee_external_id, employee_name, department,
-             gross_salary, net_salary, components, created_at
+             gross_salary, net_salary, components, created_at,
+             -- Two date columns, for the one definition of employed and paid
+             -- (PR 6.1). Named explicitly rather than reinstating SELECT *,
+             -- which dragged the whole components JSON through both CTEs on
+             -- every query that did not need it (finding B6).
+             hire_date, termination_date
       FROM employee_snapshots
       WHERE payroll_period_id IN (SELECT id FROM valid_periods)
       ORDER BY payroll_period_id, employee_external_id, created_at DESC
@@ -226,9 +263,22 @@ function yearQueries(ctx: MemberContext, opts: { companyId: string; periodType: 
       UNION ALL
       SELECT id, key, total, neg_rows AS "negRows", pos_rows AS "posRows" FROM live
     `),
+    /**
+     * The roster, with the two employment dates and the row's own gross.
+     *
+     * The dates ride on the query that already read the roster rather than
+     * arriving in one of their own, so the page still costs **two** batched
+     * round trips. Every column is aliased and the result is parsed with
+     * `EmployeeRowSchema`; nothing here is cast.
+     */
     employees: ctx.db.execute(sql`
       WITH ${cte}
-      SELECT p.id, r.employee_external_id AS "employeeExternalId"
+      SELECT p.id,
+             r.employee_external_id AS "employeeExternalId",
+             r.employee_name        AS "employeeName",
+             r.hire_date            AS "hireDate",
+             r.termination_date     AS "terminationDate",
+             COALESCE(r.gross_salary, 0)::numeric AS gross
       FROM valid_periods p
       LEFT JOIN snaps r ON r.payroll_period_id = p.id
       WHERE r.id IS NOT NULL
@@ -294,10 +344,21 @@ function assemblePeriods(
   }
 
   const employeeIdsByPeriod = new Map<string, string[]>();
+  const employmentRowsByPeriod = new Map<string, EmploymentRowInput[]>();
   for (const r of employeeRows) {
     const list = employeeIdsByPeriod.get(r.id) ?? [];
     list.push(r.employeeExternalId);
     employeeIdsByPeriod.set(r.id, list);
+
+    const rows = employmentRowsByPeriod.get(r.id) ?? [];
+    rows.push({
+      employeeExternalId: r.employeeExternalId,
+      employeeName: r.employeeName,
+      hireDate: r.hireDate,
+      terminationDate: r.terminationDate,
+      gross: r.gross,
+    });
+    employmentRowsByPeriod.set(r.id, rows);
   }
 
   return periodRows.map((p) => {
@@ -314,6 +375,7 @@ function assemblePeriods(
       net: hc ? hc.net : 0,
       components: componentsByPeriod.get(p.id) ?? [],
       employeeIds: employeeIdsByPeriod.get(p.id) ?? [],
+      employmentRows: employmentRowsByPeriod.get(p.id) ?? [],
     };
   });
 }
@@ -603,7 +665,7 @@ async function buildSummaryContext(ctx: MemberContext, input: SummaryInput): Pro
     [],
   );
 
-  const prevLastIds = parseRows(EmployeeRowSchema, prevLastEmployeeRes.rows, "previous roster").map(
+  const prevLastIds = parseRows(RosterRowSchema, prevLastEmployeeRes.rows, "previous roster").map(
     (r) => r.employeeExternalId,
   );
 
@@ -1158,19 +1220,70 @@ export const annualRouter = router({
       limit: z.number().int().min(1).max(500).default(100),
     }))
     .query(async ({ ctx, input }) => {
-      const cte = validPeriodsCte(ctx.companyId, input.periodType, input.currency, input.year);
+      /**
+       * **The fiscal start month, which this query used to omit** (PR 6.5).
+       *
+       * `validPeriodsCte` defaults it to January, so an Australian company on a
+       * July year had its drill-down read the *calendar* year while the dialog
+       * header above it showed the fiscal-year figure. On
+       * `samples/au-construction-fy2027` that listed 49 employees with at most
+       * six periods each and AUD 2,554,293.38 against a year of AUD
+       * 5,279,764.71 — every 2027 joiner missing, under a heading stating the
+       * full-year total.
+       *
+       * It comes off `ctx.companySettings`, which the member middleware already
+       * resolved in the same join that found the user, so reading it here costs
+       * no query.
+       *
+       * Resolved from the **currency** proxy alone, which is exactly what
+       * `buildSummaryContext` above does — so the drill-down and the summary
+       * cannot land on different years. That the jurisdiction should be read
+       * from `settings.country` instead is a separate finding (PR 5.1) and
+       * fixing it here only would reintroduce the disagreement this removes.
+       */
+      const fiscalStartMonth = resolveFiscalStartMonth(
+        (ctx.companySettings as { fiscalStartMonth?: number }).fiscalStartMonth,
+        { currencyCode: input.currency },
+      );
+
+      const cte = validPeriodsCte(
+        ctx.companyId,
+        input.periodType,
+        input.currency,
+        input.year,
+        fiscalStartMonth,
+      );
       const res = await ctx.db.execute(sql`
         WITH ${cte}
         SELECT r.employee_external_id AS "employeeExternalId",
-               MAX(r.employee_name)   AS "employeeName",
-               COALESCE(r.department, 'Unassigned') AS department,
+               -- The **latest** name and department, not MAX(), which is the
+               -- alphabetical maximum: "Zoe Adams" beat "Zoe Zhang" whichever
+               -- came last, and CLAUDE.md warns against copying annual.ts's own
+               -- MAX(employee_name) for exactly this reason.
+               (array_agg(r.employee_name ORDER BY p.period_end DESC, r.created_at DESC))[1]
+                 AS "employeeName",
+               (array_agg(COALESCE(r.department, 'Unassigned')
+                          ORDER BY p.period_end DESC, r.created_at DESC))[1]
+                 AS department,
                COUNT(*)::int          AS "periodCount",
                COALESCE(SUM(r.gross_salary), 0)::numeric AS gross,
                COALESCE(SUM(r.net_salary), 0)::numeric   AS net
         FROM valid_periods p
         JOIN snaps r ON r.payroll_period_id = p.id
-        ${input.department ? sql`WHERE COALESCE(r.department, 'Unassigned') = ${input.department}` : sql``}
-        GROUP BY r.employee_external_id, COALESCE(r.department, 'Unassigned')
+        ${
+          input.department
+            ? sql`WHERE EXISTS (
+                    SELECT 1 FROM snaps d
+                    JOIN valid_periods dp ON dp.id = d.payroll_period_id
+                    WHERE d.employee_external_id = r.employee_external_id
+                      AND COALESCE(d.department, 'Unassigned') = ${input.department}
+                  )`
+            : sql``
+        }
+        -- **Grouped by employee only.** Grouping by department as well split a
+        -- transferred employee into two rows, so one person appeared twice and
+        -- the rows no longer summed to the year.
+        GROUP BY r.employee_external_id
         ORDER BY 5 DESC
         LIMIT ${input.limit}
       `);

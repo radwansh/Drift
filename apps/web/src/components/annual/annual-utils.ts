@@ -68,6 +68,23 @@ export function formatDays(value: number | null | undefined): string {
 }
 
 /**
+ * An **average** headcount, which is a count that is not whole: the mean of
+ * each period's employed figure, so a year of 44 to 50 people averages 47.67.
+ *
+ * Two decimals rather than `formatCount`'s none, because rounding the
+ * denominator of the turnover rate to 48 makes the rate printed beside it
+ * impossible to reproduce; and not `formatMoney`, because a headcount is not
+ * money — `formatRatio`'s three decimals read as an FTE rather than a count.
+ */
+export function formatHeadcountAverage(value: number | null | undefined): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) return "—";
+  return new Intl.NumberFormat("en-US", {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  }).format(value);
+}
+
+/**
  * A ratio that is **not money** — an FTE, a headcount equivalent.
  *
  * It exists so the change log and the list stop reaching for `formatMoney` on
