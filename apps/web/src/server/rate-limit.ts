@@ -59,6 +59,48 @@ export async function limitInsightGeneration(companyId: string): Promise<RateLim
   }
 }
 
+let comparisonAiLimiter: Ratelimit | null = null;
+
+/**
+ * The ceiling on the comparison feature's model calls: the narrative, the
+ * anomaly refinement, a question and the audit summary.
+ *
+ * **Its own bucket, not the annual one.** `limitInsightGeneration` is keyed
+ * `drift:annual-insights`, and sharing it would make generating a narrative
+ * consume an annual-insight allowance — two features silently rationing each
+ * other, and a "limited to 5 per hour" message about a screen the customer was
+ * not on. Same shape, same company key, separate prefix.
+ *
+ * The whole `ai.*` router had no ceiling at all before this: every procedure
+ * was a `protectedProcedure` and `getNarrative` was a *query*, so React Query's
+ * refetch-on-mount and on-focus spent a model call each time it ran.
+ *
+ * Fails open, like the two above. A missing or unreachable limiter must not
+ * deny a feature — the editor role and `aiEnabled` are the gates that always
+ * hold.
+ */
+export async function limitComparisonAiGeneration(companyId: string): Promise<RateLimitResult> {
+  if (!isRateLimitConfigured) {
+    return { success: true, remaining: null, reset: null, enforced: false };
+  }
+  if (!comparisonAiLimiter) {
+    comparisonAiLimiter = new Ratelimit({
+      redis: new Redis({ url: url!, token: token! }),
+      limiter: Ratelimit.slidingWindow(5, "1 h"),
+      prefix: "clarivo:comparison-ai",
+      analytics: false,
+    });
+  }
+
+  try {
+    const { success, remaining, reset } = await comparisonAiLimiter.limit(companyId);
+    return { success, remaining, reset, enforced: true };
+  } catch (err) {
+    console.error("[rate-limit] Upstash unreachable, allowing comparison AI request:", err);
+    return { success: true, remaining: null, reset: null, enforced: false };
+  }
+}
+
 let earlyAccessLimiter: Ratelimit | null = null;
 
 /**
