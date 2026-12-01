@@ -4,10 +4,13 @@ import {
   checkControlTotals,
   describeBreach,
   openQuestionsFor,
+  unplacedQuestionsFor,
+  readColumnValues,
   minorUnits,
   isSnapshotField,
   CATEGORY_LABELS,
   type Category,
+  type ColumnValueReading,
   type JurisdictionCompany,
   type OpenQuestion,
   type PaydaySuperReport,
@@ -57,11 +60,30 @@ interface ValidationResult {
   /** Which control lines the admin left blank. Absence is not agreement. */
   controlTotalsMissing: ("gross" | "net")[];
   /**
-   * Step 11b: columns the classifier cannot place and nobody has answered. Each
-   * is also an error, so the import is blocked until one is chosen — the
-   * question has to be answered *before* the data carries the ambiguity.
+   * Columns nobody has answered, of both kinds (`OpenQuestion.kind`).
+   *
+   * Step 11b's `ambiguous` question is also an **error**, so the import is
+   * blocked until one is chosen — the question has to be answered *before* the
+   * data carries the ambiguity.
+   *
+   * Review 3.2's `unplaced` question is a **warning**, which is the same
+   * distinction `unplacedColumns` has always drawn: "your register does not add
+   * up" stops an upload and "Clarivo cannot read this heading" does not, or the
+   * gate would refuse the first real register from any country whose vocabulary
+   * is not in yet. What changes is that there is now a question to answer —
+   * before, such a column produced **no question at all**, was counted toward
+   * gross, and the admin was shown per-row arithmetic errors blaming their file.
    */
   openQuestions: OpenQuestion[];
+  /**
+   * Mapped component columns whose cells are text rather than numbers.
+   *
+   * `Pay Frequency` holds "Bi-weekly" and the upload writes a component as
+   * `Number(val) || 0`, so it would store 0.00 against every employee. Reported
+   * so the admin can record it as a dimension or ignore it, and excluded from
+   * the money here either way.
+   */
+  textColumns: string[];
   /**
    * The Payday Super check (`docs/AU_PAYROLL_SPEC.md` section 7), or `null`
    * when the caller did not supply the company and the period it needs.
@@ -247,9 +269,39 @@ export function validateRows(
    * `samples/2025` carries such a column deliberately.
    */
   const decimals = minorUnits(detectedCurrency ?? options.currencyCode);
+
+  /**
+   * Columns that hold text, found from the values rather than from the header.
+   *
+   * `classify.ts` knows the headings it has met (`Pay Frequency`, `FLSA
+   * Status`, a cost centre code); this catches the ones it has not, because the
+   * cells settle it and no vocabulary has to. A column with at least one
+   * non-blank cell and not one readable number is not money, and it is excluded
+   * from both identities below — summing `Number("Bi-weekly") || 0` across a
+   * register is 0.00 per head on the earnings side.
+   */
+  const componentMappings = mappings.filter(isComponentMapping);
+  /** One reading per mapped component key, summed across every file column. */
+  const readings = readComponentColumns(rows, componentMappings, decimals);
+  const textColumns = [...readings]
+    .filter(([, reading]) => reading.isText)
+    .map(([componentKey]) => componentKey);
+  const textColumnSet = new Set(textColumns);
+
+  for (const componentKey of textColumns) {
+    const samples = readings.get(componentKey)?.samples ?? [];
+    warnings.push({
+      column: componentKey,
+      message:
+        `${componentKey} holds text (${samples.map((v) => `"${v}"`).join(", ")}), not amounts, ` +
+        `so it is not counted as money. Record it as a reporting dimension, or ignore it.`,
+      severity: "warning",
+    });
+  }
+
   const registerRows =
     grossMapping && netMapping
-      ? reconcileRows(rows, mappings, grossMapping, netMapping)
+      ? reconcileRows(rows, mappings, grossMapping, netMapping, textColumnSet)
       : null;
   const reconciliation = registerRows
     ? reconcileRegister({
@@ -263,12 +315,41 @@ export function validateRows(
       })
     : null;
 
+  /**
+   * Review 3.2, point 4: while a money column is unplaced, the arithmetic is
+   * **not checkable**, so it is not reported as wrong.
+   *
+   * This is what the first US register ran into. Nine standard Gusto headings
+   * were in no vocabulary, so each was carried toward gross as an unplaced
+   * earning — and `Employee Medicare`, a deduction, on the earnings side puts
+   * every row out on both identities at once. The admin was handed 84 row
+   * errors naming their own employees and amounts, about a file that is
+   * arithmetically perfect to the cent. The fault was Clarivo's reading of nine
+   * headings, and the message now says so once instead of 84 times.
+   *
+   * Any unplaced column counts, whichever kind of question it raises: an
+   * unanswered `Maladie` is as unplaced as an unrecognised `Wellness Stipend`,
+   * and the rows it touches get no verdict either way.
+   */
+  const unplaced = reconciliation?.unplacedColumns ?? [];
+  const totalsCheckable = unplaced.length === 0;
+
   if (reconciliation) {
-    for (const breach of reconciliation.breaches) {
-      errors.push({
-        row: breach.row,
-        message: describeBreach(breach, decimals),
-        severity: "error",
+    if (totalsCheckable) {
+      for (const breach of reconciliation.breaches) {
+        errors.push({
+          row: breach.row,
+          message: describeBreach(breach, decimals),
+          severity: "error",
+        });
+      }
+    } else {
+      warnings.push({
+        message:
+          `We can't check the totals until ${unplaced.length === 1 ? "this column is" : `these ${unplaced.length} columns are`} placed: ` +
+          `${unplaced.map((c) => `${c.componentKey} (${c.total.toFixed(decimals)})`).join(", ")}. ` +
+          `Give each one a category and the earnings and net checks will run.`,
+        severity: "warning",
       });
     }
 
@@ -289,8 +370,8 @@ export function validateRows(
       warnings.push({
         column: column.componentKey,
         message:
-          `${column.componentKey} (${column.total.toFixed(decimals)}) is not a component Clarivo recognises, ` +
-          `so it is counted toward gross but not categorised. Categorise it in Settings to place it.`,
+          `${column.componentKey} (${column.total.toFixed(decimals)}) is not a component Clarivo recognises. ` +
+          `Choose a category for it in the mapping step.`,
         severity: "warning",
       });
     }
@@ -328,12 +409,11 @@ export function validateRows(
    * Only the money columns are asked about: a date or a dimension is not a
    * component and never reaches the classifier.
    */
-  const openQuestions = openQuestionsFor(
-    componentKeysOf(mappings),
-    options.answeredCategories ?? {},
-  );
+  const answered = options.answeredCategories ?? {};
+  const moneyKeys = componentKeysOf(mappings).filter((key) => !textColumnSet.has(key));
+  const ambiguousQuestions = openQuestionsFor(moneyKeys, answered);
 
-  for (const question of openQuestions) {
+  for (const question of ambiguousQuestions) {
     errors.push({
       column: question.componentKey,
       message:
@@ -343,6 +423,39 @@ export function validateRows(
       severity: "error",
     });
   }
+
+  /**
+   * Review 3.2, point 1: a column the classifier calls `uncategorised` and
+   * whose total is not zero is a question too.
+   *
+   * It had none. The wizard asked only about the declared ambiguity list, so an
+   * unrecognised heading was added to gross in silence — "a different country
+   * or an unusual export will always produce unknown columns", and there was no
+   * path through the screen for one. Counted from the rows rather than taken
+   * from `reconciliation`, so the question is put even on a register with no
+   * gross or net column mapped, where there is no reconciliation at all.
+   *
+   * A warning rather than an error, so the server still accepts the register;
+   * the wizard is what stops at step 3 and asks.
+   */
+  const unplacedQuestions = unplacedQuestionsFor(
+    [...readings]
+      .filter(([componentKey]) => !textColumnSet.has(componentKey))
+      .map(([componentKey, reading]) => ({ componentKey, ...reading })),
+    answered,
+  );
+
+  for (const question of unplacedQuestions) {
+    warnings.push({
+      column: question.componentKey,
+      message:
+        `${question.componentKey} ${question.question} ` +
+        `Sample values: ${(question.samples ?? []).join(", ")}.`,
+      severity: "warning",
+    });
+  }
+
+  const openQuestions = [...ambiguousQuestions, ...unplacedQuestions];
 
   /**
    * The Payday Super check, when the caller said which company and which
@@ -399,8 +512,52 @@ export function validateRows(
     controlTotals,
     controlTotalsMissing,
     openQuestions,
+    textColumns,
     paydaySuper,
   };
+}
+
+/** The mappings that write a pay component, as both filters below need them. */
+function isComponentMapping(m: Mapping): boolean {
+  return (
+    !m.isEmployeeId &&
+    !m.isEmployeeName &&
+    !m.isDepartment &&
+    !m.isGrossSalary &&
+    !m.isNetSalary &&
+    !isSnapshotField(m.snapshotField) &&
+    !(m.dimensionName && m.dimensionName.trim().length > 0) &&
+    m.mappedComponent !== "" &&
+    m.mappedComponent !== "ignore"
+  );
+}
+
+/**
+ * One reading per mapped **component key**, in first-seen order.
+ *
+ * Keyed on the component rather than the file column because the component is
+ * what carries a category: two file columns can be mapped to one component, and
+ * a question about one of them would be a question about both. Their cells are
+ * read together, so the total is the component's.
+ */
+function readComponentColumns(
+  rows: readonly Record<string, unknown>[],
+  componentMappings: readonly Mapping[],
+  decimals: number,
+): Map<string, ColumnValueReading> {
+  const cellsByKey = new Map<string, unknown[]>();
+
+  for (const mapping of componentMappings) {
+    const cells = cellsByKey.get(mapping.mappedComponent) ?? [];
+    for (const row of rows) cells.push(row[mapping.sourceColumn]);
+    cellsByKey.set(mapping.mappedComponent, cells);
+  }
+
+  const readings = new Map<string, ColumnValueReading>();
+  for (const [componentKey, cells] of cellsByKey) {
+    readings.set(componentKey, readColumnValues(cells, decimals));
+  }
+  return readings;
 }
 
 /**
@@ -411,20 +568,7 @@ export function validateRows(
  * choose. So is an ignored column — the admin has said it is not pay.
  */
 export function componentKeysOf(mappings: readonly Mapping[]): string[] {
-  return mappings
-    .filter(
-      (m) =>
-        !m.isEmployeeId &&
-        !m.isEmployeeName &&
-        !m.isDepartment &&
-        !m.isGrossSalary &&
-        !m.isNetSalary &&
-        !isSnapshotField(m.snapshotField) &&
-        !(m.dimensionName && m.dimensionName.trim().length > 0) &&
-        m.mappedComponent !== "" &&
-        m.mappedComponent !== "ignore",
-    )
-    .map((m) => m.mappedComponent);
+  return mappings.filter(isComponentMapping).map((m) => m.mappedComponent);
 }
 
 /**
@@ -439,19 +583,12 @@ function reconcileRows(
   mappings: Mapping[],
   grossMapping: Mapping,
   netMapping: Mapping,
+  /** Columns whose cells are text; money they are not, so neither identity. */
+  textColumns: ReadonlySet<string> = new Set(),
 ): ReconcileRow[] {
   const empIdMapping = mappings.find((m) => m.isEmployeeId);
   const componentMappings = mappings.filter(
-    (m) =>
-      !m.isEmployeeId &&
-      !m.isEmployeeName &&
-      !m.isDepartment &&
-      !m.isGrossSalary &&
-      !m.isNetSalary &&
-      !isSnapshotField(m.snapshotField) &&
-      !(m.dimensionName && m.dimensionName.trim().length > 0) &&
-      m.mappedComponent !== "" &&
-      m.mappedComponent !== "ignore",
+    (m) => isComponentMapping(m) && !textColumns.has(m.mappedComponent),
   );
 
   return rows.map((row, i) => {

@@ -1,5 +1,6 @@
 export * from "./types";
 export * from "./money";
+export * from "./column-values";
 export * from "./period";
 export * from "./matcher";
 export * from "./differ";

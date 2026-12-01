@@ -404,6 +404,7 @@ All three are **confirmed**.
 | Lump Sum E (back payment of leave on termination), Lump Sum W (return to work) | earning | **W: yes; E: no.** **To verify** against the final ruling | `other_earning` |
 | **PAYG withholding** | employee deduction | n/a | `income_tax` |
 | **STSL** (HELP/HECS, SFSS and the rest) | employee deduction | n/a | `income_tax` — it is withheld as part of the tax, not a separate levy |
+| **Medicare levy**, and the levy surcharge | employee deduction | n/a | `income_tax` — withheld inside the PAYG amount, like STSL. See 6.4 |
 | **Salary sacrifice to superannuation** | **pre-tax** employee deduction | **yes**, s 10A(1)(h) | `other_deduction` |
 | Salary sacrifice, other (novated lease, devices) | **pre-tax** employee deduction | **no** — it reduces the (a)–(g) amounts and is not sacrificed to super | `other_deduction` |
 | Employee additional super (post-tax, member voluntary) | post-tax employee deduction | **no** | `other_deduction` |
@@ -573,11 +574,31 @@ split for exactly one reason: type S is added back into QE and type O is not.
 payg, paygw, payg w, payg withholding, payg tax, payg withheld, tax withheld,
 withholding tax, paygwh, w1, w2,
 stsl, help, hecs, hecs-help, sfss, trsl, ssl, abstudy ssl,
-study and training support loan, student loan deduction
+study and training support loan, student loan deduction,
+medicare levy, medicare levy surcharge
 ```
 
 `PAYG` and `PAYGW` alone match **nothing** today. On an Employment Hero export
 `PAYG` is the entire withholding column.
+
+**Medicare levy — `income_tax`, rule `au-medicare-levy`.** Added with the US
+vocabulary (`docs/US_PAYROLL_SPEC.md` section 4.4), because the two collide on
+the word `medicare` and this document had no entry for it.
+
+The levy, and the surcharge, are withheld **as part of the PAYG amount** rather
+than as a separate contribution, so they belong on the tax line for the same
+reason STSL does (5.2). A register that prints the levy as its own column is
+disaggregating withholding, not adding to it.
+
+It was reaching the unmarked-`levy` rule and being read as
+`other_employer_cost` — so an amount withheld from the employee was moved
+outside gross altogether, which understates the deduction side and overstates
+the employer on-cost rate at once. It is matched as a **phrase**, ahead of the
+US `medicare` rule and ahead of both `levy` rules: `classifyComponent` takes no
+country, so a guard in `suggestColumnRole` would never reach the annual engine,
+and the word `levy` next to `medicare` is the only thing that distinguishes the
+Australian reading from the American one. A bare `Medicare` carrying an employee
+or employer word is the US contribution and falls through to the US rules.
 
 ### 6.5 Employer cost outside gross — `other_employer_cost`
 
