@@ -8,7 +8,10 @@ import { PeriodSelector } from "@/components/dashboard/period-selector";
 import { ComparisonTable, STATUS_LABELS } from "@/components/detailed-view/comparison-table";
 import { ColumnPicker, type ColumnConfig } from "@/components/detailed-view/column-picker";
 import { SavedViews } from "@/components/detailed-view/saved-views";
-import { ExportButton } from "@/components/detailed-view/export-button";
+import {
+  ExportButton,
+  type DetailedExportFormat,
+} from "@/components/detailed-view/export-button";
 import { Icon, Notice, PageHeader } from "@/components/cv";
 import { Input } from "@/components/ui/input";
 import {
@@ -68,10 +71,18 @@ function buildColumnConfig(
  * not only ones uploaded in the current tab. `comparisons.getById` and
  * `comparisons.run` are `memberProcedure`s and this screen is built on them,
  * viewers included — CLAUDE.md records that as a product decision, so nothing
- * here gates on a role.
+ * here gates the table on a role.
+ *
+ * **The export is the exception, and deliberately so.** Reading the table is
+ * one act; taking every employee's pay away as a file is another, so
+ * `comparisons.exportWorkbook` is a `payDetailProcedure` and the Export button
+ * is hidden unless the server says `canExport`. The table itself is untouched:
+ * narrowing `comparisons.getById` would remove this screen and the Dashboard
+ * from viewers, which CLAUDE.md records as a product decision rather than a
+ * tidy-up.
  *
  * The rebuild was presentation only — same mutation, same preselection
- * effect, same `buildColumnConfig`, same export handler. The **status filter**
+ * effect, same `buildColumnConfig`. The **status filter**
  * is the one exception on this screen and was approved by Radwan: the screen
  * map lists it as part of the filter row, and the screen never had one.
  *
@@ -100,6 +111,17 @@ export default function DetailedViewPage() {
   // Step 8b: the company currency, so the table labels its figures with the
   // right code instead of defaulting every cell to USD.
   const [currency, setCurrency] = useState("USD");
+  /**
+   * The run the export reads. The comparison already persists a
+   * `comparison_runs` row; the page simply never kept its id, which is why the
+   * export had nothing on the server to point at and was a `setTimeout`.
+   */
+  const [runId, setRunId] = useState<string | null>(null);
+  /**
+   * Whether this caller may export, answered by the server (see
+   * `comparisons.run`). A viewer reads the table and is offered no file.
+   */
+  const [canExport, setCanExport] = useState(false);
 
   const [columnConfig, setColumnConfig] = useState<ColumnConfig[]>([]);
 
@@ -107,14 +129,20 @@ export default function DetailedViewPage() {
     onSuccess: (result) => {
       setResults(result.results);
       setCurrency(result.currency);
+      setRunId(result.comparisonRun?.id ?? null);
+      setCanExport(result.canExport);
       setColumnConfig(buildColumnConfig(result.results, componentVisibility));
     },
     onError: () => {
       setResults([]);
       setColumnConfig([]);
+      setRunId(null);
+      setCanExport(false);
     },
   });
   const loading = comparison.isPending;
+
+  const exportWorkbook = trpc.comparisons.exportWorkbook.useMutation();
 
   useEffect(() => {
     if (periods.length === 0) return;
@@ -174,9 +202,42 @@ export default function DetailedViewPage() {
     return Array.from(new Set(results.map((r) => r.status))).sort((a, b) => rank(a) - rank(b));
   }, [results]);
 
-  const handleExport = async (format: "pdf" | "xlsx" | "csv") => {
-    await new Promise((resolve) => setTimeout(resolve, 1500));
-    console.log(`Exporting ${format} with ${filteredResults.length} rows`);
+  /**
+   * The export, built on the server and handed to the browser as a download —
+   * the shape `components/annual/annual-export.tsx` uses for the annual
+   * workbook.
+   *
+   * The filters are sent rather than the rows: the file has to be the table on
+   * screen, and the server is the only place that can produce figures that tie
+   * to the run. The visible component keys go with them, so the Components
+   * sheet carries the columns the user chose.
+   */
+  const handleExport = async (format: DetailedExportFormat) => {
+    if (!runId) return;
+    const result = await exportWorkbook.mutateAsync({
+      runId,
+      format,
+      columns: columnConfig.filter((c) => c.visible).map((c) => c.component),
+      filters: {
+        search: searchQuery.trim() || undefined,
+        department: departmentFilter === "all" ? undefined : departmentFilter,
+        status:
+          statusFilter === "all"
+            ? undefined
+            : (statusFilter as "unchanged" | "increased" | "decreased" | "new" | "departed"),
+      },
+    });
+
+    const bytes = Uint8Array.from(atob(result.base64), (c) => c.charCodeAt(0));
+    const blob = new Blob([bytes], { type: result.mimeType });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = result.filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
   };
 
   // The title names the comparison on screen, current period first, the way the
@@ -213,7 +274,14 @@ export default function DetailedViewPage() {
           hasResults ? (
             <>
               <SavedViews currentColumns={columnConfig} onApplyView={setColumnConfig} />
-              <ExportButton hasData={filteredResults.length > 0} onExport={handleExport} />
+              {/* Hidden for a viewer, and refused for one by
+                  `comparisons.exportWorkbook` regardless of what is rendered. */}
+              {canExport && (
+                <ExportButton
+                  hasData={filteredResults.length > 0 && runId !== null}
+                  onExport={handleExport}
+                />
+              )}
               <ColumnPicker columns={columnConfig} onChange={setColumnConfig} />
             </>
           ) : undefined
@@ -225,6 +293,14 @@ export default function DetailedViewPage() {
       {comparison.error && (
         <Notice tone="danger" title="Could not run the comparison">
           {comparison.error.message}
+        </Notice>
+      )}
+
+      {/* A failed export has to say so. The whole point of this screen's
+          defect was a button that reported nothing either way. */}
+      {exportWorkbook.error && (
+        <Notice tone="danger" title="Could not build the export">
+          {exportWorkbook.error.message}
         </Notice>
       )}
 

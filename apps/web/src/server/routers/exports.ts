@@ -1,58 +1,40 @@
 import { z } from "zod";
 import { TRPCError } from "@trpc/server";
 import { eq, and, desc, sql } from "drizzle-orm";
-import { exportHistory, comparisonRuns } from "@saas/db";
+import { exportHistory } from "@saas/db";
 import { memberProcedure, router } from "../trpc";
 
 /**
+ * The export history: **two readers, and no writer here.**
+ *
+ * `requestExport` used to be the writer and it was a stub — it inserted a row
+ * with status `pending` and returned it, and nothing in the repo ever processed
+ * one. There was no worker, no queue and no renderer; `server/export/excel-generator.ts`
+ * was the only thing that could have produced a file and nothing called it. So
+ * a caller got an id for an export that would never exist.
+ *
+ * The real export is `comparisons.exportWorkbook`: it builds the file in the
+ * request, hands the bytes to the browser, and writes the one `export_history`
+ * row — `completed`, with `fileKey` null, because nothing is stored. These two
+ * procedures read those rows. A queue would be a reasonable thing to build the
+ * day an export outgrows a request; it is not a reasonable thing to leave
+ * half-built beside a working one, which is how this screen ended up with an
+ * Export button that spun for 1.5 seconds and downloaded nothing.
+ *
  * `memberProcedure` throughout: it resolves the caller's user row once and puts
  * `companyId` on the context, which replaces the manual `users` lookup each
  * procedure used to repeat and is what CLAUDE.md asks new code to prefer.
  *
- * Two tenancy holes closed here:
- *
- * - `getStatus` matched on the export id alone, so any signed-in user of any
- *   company could read any export record — including its `fileKey`, the pointer
- *   to the rendered file.
- * - `requestExport` stamped the caller's own `companyId` onto the row but never
- *   checked that `comparisonRunId` belonged to that company, so a caller could
- *   queue an export of another tenant's comparison run and have the result
- *   filed under their own company.
- *
- * Both answer NOT_FOUND rather than FORBIDDEN, so the error does not confirm
- * that the id exists.
+ * The tenancy hole this router was written to close is still closed and still
+ * matters: `getStatus` matched on the export id alone, so any signed-in user of
+ * any company could read any export record — including its `fileKey`. It
+ * answers NOT_FOUND rather than FORBIDDEN, so the error does not confirm that
+ * the id exists. `requestExport`'s own hole — it stamped the caller's company
+ * onto a row without checking the comparison run belonged to it — is now
+ * `comparisons.exportWorkbook`'s to hold, and `test/tenant-scoping.test.ts`
+ * follows it there.
  */
-const ExportFormat = z.enum(["pdf", "xlsx", "csv"]);
-
 export const exportsRouter = router({
-  requestExport: memberProcedure
-    .input(z.object({
-      comparisonRunId: z.string().uuid(),
-      format: ExportFormat,
-      includeAllColumns: z.boolean().default(true),
-      selectedColumns: z.array(z.string()).optional(),
-      includeAiNarrative: z.boolean().default(true),
-    }))
-    .mutation(async ({ ctx, input }) => {
-      const run = await ctx.db.query.comparisonRuns.findFirst({
-        where: and(
-          eq(comparisonRuns.id, input.comparisonRunId),
-          eq(comparisonRuns.companyId, ctx.companyId),
-        ),
-      });
-      if (!run) throw new TRPCError({ code: "NOT_FOUND", message: "Comparison run not found" });
-
-      const [exportRecord] = await ctx.db.insert(exportHistory).values({
-        companyId: ctx.companyId,
-        comparisonRunId: input.comparisonRunId,
-        format: input.format,
-        status: "pending",
-        requestedById: ctx.currentUser.id,
-      }).returning();
-
-      return exportRecord;
-    }),
-
   getStatus: memberProcedure
     .input(z.object({ id: z.string().uuid() }))
     .query(async ({ ctx, input }) => {
