@@ -24,11 +24,22 @@ net, and an employee ID reissued to a new hire.
 negative net. Ingest **that** one; the original April file is there so the gate
 can be shown refusing it, which is what `review-au-us.test.ts` does.
 
-**The matching US year is not here yet.** The review this fixture came from also
-describes `us-biweekly-2025-2026/` — 48 bi-weekly registers with Gusto/ADP
-headings, and its own answer key — which most of the US findings can only be
-pinned against. That pack has not been supplied. Do not write stand-in files
-for it: fixtures built to match the expected answers would prove nothing.
+### `us-biweekly-2025-2026/` — the matching US year
+
+A fictional Illinois wholesale distributor, ~43 people, paid every two weeks:
+all 26 periods of 2025 and 22 of 2026 to 14 November. Gusto/ADP column names.
+`README.md` carries the answer key for six planted problems — Social Security
+withheld past the wage base, pay after a termination date, a missing 401(k)
+match, overtime for an exempt employee, retro pay, and **one period left out on
+purpose** (9–22 Aug 2026).
+
+`generate.py` rebuilds either set: `python3 generate.py <output-folder>`.
+
+**Start here if you are working on US support.** `review-au-us.test.ts` pins
+what happens on the first upload today: the file reconciles to the cent and is
+still refused, with **84 row errors and no questions to answer**, because nine
+standard US columns are in no vocabulary and are counted toward gross. Landing
+all 48 needs the categories the classifier does not yet know.
 
 ## A warning about the 2026 pair
 

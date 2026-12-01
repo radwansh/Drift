@@ -25,15 +25,14 @@ import { suggestColumnRole } from "@saas/payroll-core";
  * (`samples/au-construction-fy2027/ANSWER_KEY.md`), so an assertion that moves
  * is a change in behaviour rather than a change of mind.
  *
- * **The US year is not here yet.** The review names a second fixture set,
- * `samples/us-biweekly-2025-2026/` — 48 bi-weekly registers with Gusto/ADP
- * headings — and most of its findings (US vocabulary, the wage-base check, the
- * bi-weekly monthly view) can only be pinned against it. That pack was not
- * supplied with the review document, so the US half of this file does not
- * exist. Do not invent those files: the figures in the review were measured
- * against specific registers, and fixtures written to match the expected
- * answers would prove nothing. Add the `describe("US …")` block when the pack
- * lands.
+ * **The US year is here too**, as `samples/us-biweekly-2025-2026/`: 48
+ * bi-weekly registers with Gusto/ADP headings, a fictional Illinois
+ * distributor, with the period of 9–22 Aug 2026 left out on purpose. What this
+ * file pins of it today is the **first upload**, because that is where the
+ * review found the worst failure and it needs no category answers to
+ * reproduce. The rest of the US year — all 48 files, the annual summary, the
+ * 47 comparisons — needs the categories that PR 3 teaches the classifier, so
+ * those assertions arrive with PR 3 rather than being faked here.
  *
  * ## How to use this file
  *
@@ -157,6 +156,75 @@ function controlTotals(file: string) {
   let net = 0;
   for (const row of rows(file)) {
     gross += num(row["Gross Earnings"]);
+    net += num(row["Net Pay"]);
+  }
+  return {
+    controlTotalGross: Math.round(gross * 100) / 100,
+    controlTotalNet: Math.round(net * 100) / 100,
+  };
+}
+
+/* ----------------------------- the US register ---------------------------- */
+
+const US_SAMPLES = path.resolve(import.meta.dirname, "../../../samples/us-biweekly-2025-2026");
+const US_USER = "clerk_review_us";
+
+/**
+ * The US files are loaded on demand rather than in the shared `beforeAll`:
+ * only the first one is exercised today, and parsing 48 registers to assert
+ * against one of them would dominate the run for nothing.
+ */
+function loadUs(file: string): void {
+  const raw = readFileSync(path.join(US_SAMPLES, file), "utf8");
+  const text = raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw;
+  const lines = text.split(/\r?\n/).filter((l) => l.trim().length > 0);
+  const headers = lines[0]!.split(",").map((h) => h.trim());
+  headersByFile.set(file, headers);
+  rowsByFile.set(
+    file,
+    lines.slice(1).map((line) => {
+      const cells = line.split(",").map((c) => c.trim());
+      return Object.fromEntries(headers.map((h, i) => [h, cells[i] ?? ""]));
+    }),
+  );
+}
+
+const usRows = (file: string) => rowsByFile.get(file)!;
+
+/** The same modal logic as the AU mapping, with the US identity headings. */
+function usMappingsFor(file: string) {
+  const identity: Record<string, Partial<typeof BASE>> = {
+    "Employee ID": { isEmployeeId: true },
+    "Employee Name": { isEmployeeName: true },
+    Department: { isDepartment: true },
+    "Gross Pay": { isGrossSalary: true },
+    "Net Pay": { isNetSalary: true },
+  };
+
+  return headersByFile.get(file)!.map((header) => {
+    const ident = identity[header];
+    if (ident) return { ...BASE, ...ident, sourceColumn: header };
+    // `australian: false` — a US company, so the AU-only rules stay off.
+    const role = suggestColumnRole(header, { australian: false });
+    if (role?.kind === "snapshotField") {
+      return { ...BASE, sourceColumn: header, snapshotField: role.field };
+    }
+    if (role?.kind === "dimension") {
+      return { ...BASE, sourceColumn: header, dimensionName: role.name };
+    }
+    return { ...BASE, sourceColumn: header, mappedComponent: header };
+  });
+}
+
+function usControlTotals(file: string) {
+  const num = (v: unknown) => {
+    const n = Number(String(v ?? "").replace(/[^0-9.-]/g, ""));
+    return Number.isFinite(n) ? n : 0;
+  };
+  let gross = 0;
+  let net = 0;
+  for (const row of usRows(file)) {
+    gross += num(row["Gross Pay"]);
     net += num(row["Net Pay"]);
   }
   return {
@@ -308,3 +376,121 @@ describe("every consecutive pair compares", () => {
     }
   });
 });
+
+/* ------------------------------------------------------------------------ */
+/* The United States: the first upload, which is where it breaks              */
+/* ------------------------------------------------------------------------ */
+
+/**
+ * **A clean, reconciling Gusto-style register, refused on its first upload.**
+ *
+ * This is the review's headline finding and the whole reason PR 3 exists. The
+ * file is arithmetically perfect — every row's earnings add to Gross Pay, and
+ * Gross Pay minus every deduction equals Net Pay to the cent. Clarivo refuses
+ * it anyway, because nine standard US columns are in no vocabulary and are
+ * counted toward gross as earnings.
+ *
+ * The cruelty is in the second number: **zero open questions.** The wizard
+ * asks only about columns on its ambiguity list, so a column the classifier
+ * calls `uncategorised` is silently added to gross and the admin is shown
+ * dozens of row errors blaming their file. There is nothing in the screen to
+ * answer.
+ *
+ * Only the first file is exercised here. Landing all 48 needs the categories
+ * PR 3 supplies; writing them out by hand in this test would measure a
+ * customer who already knows the answers, which is the opposite of the point.
+ */
+describe("the first US register, with no category answers", () => {
+  const FIRST_US = "payroll_2024-12-29_to_2025-01-11.csv";
+
+  /** The nine the review named, all counted toward gross today. */
+  const UNRECOGNISED = [
+    "Regular Earnings",
+    "Employee Medicare",
+    "401(k) Pre-Tax",
+    "Medical Pre-Tax",
+    "Dental Pre-Tax",
+    "Employer Medicare",
+    "Employer FUTA",
+    "Employer SUTA",
+    "401(k) Employer Match",
+  ] as const;
+
+  let check: CheckResult;
+
+  beforeAll(async () => {
+    loadUs(FIRST_US);
+
+    const user = await ensureUser(ctx.db, US_USER, { email: "review-us@example.test" });
+    await ctx.db.execute(sql`
+      UPDATE companies
+         SET currency_code = 'USD',
+             settings = COALESCE(settings, '{}'::jsonb) || '{"country":"US"}'::jsonb
+       WHERE id = ${user.companyId}
+    `);
+
+    check = await periodsCaller(US_USER).checkData({
+      rows: usRows(FIRST_US),
+      mappings: usMappingsFor(FIRST_US),
+      currencyCode: "USD",
+      periodStart: "2024-12-29",
+      periodEnd: "2025-01-11",
+      ...usControlTotals(FIRST_US),
+    });
+  }, 120_000);
+
+  /**
+   * Today's behaviour, recorded so PR 3 can show it changing. The review
+   * measured 84 row errors on 30 Nov 2026; the count is asserted loosely
+   * because it is a symptom, not a contract — what matters is that there are
+   * many errors and no questions.
+   */
+  it("is refused, with many row errors and nothing to answer", () => {
+    expect(check.valid).toBe(false);
+    // 84 when the review measured it on 30 Nov 2026, and 84 here: its figure
+    // reproduces exactly, which is why the rest of its US numbers are worth
+    // acting on before they can each be checked.
+    expect(check.errors).toHaveLength(84);
+    expect(check.openQuestions ?? []).toEqual([]);
+  });
+
+  it("blames the arithmetic rather than the unrecognised columns", () => {
+    // "the earnings columns add up to 12271.39, but Gross says 10192.31"
+    expect(JSON.stringify(check.errors)).toMatch(/add up to|Gross/i);
+  });
+
+  /**
+   * PR 3.1 and 3.2. The target: a US register goes in with no answers, or asks
+   * a question a payroll manager would also have to ask. Flip this to `it`
+   * when PR 3 lands, and delete the two assertions above.
+   */
+  it.fails("PR 3: is accepted with no answers, or asks at most two questions", () => {
+    expect(check.valid).toBe(true);
+    expect(check.errors).toEqual([]);
+    expect((check.openQuestions ?? []).length).toBeLessThanOrEqual(2);
+  });
+
+  /**
+   * PR 3.1. Every one of these is a standard US payroll column, and each is
+   * currently added to gross as an earning. Named individually so the PR that
+   * fixes them can show which.
+   */
+  it.fails("PR 3: recognises the nine standard US columns", () => {
+    const placed = new Set(
+      (check.openQuestions ?? []).map((q: { componentKey?: string }) => q.componentKey),
+    );
+    for (const column of UNRECOGNISED) {
+      expect(placed.has(column), `${column} is still unrecognised`).toBe(false);
+    }
+    expect(check.valid).toBe(true);
+  });
+});
+
+/**
+ * The missing period, which is the one US finding the annual view already
+ * reports. It needs the whole year ingested, so it arrives with PR 3.
+ *
+ * PR 1 acceptance: the slot for 9–22 Aug 2026 is `estimated` and a
+ * `MISSING_PERIODS` warning is present.
+ */
+describe.todo("the US year, once PR 3 supplies the categories to land all 48 files");
