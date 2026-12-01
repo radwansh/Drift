@@ -108,7 +108,18 @@ export interface AnnualPeriodRow {
   totalEmploymentCost: Money;
   /** Employer on-costs alone, for the statutory chart. */
   employerCosts: Money;
+  /**
+   * **Employed at the period end** — a row in the period, hired on or before
+   * it, and not terminated on or before it. Null for a slot nobody uploaded.
+   *
+   * It was the register's **row count**, which is "people paid" and a different
+   * figure: June 2027 of the Australian year has 50 rows and 49 people still
+   * employed, and that one-person gap is why the KPI card and the Employee File
+   * list contradicted each other on the same company.
+   */
   headcount: number | null;
+  /** Distinct ids with non-zero gross. Printed under the headline as "N paid". */
+  paid: number | null;
   joiners: number | null;
   leavers: number | null;
 }
@@ -318,14 +329,36 @@ export function computeSummary(opts: AnnualSummaryOptions): AnnualSummary {
     }
   }
 
+  /**
+   * Slots **elapsed** to the last upload, counting the ones nobody uploaded.
+   *
+   * The annualised turnover rate divides by this. It divided by the number of
+   * periods *uploaded*, so a year with three interior gaps annualised as though
+   * the year had been nine periods long — scaling the rate up by a third for a
+   * reason that is a gap in the data rather than a fact about the company.
+   */
+  const lastActualSlotIndex = actualSlots[actualSlots.length - 1]?.index;
+  const periodsElapsed =
+    lastActualSlotIndex === undefined
+      ? 0
+      : expected.filter((s) => s.index <= lastActualSlotIndex).length;
+
   const headcount = computeHeadcountFlows({
     periods: actual,
     previousYearLastEmployeeIds,
     slotIndexes: actualSlots.map((s) => s.index),
     periodsPerYear: expected.length,
+    periodsElapsed,
   });
   const avgHeadcountYtd = headcount.avgHeadcount;
-  const lastHeadcount = actual.length > 0 ? actual[actual.length - 1]?.headcount ?? 0 : 0;
+  /**
+   * What the forecast holds, and what an estimated or forecast row charts:
+   * the last period-end **employed** figure.
+   *
+   * It held the last *paid* count, so a year whose final upload carried a final
+   * pay projected the leaver into every remaining month of the year.
+   */
+  const lastHeadcount = headcount.heldHeadcount ?? 0;
 
   const forecastAvailable = remaining.length > 0 && actual.length > 0;
   const previousYearForForecast = previousYear
@@ -494,7 +527,10 @@ export function computeSummary(opts: AnnualSummaryOptions): AnnualSummary {
       net: p.net,
       totalEmploymentCost: round(p.gross + employerCosts),
       employerCosts,
-      headcount: p.headcount,
+      // Employed at the period end, not the register's row count. `p.headcount`
+      // is still the row count and still what the tie-outs reconcile against.
+      headcount: headcount.perPeriod[i]?.headcount ?? p.headcount,
+      paid: headcount.perPeriod[i]?.paid ?? p.headcount,
       joiners: headcount.perPeriod[i]?.joiners ?? null,
       leavers: headcount.perPeriod[i]?.leavers ?? null,
     };
@@ -509,6 +545,7 @@ export function computeSummary(opts: AnnualSummaryOptions): AnnualSummary {
       totalEmploymentCost: round(ep.gross + ep.employerCosts),
       employerCosts: ep.employerCosts,
       headcount: lastHeadcount,
+      paid: null,
       joiners: null,
       leavers: null,
     });
@@ -525,6 +562,7 @@ export function computeSummary(opts: AnnualSummaryOptions): AnnualSummary {
         totalEmploymentCost: 0,
         employerCosts: 0,
         headcount: null,
+        paid: null,
         joiners: null,
         leavers: null,
       });
@@ -539,6 +577,7 @@ export function computeSummary(opts: AnnualSummaryOptions): AnnualSummary {
       totalEmploymentCost: round(fp.gross + fp.employerCosts),
       employerCosts: fp.employerCosts,
       headcount: lastHeadcount,
+      paid: null,
       joiners: null,
       leavers: null,
     });

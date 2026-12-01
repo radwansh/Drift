@@ -47,7 +47,11 @@ function monthlyPeriod(opts: {
     gross: opts.gross,
     net: opts.net,
     headcount: 10,
-    employeeIds: ["E1", "E2"],
+    // Ten ids for a headcount of ten. It was a token two, which no longer
+    // passes unnoticed: "employed at the period end" is counted from the rows
+    // now (PR 6.1), so a fixture whose roster contradicts its own scalar count
+    // reports the roster.
+    employeeIds: ["E1", "E2", "E3", "E4", "E5", "E6", "E7", "E8", "E9", "E10"],
     components:
       opts.withComponents === false
         ? []

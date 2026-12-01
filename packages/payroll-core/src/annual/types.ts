@@ -116,7 +116,37 @@ export interface AnnualPeriodInput {
   gross: number;
   net: number;
   components: ComponentAggregate[];
+  /**
+   * The ids paid in the period. Kept for callers that have nothing more — the
+   * no-date fallback in `employee/employment.ts` reads it.
+   */
   employeeIds?: string[];
+  /**
+   * One row per employee, carrying `hire_date`, `termination_date` and gross.
+   *
+   * What makes "employed at the period end" answerable at all (PR 6.1). The
+   * router loads it inside the existing batched query, so it costs no extra
+   * round trip; `headcount` above stays the register's **row count**, which is
+   * what the reconciliation tie-outs need, and is no longer what the KPI card
+   * leads with.
+   */
+  employmentRows?: EmploymentRowInput[];
+}
+
+/**
+ * The dates the employment definitions need, restated here so `annual/types.ts`
+ * does not import from `employee/`.
+ *
+ * Structurally identical to `EmploymentRow` in `employee/employment.ts`, which
+ * is the owner of the meaning; a mismatch is a type error at the call site
+ * rather than a silent divergence.
+ */
+export interface EmploymentRowInput {
+  employeeExternalId: string;
+  employeeName?: string | null;
+  hireDate: string | null;
+  terminationDate: string | null;
+  gross: number;
 }
 
 export interface ExpectedSlot {
