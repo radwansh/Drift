@@ -4,6 +4,7 @@ import type {
   ExpectedSlot,
   PeriodType,
 } from "../annual/types";
+import type { EmploymentSpell } from "./employment";
 
 /**
  * The Employee File's domain types (step C1 of docs/EMPLOYEE_FILE_PLAN.md).
@@ -482,6 +483,22 @@ export interface EmployeeFileResult {
   currency: string;
   decimals: number;
   slots: EmployeeSlotRow[];
+  /**
+   * Employment spells, in time order; the last is the current one (PR 6.3).
+   *
+   * `slots` above is still every slot in R, because the file's job is to show
+   * the whole range. Everything derived — the change log, the flags, the
+   * averages and the KPIs — reads the **current spell only**, so a recycled id
+   * is never compared with its previous holder.
+   */
+  spells: EmploymentSpell[];
+  /**
+   * Earlier spells, newest first, listed collapsed under the current one with
+   * their own dates: "Darren Pike, to 18 Sep 2026".
+   */
+  priorSpells: EmploymentSpell[];
+  /** The current spell's hire date, for the header's "hired 1 Feb 2027". */
+  currentSpellHireDate: string | null;
   presence: PresenceResult;
   kpis: EmployeeKpis;
   flags: EmployeeFlag[];

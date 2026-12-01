@@ -278,15 +278,6 @@ export interface EmploymentFlowOptions {
   priorRosterIds?: readonly string[];
 }
 
-/** One employment spell of one id, as the flow pass accumulates it. */
-interface SpellAccumulator {
-  hireDate: string | null;
-  terminationDate: string | null;
-  firstIndex: number;
-  lastIndex: number;
-  latestName: string | null;
-}
-
 /**
  * Joiners, leavers, rehires and turnover — each defined once.
  *
@@ -311,55 +302,6 @@ export function computeEmploymentFlows(opts: EmploymentFlowOptions): EmploymentF
 
   const counts = periods.map(employmentCounts);
 
-  // ---- pass 1: every id's spells, and where it was paid ----
-  const spellsById = new Map<string, SpellAccumulator[]>();
-  const paidIndexesById = new Map<string, number[]>();
-  let terminationDatesMapped = false;
-  let hireDatesMapped = false;
-
-  periods.forEach((period, index) => {
-    // One row per id per period: duplicates are one person, and a spell must not
-    // be split by a second row carrying the same dates.
-    const seen = new Set<string>();
-
-    for (const row of period.rows) {
-      if (row.hireDate !== null) hireDatesMapped = true;
-      if (row.terminationDate !== null) terminationDatesMapped = true;
-
-      const id = row.employeeExternalId;
-      if (seen.has(id)) continue;
-      seen.add(id);
-
-      if (isPaidInPeriod(row)) {
-        const paid = paidIndexesById.get(id);
-        if (paid) paid.push(index);
-        else paidIndexesById.set(id, [index]);
-      }
-
-      const spells = spellsById.get(id) ?? [];
-      const open = spells[spells.length - 1];
-
-      // A spell ends at a termination and a new one starts when the hire date
-      // changes. Both are facts on the row; neither is inferred from absence.
-      if (open === undefined || opensNewSpell(open, row)) {
-        spells.push({
-          hireDate: row.hireDate,
-          terminationDate: row.terminationDate,
-          firstIndex: index,
-          lastIndex: index,
-          latestName: row.employeeName ?? null,
-        });
-        spellsById.set(id, spells);
-        continue;
-      }
-
-      open.lastIndex = index;
-      if (row.terminationDate !== null) open.terminationDate = row.terminationDate;
-      if (row.employeeName) open.latestName = row.employeeName;
-    }
-  });
-
-  // ---- pass 2: place each spell's start and end on a period ----
   const joinersPer = periods.map(() => 0);
   const leaversPer = periods.map(() => 0);
   const rehiresPer = periods.map(() => 0);
@@ -372,107 +314,209 @@ export function computeEmploymentFlows(opts: EmploymentFlowOptions): EmploymentF
 
   const lastIndex = periods.length - 1;
 
-  // The ids with a row in each period, so the "on the register and not paid"
-  // count below is a pass over spells rather than a scan of every id for every
-  // period.
-  const idsWithRows = periods.map((p) => new Set(p.rows.map((r) => r.employeeExternalId)));
+  const bump = (counter: number[], index: number) => {
+    const current = counter[index];
+    if (current !== undefined) counter[index] = current + 1;
+  };
 
-  for (const [id, spells] of spellsById) {
-    spells.forEach((spell, spellOrdinal) => {
-      // Interior slots of a spell with no row: on the register, not paid. An
-      // unpaid month inside an employment is **not** a departure — labelling it
-      // one is what produced a leaver and a joiner for the same person.
-      for (let i = spell.firstIndex + 1; i < spell.lastIndex; i++) {
-        const period = periods[i];
-        if (period === undefined) continue;
-        if (idsWithRows[i]?.has(id)) continue;
-        if (spell.terminationDate !== null && spell.terminationDate <= period.periodEnd) continue;
-        const current = notPaidPer[i];
-        if (current !== undefined) notPaidPer[i] = current + 1;
+  /**
+   * Which period a date falls in, memoised.
+   *
+   * Hire dates repeat heavily across a roster — a whole intake shares one — so
+   * the cache turns a linear scan per employee into one per distinct date.
+   */
+  const periodOfDate = new Map<string, number>();
+  const periodIndexOf = (date: string): number => {
+    const cached = periodOfDate.get(date);
+    if (cached !== undefined) return cached;
+    const found = periods.findIndex((p) => within(date, p.periodStart, p.periodEnd));
+    periodOfDate.set(date, found);
+    return found;
+  };
+
+  /**
+   * **One open record per id, not an array of every spell.**
+   *
+   * The flows only ever need the spell being extended plus two facts about the
+   * one before it, so holding the whole history here cost an array and a spell
+   * object per id for nothing. On a 26-period year of 2,000 employees whose ids
+   * do not repeat — `annual/performance.test.ts` — that was 52,000 arrays and
+   * made this function seven times slower than the presence diff it replaced.
+   * `employmentSpells` below still returns the full list, because the Employee
+   * File needs it for **one** employee at a time.
+   */
+  interface OpenSpell {
+    hireDate: string | null;
+    terminationDate: string | null;
+    firstIndex: number;
+    lastIndex: number;
+    latestName: string | null;
+    /** 0 for an id's first spell. */
+    ordinal: number;
+    /** The previous spell's closing facts, for the rehire / id-reuse call. */
+    previousTerminationDate: string | null;
+    previousName: string | null;
+    /** Set once this spell's termination has been counted. */
+    leaverCounted: boolean;
+  }
+
+  const openById = new Map<string, OpenSpell>();
+  let terminationDatesMapped = false;
+  let hireDatesMapped = false;
+
+  /**
+   * Spells that began after a terminated one, resolved at the end.
+   *
+   * Only the classification is deferred, because "rehire or id reuse" compares
+   * the previous holder's last name with **this** spell's last name, which is
+   * not known while the spell is still open. There is one entry per genuine
+   * rehire or reuse — one in the whole Australian year — so this stays tiny
+   * where the per-id history did not.
+   */
+  const pendingReturns: { joinedAt: number; previousName: string; spell: OpenSpell }[] = [];
+
+  /** A spell's start, placed on a period. */
+  const openSpell = (id: string, index: number, row: EmploymentRow, previous?: OpenSpell): void => {
+    const spell: OpenSpell = {
+      hireDate: row.hireDate,
+      terminationDate: row.terminationDate,
+      firstIndex: index,
+      lastIndex: index,
+      latestName: row.employeeName ?? null,
+      ordinal: previous ? previous.ordinal + 1 : 0,
+      previousTerminationDate: previous?.terminationDate ?? null,
+      previousName: previous?.latestName ?? null,
+      leaverCounted: false,
+    };
+    openById.set(id, spell);
+
+    // --- the joiner end ---
+    const hirePeriod = row.hireDate !== null ? periodIndexOf(row.hireDate) : -1;
+
+    let joinedAt: number | null = null;
+    let joinedByDate = false;
+    if (hirePeriod >= 0) {
+      joinedAt = hirePeriod;
+      joinedByDate = true;
+    } else if (
+      row.hireDate === null &&
+      (spell.ordinal > 0 ||
+        index > 0 ||
+        // A prior-year roster makes the first period answerable too: somebody
+        // not on last year's final register is new this year.
+        (priorRoster !== null && !priorRoster.has(id)))
+    ) {
+      // No hire date: a first appearance is the only evidence there is. In the
+      // first period, with no prior roster, it is no evidence at all.
+      joinedAt = index;
+    } else if (row.hireDate !== null && spell.ordinal > 0) {
+      // A dated spell whose hire date predates the range but which clearly
+      // begins inside it — a rehire whose date was carried from before.
+      joinedAt = index;
+      joinedByDate = true;
+    }
+
+    if (joinedAt === null) return;
+
+    bump(joinersPer, joinedAt);
+    if (joinedByDate) byDatePer[joinedAt] = true;
+    else firstAppearancePer[joinedAt] = true;
+
+    // A rehire is the same person back; a recycled id is a different one.
+    if (spell.previousTerminationDate !== null && spell.previousName) {
+      pendingReturns.push({ joinedAt, previousName: spell.previousName, spell });
+    }
+  };
+
+  /** A termination date, counted once, in the period it falls in. */
+  const countLeaver = (spell: OpenSpell): void => {
+    if (spell.leaverCounted || spell.terminationDate === null) return;
+    spell.leaverCounted = true;
+    const at = periodIndexOf(spell.terminationDate);
+    // A termination dated outside the range is not this year's leaver.
+    if (at >= 0) bump(leaversPer, at);
+  };
+
+  periods.forEach((period, index) => {
+    // One row per id per period: duplicates are one person, and a spell must
+    // not be split by a second row carrying the same dates.
+    const seen = new Set<string>();
+
+    for (const row of period.rows) {
+      if (row.hireDate !== null) hireDatesMapped = true;
+      if (row.terminationDate !== null) terminationDatesMapped = true;
+
+      const id = row.employeeExternalId;
+      if (seen.has(id)) continue;
+      seen.add(id);
+
+      const open = openById.get(id);
+
+      // A spell ends at a termination and a new one starts when the hire date
+      // changes. Both are facts on the row; neither is inferred from absence.
+      if (open === undefined) {
+        openSpell(id, index, row);
+        countLeaver(openById.get(id)!);
+        continue;
       }
 
-      const previous = spellOrdinal > 0 ? spells[spellOrdinal - 1] : undefined;
-
-      // --- the joiner end ---
-      const hirePeriod = spell.hireDate
-        ? periods.findIndex((p) => within(spell.hireDate, p.periodStart, p.periodEnd))
-        : -1;
-
-      let joinedAt: number | null = null;
-      let joinedByDate = false;
-      if (hirePeriod >= 0) {
-        joinedAt = hirePeriod;
-        joinedByDate = true;
-      } else if (
-        spell.hireDate === null &&
-        (spellOrdinal > 0 ||
-          spell.firstIndex > 0 ||
-          // A prior-year roster makes the first period answerable too: somebody
-          // not on last year's final register is new this year.
-          (priorRoster !== null && !priorRoster.has(id)))
-      ) {
-        // No hire date: a first appearance is the only evidence there is. In
-        // the first period, with no prior roster, it is no evidence at all.
-        joinedAt = spell.firstIndex;
-      } else if (spell.hireDate !== null && spellOrdinal > 0) {
-        // A dated spell whose hire date predates the range but which clearly
-        // begins inside it — a rehire whose date was carried from before.
-        joinedAt = spell.firstIndex;
-        joinedByDate = true;
+      if (opensNewSpell(open, row)) {
+        openSpell(id, index, row, open);
+        countLeaver(openById.get(id)!);
+        continue;
       }
 
-      if (joinedAt !== null) {
-        const slot = joinersPer[joinedAt];
-        if (slot !== undefined) joinersPer[joinedAt] = slot + 1;
-        if (joinedByDate) byDatePer[joinedAt] = true;
-        else firstAppearancePer[joinedAt] = true;
-
-        // A rehire is the same person back; a recycled id is a different one.
-        if (previous !== undefined && previous.terminationDate !== null) {
-          const before = previous.latestName ?? "";
-          const after = spell.latestName ?? "";
-          const sameName =
-            before.length > 0 &&
-            after.length > 0 &&
-            normaliseEmployeeName(before) === normaliseEmployeeName(after);
-
-          const bucket = sameName ? rehiresPer : idReusesPer;
-          const current = bucket[joinedAt];
-          if (current !== undefined) bucket[joinedAt] = current + 1;
-        }
+      /**
+       * Slots the id skipped inside an open spell: on the register, not paid.
+       *
+       * An unpaid month inside an employment is **not** a departure —
+       * labelling it one is what produced a leaver and a joiner for the same
+       * person, for a month of unpaid workers' compensation.
+       */
+      for (let i = open.lastIndex + 1; i < index; i++) {
+        const skipped = periods[i];
+        if (skipped === undefined) continue;
+        if (open.terminationDate !== null && open.terminationDate <= skipped.periodEnd) continue;
+        bump(notPaidPer, i);
       }
 
-      // --- the leaver end ---
-      if (spell.terminationDate !== null) {
-        const termPeriod = periods.findIndex((p) =>
-          within(spell.terminationDate, p.periodStart, p.periodEnd),
-        );
-        // A termination dated outside the range is not this year's leaver.
-        if (termPeriod >= 0) {
-          const slot = leaversPer[termPeriod];
-          if (slot !== undefined) leaversPer[termPeriod] = slot + 1;
-        }
-        return;
+      open.lastIndex = index;
+      if (row.employeeName) open.latestName = row.employeeName;
+      if (row.terminationDate !== null) {
+        open.terminationDate = row.terminationDate;
+        countLeaver(open);
       }
+    }
+  });
 
-      // No termination date. Only the **last** spell of an id can be inferred
-      // from absence; an interior gap is unpaid leave, and inferring a
-      // departure from it is what produced a leaver and a joiner for the same
-      // person in the same year.
-      if (spellOrdinal < spells.length - 1) return;
+  // Rehire or id reuse, now that each returning spell's own name is settled.
+  for (const pending of pendingReturns) {
+    const after = pending.spell.latestName ?? "";
+    const sameName =
+      after.length > 0 &&
+      normaliseEmployeeName(pending.previousName) === normaliseEmployeeName(after);
+    bump(sameName ? rehiresPer : idReusesPer, pending.joinedAt);
+  }
 
-      const followingUploads = lastIndex - spell.lastIndex;
-      if (followingUploads >= 2) {
-        const slot = leaversPer[spell.lastIndex];
-        if (slot !== undefined) leaversPer[spell.lastIndex] = slot + 1;
-        inferredPer[spell.lastIndex] = true;
-      } else if (followingUploads >= 1) {
-        // Absent from the one upload that follows, which is not yet two.
-        const slot = unknownPer[spell.lastIndex];
-        if (slot !== undefined) unknownPer[spell.lastIndex] = slot + 1;
-      }
-      // Paid in the final period with no termination date is simply employed.
-    });
+  /**
+   * The absence fallback, over each id's **last** spell only.
+   *
+   * An interior gap is unpaid leave; only the end of the record can be a
+   * departure nobody dated. Two following uploads are required, and inside the
+   * final two periods the answer is "not yet known" rather than 0.
+   */
+  for (const spell of openById.values()) {
+    if (spell.terminationDate !== null) continue;
+
+    const followingUploads = lastIndex - spell.lastIndex;
+    if (followingUploads >= 2) {
+      bump(leaversPer, spell.lastIndex);
+      inferredPer[spell.lastIndex] = true;
+    } else if (followingUploads >= 1) {
+      // Absent from the one upload that follows, which is not yet two.
+      bump(unknownPer, spell.lastIndex);
+    }
+    // Paid in the final period with no termination date is simply employed.
   }
 
   // ---- pass 3: assemble ----

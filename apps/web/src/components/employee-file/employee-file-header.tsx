@@ -66,11 +66,28 @@ export function EmployeeFileHeader({
    * termination only exists once, in the final run, and taking the first slot
    * that has one is the same mistake in the other direction.
    */
-  const hireDateSlot = file.slots.find((slot) => slot.hireDate !== null);
-  const terminationSlot = [...file.slots].reverse().find((slot) => slot.terminationDate !== null);
-  const withFte = file.slots.find((slot) => slot.fte !== null);
-  const latestPaid = [...file.slots].reverse().find((slot) => slot.gross !== null);
+  /**
+   * **Every fact below is the current spell's** (PR 6.3).
+   *
+   * `file.slots` is the whole range, because the slot table and the charts draw
+   * it. Reading the dates off it put the **previous holder's** on this card:
+   * QH-1018's first slot with a hire date is Darren Pike's July, so the header
+   * showed "hired 2021-04-12" above Mia Fonoti's name, and the last slot with a
+   * termination date showed his resignation as hers.
+   */
+  const currentSpell = file.spells[file.spells.length - 1];
+  const spellSlots =
+    currentSpell === undefined
+      ? file.slots
+      : file.slots.filter((slot) => slot.slot.index >= currentSpell.fromIndex);
+
+  const hireDateSlot = spellSlots.find((slot) => slot.hireDate !== null);
+  const terminationSlot = [...spellSlots].reverse().find((slot) => slot.terminationDate !== null);
+  const withFte = spellSlots.find((slot) => slot.fte !== null);
+  const latestPaid = [...spellSlots].reverse().find((slot) => slot.gross !== null);
   const dimensions = Object.entries(latestPaid?.dimensions ?? {});
+
+  const idReuseFlag = file.flags.find((flag) => flag.type === "id_reused_by_another_person");
 
   return (
     <Panel>
@@ -112,12 +129,63 @@ export function EmployeeFileHeader({
           {coverageSentence(file.kpis.coverage)}
         </p>
 
-        {file.presence.status.idMayBeReused && (
-          <Notice tone="warning" title="This id may have been reused">
-            The same external id carries a materially different name after a gap in this range. It
-            is reported rather than resolved: a recycled staff number is a different person, and
-            merging their year is worse than splitting it.
+        {/**
+         * **The id-reuse notice is now critical, and names both people** (PR
+         * 6.3). It was a warning saying the id "may" have been reused; the
+         * rows settle it — a termination date, then a different hire date and
+         * a different name — and the harm is off this screen, in year-to-date
+         * and STP figures that merge two people.
+         */}
+        {idReuseFlag ? (
+          <Notice tone="danger" title="This employee ID has been reused by another person">
+            {idReuseFlag.description}
           </Notice>
+        ) : (
+          file.presence.status.idMayBeReused && (
+            <Notice tone="warning" title="This id may have been reused">
+              The same external id carries a materially different name after a gap in this range. It
+              is reported rather than resolved: a recycled staff number is a different person, and
+              merging their year is worse than splitting it.
+            </Notice>
+          )
+        )}
+
+        {/**
+         * **Earlier spells, collapsed under the current one** (PR 6.3).
+         *
+         * Every figure on this page is the current spell's, so the previous
+         * holders are listed as a record of what the id carried rather than as
+         * part of the file. Their own dates are stated, because "Darren Pike,
+         * to 18 Sep 2026" is a fact from the rows.
+         */}
+        {file.priorSpells.length > 0 && (
+          <details className="rounded-cv-sm border border-cv-line bg-cv-surface-sunken px-3 py-2">
+            <summary className="cursor-pointer text-[13px] font-medium leading-[18px] text-cv-ink-muted">
+              {file.priorSpells.length === 1
+                ? "1 previous holder of this ID"
+                : `${file.priorSpells.length} previous holders of this ID`}
+            </summary>
+            <ul className="m-0 mt-2 list-none space-y-1 p-0">
+              {file.priorSpells.map((spell) => (
+                <li
+                  key={`${spell.ordinal}-${spell.fromLabel}`}
+                  className="text-[13px] leading-[18px] text-cv-ink-muted"
+                >
+                  {spell.latestName ?? file.externalId}
+                  {spell.terminationDate ? `, to ${spell.terminationDate}` : ""}
+                  <span className="text-cv-ink-subtle">
+                    {" "}
+                    · {spell.fromLabel} to {spell.toLabel}
+                    {spell.hireDate ? ` · hired ${spell.hireDate}` : ""}
+                  </span>
+                </li>
+              ))}
+            </ul>
+            <p className="m-0 mt-2 text-xs leading-4 text-cv-ink-subtle">
+              Nothing on this page is compared with an earlier spell. Every figure, flag and change
+              is the current one&apos;s.
+            </p>
+          </details>
         )}
 
         <dl className="m-0 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
