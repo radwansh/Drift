@@ -12,7 +12,34 @@ export interface EmployeeRecord {
   components: Record<string, number | null>;
   grossSalary: number;
   netSalary: number;
+  /**
+   * `employee_snapshots.hire_date` / `.termination_date`, verbatim (PR 6.4).
+   *
+   * Optional, because a company that mapped neither column still compares: the
+   * life-event detection simply finds nothing, which is the honest answer
+   * rather than a guess from presence.
+   */
+  hireDate?: string | null;
+  terminationDate?: string | null;
 }
+
+/** The five statuses. A stored column, and what every consumer switches on. */
+export type ComparisonStatus = "unchanged" | "increased" | "decreased" | "new" | "departed";
+
+/**
+ * **A life event, kept separate from the five statuses** (PR 6.4).
+ *
+ * Not a sixth and seventh `status` value: `status` is stored on
+ * `comparison_results`, buckets the distribution and is what existing code
+ * switches on, so widening it would change the meaning of rows already in the
+ * database. This is orthogonal — somebody can be "decreased" *and* "leaving",
+ * and the reader needs both facts rather than one of them.
+ *
+ *   `leaving`            a termination date in this period, or termination pay
+ *   `first_full_period`  hired part-way through the previous period
+ *   `id_reused`          name **and** hire date both differ across the pair
+ */
+export type ComparisonLifeEvent = "leaving" | "first_full_period" | "id_reused";
 
 export interface MatchedPair {
   employeeExternalId: string;
@@ -20,7 +47,7 @@ export interface MatchedPair {
   department: string | null;
   current: EmployeeRecord | null;
   previous: EmployeeRecord | null;
-  status: "unchanged" | "increased" | "decreased" | "new" | "departed";
+  status: ComparisonStatus;
 }
 
 export interface ComponentDelta {
@@ -44,7 +71,16 @@ export interface ComparisonOutput {
   previousNet: number | null;
   grossDelta: number | null;
   netDelta: number | null;
-  status: "unchanged" | "increased" | "decreased" | "new" | "departed";
+  status: ComparisonStatus;
+  /** PR 6.4. Null for the ordinary case, which is most rows. */
+  lifeEvent: ComparisonLifeEvent | null;
+  /** The current row's hire date, else the previous row's. */
+  hireDate: string | null;
+  terminationDate: string | null;
+  /** The hire date falls inside the current period — a joiner, by date. */
+  joinedInPeriod: boolean;
+  /** The termination date falls inside the current period — a leaver, by date. */
+  leftInPeriod: boolean;
   anomalyFlags: Array<{
     type: string;
     severity: "info" | "warning" | "critical";
@@ -84,8 +120,27 @@ export interface AggregatedSummary {
    */
   incompleteTotals: { grossMissing: number; netMissing: number };
   employeesAffected: { total: number; increased: number; decreased: number; unchanged: number };
+  /**
+   * First appearance in this register, and absence from it.
+   *
+   * Kept, and still the same numbers — several consumers read them, and they
+   * are the honest answer for a company that mapped no dates. They are the
+   * **caption** on the dashboard cards now ("3 no longer paid"), not the
+   * headline: presence is not the same question as employment.
+   */
   newEmployees: number;
   departedEmployees: number;
+  /**
+   * **Joined and left by date** (PR 6.4), which is what the cards lead with.
+   *
+   * Null when no row in either register carries the date, where 0 would be a
+   * claim. May→June 2027 reported 0 departures with Kieran Doyle's termination
+   * dated the 11th on his own row.
+   */
+  joinedByDate: number | null;
+  leftByDate: number | null;
+  /** How many rows carry each life event, for the "N leaving" style captions. */
+  lifeEvents: { leaving: number; firstFullPeriod: number; idReused: number };
   largestIncrease: { employeeName: string; department: string | null; amount: number } | null;
   largestDecrease: { employeeName: string; department: string | null; amount: number } | null;
   averageChange: { absolute: number; percentage: number | null };

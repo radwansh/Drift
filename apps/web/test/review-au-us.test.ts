@@ -7,6 +7,7 @@ import { ensureUser } from "@/server/ensure-user";
 import { payrollPeriodsRouter } from "@/server/routers/payroll-periods";
 import { annualRouter } from "@/server/routers/annual";
 import { comparisonsRouter } from "@/server/routers/comparisons";
+import { employeeFileRouter } from "@/server/routers/employee-file";
 import { suggestColumnRole } from "@saas/payroll-core";
 
 /**
@@ -541,3 +542,572 @@ describe("the first US register, with no category answers", () => {
  * `MISSING_PERIODS` warning is present.
  */
 describe.todo("the US year, once PR 3 supplies the categories to land all 48 files");
+
+/* ======================================================================== */
+/* PR 6 — headcount, joiners and leavers from employment dates              */
+/*                                                                          */
+/* Appended as its own blocks. Nothing above is touched: that setup is the   */
+/* model (identity columns by hand, everything else through                 */
+/* `suggestColumnRole`, no category answers, the corrected April file), and  */
+/* every figure below is the register's own, checked against                */
+/* `samples/au-construction-fy2027/README.md` and `ANSWER_KEY.md` before    */
+/* any of it was coded to.                                                  */
+/* ======================================================================== */
+
+function employeeFileCaller(clerkUserId: string = AU_USER) {
+  return employeeFileRouter.createCaller({ userId: clerkUserId, db: ctx.db } as never);
+}
+
+describe("PR 6.1: employed at the period end, and how many were paid", () => {
+  /**
+   * **The series the review measured, and it reproduces exactly.**
+   *
+   * July to June: 44, 47, 46, 48, 48, 48, 48, 50, 47, 47, 50, 49. Three of
+   * those differ from the register's row count, and each difference is a final
+   * pay: September has 47 rows and Darren Pike left on the 18th; March has 50
+   * and the three redundancies are dated the 25th; June has 50 and Kieran Doyle
+   * left on the 11th.
+   */
+  it("counts the employed series, not the row counts", async () => {
+    const summary = await annualCaller().getSummary({ year: 2026 });
+    const actual = summary.periods.filter((p) => p.kind === "actual");
+
+    expect(actual.map((p) => p.headcount)).toEqual([
+      44, 47, 46, 48, 48, 48, 48, 50, 47, 47, 50, 49,
+    ]);
+    // Everyone on every register was paid something, so "paid" is the row count.
+    expect(actual.map((p) => p.paid)).toEqual([44, 47, 47, 48, 48, 48, 48, 50, 50, 47, 50, 50]);
+  });
+
+  it("averages 47.67, which is the turnover denominator", async () => {
+    const summary = await annualCaller().getSummary({ year: 2026 });
+    expect(summary.avgHeadcountYtd).toBeCloseTo(47.6667, 3);
+  });
+
+  /**
+   * **The KPI card and the Employee File list now agree: 49.**
+   *
+   * This is the headline defect. The card led with June's row count, 50, while
+   * the list counted 49 currently employed from the same rows on the same day.
+   */
+  it("shows 49 for June, the same as the Employee File list", async () => {
+    const summary = await annualCaller().getSummary({ year: 2026 });
+    const actual = summary.periods.filter((p) => p.kind === "actual");
+    const june = actual[actual.length - 1];
+
+    expect(june?.headcount).toBe(49);
+    expect(june?.paid).toBe(50);
+
+    const list = await employeeFileCaller().list({
+      year: 2026,
+      range: "ytd",
+      scope: "currently_employed",
+      pageSize: 100,
+    });
+
+    expect(list.counts.currentlyEmployed).toBe(49);
+    expect(june?.headcount).toBe(list.counts.currentlyEmployed);
+  });
+});
+
+describe("PR 6.2: joiners, leavers and turnover by date", () => {
+  /**
+   * **Five leavers, in the months they left.**
+   *
+   * The register holds five terminations: Darren Pike on 18 September, the
+   * three March redundancies on the 25th, and Kieran Doyle on 11 June. The
+   * presence diff found four, put each a month late, and missed Kieran
+   * entirely — June is the last upload, so nothing follows it to be absent
+   * from.
+   */
+  it("counts five leavers, in September, March and June", async () => {
+    const summary = await annualCaller().getSummary({ year: 2026 });
+
+    expect(summary.headcount.perPeriod.map((p) => p.leavers)).toEqual([
+      0, 0, 1, 0, 0, 0, 0, 0, 3, 0, 0, 1,
+    ]);
+    expect(summary.headcount.leaverTotal).toBe(5);
+    // Every one of them from a date on the row, not from an absence.
+    expect(summary.headcount.perPeriod.every((p) => p.leaverBasis === "termination_date")).toBe(
+      true,
+    );
+    expect(summary.headcount.terminationDatesMapped).toBe(true);
+    expect(summary.headcount.leaversUnknownTotal).toBe(0);
+  });
+
+  it("reports turnover of 10.5%, as one figure for a complete year", async () => {
+    const summary = await annualCaller().getSummary({ year: 2026 });
+
+    // 5 / 47.6667 = 10.4895%, which prints as 10.5%.
+    expect(summary.headcount.turnoverRate).toBeCloseTo(10.4895, 3);
+    // A complete year annualises to itself, so the UI shows one figure rather
+    // than "10.5% · 10.5% annualised".
+    expect(summary.headcount.complete).toBe(true);
+    expect(summary.headcount.annualisedTurnoverRate).toBeCloseTo(
+      summary.headcount.turnoverRate ?? 0,
+      6,
+    );
+  });
+
+  /**
+   * Joiners by hire date: three site workers on 3 August, a project engineer
+   * and a scaffolder in October, two apprentices on 1 February, three on 4 May.
+   * **July is 0, not "not known"** — the first period of a year reads hire
+   * dates like any other.
+   */
+  it("counts joiners by hire date, the first period included", async () => {
+    const summary = await annualCaller().getSummary({ year: 2026 });
+
+    expect(summary.headcount.perPeriod.map((p) => p.joiners)).toEqual([
+      0, 3, 0, 2, 0, 0, 0, 2, 0, 0, 3, 0,
+    ]);
+    expect(summary.headcount.joinerTotal).toBe(10);
+    expect(summary.headcount.perPeriod[0]?.joiners).toBe(0);
+  });
+
+  /**
+   * **QH-1018's February is an id reuse, not a rehire.** Mia Fonoti is a
+   * different person from Darren Pike, so she counts as a joiner but not as
+   * somebody returning.
+   */
+  it("separates the one recycled id from rehires", async () => {
+    const summary = await annualCaller().getSummary({ year: 2026 });
+
+    expect(summary.headcount.idReuseTotal).toBe(1);
+    expect(summary.headcount.rehireTotal).toBe(0);
+    expect(summary.headcount.perPeriod[7]?.idReuses).toBe(1);
+  });
+});
+
+describe("PR 6.5: the department drill-down shows the fiscal year", () => {
+  /**
+   * **The drill-down read the calendar year.** `validPeriodsCte` was called
+   * without the fiscal start month, so an Australian company on a July year got
+   * January–December 2026: 49 employees with at most six periods each and AUD
+   * 2,554,293.38, under a dialog header stating the full-year figure. All five
+   * 2027 joiners were missing.
+   */
+  it("sums to the fiscal year's gross, not a calendar slice of it", async () => {
+    const result = await annualCaller().drillDownEmployees({
+      year: 2026,
+      periodType: "monthly",
+      currency: "AUD",
+      limit: 500,
+    });
+
+    const total = result.employees.reduce((sum, e) => sum + e.gross, 0);
+    expect(total).toBeCloseTo(5_279_764.71, 2);
+  });
+
+  /**
+   * Period counts prove the window: Jarrah Williams was made redundant in
+   * March, so he has nine of the twelve months, and Rhys Calder joined on 3
+   * August, so he has eleven.
+   */
+  it("gives Jarrah Williams nine periods and Rhys Calder eleven", async () => {
+    const result = await annualCaller().drillDownEmployees({
+      year: 2026,
+      periodType: "monthly",
+      currency: "AUD",
+      limit: 500,
+    });
+
+    const byName = new Map(result.employees.map((e) => [e.employeeName, e]));
+    expect(byName.get("Jarrah Williams")?.periodCount).toBe(9);
+    expect(byName.get("Rhys Calder")?.periodCount).toBe(11);
+  });
+
+  /**
+   * **One row per person.** Grouping by department as well split anybody who
+   * transferred into two rows, so the rows stopped summing to the year — and
+   * the name came from `MAX(employee_name)`, which is the *alphabetical*
+   * maximum rather than the latest.
+   */
+  it("lists each employee once, under their latest name", async () => {
+    const result = await annualCaller().drillDownEmployees({
+      year: 2026,
+      periodType: "monthly",
+      currency: "AUD",
+      limit: 500,
+    });
+
+    const ids = result.employees.map((e) => e.employeeExternalId);
+    expect(new Set(ids).size).toBe(ids.length);
+
+    // QH-1018 is Mia Fonoti now. Alphabetically, "Darren Pike" is the maximum.
+    const reused = result.employees.find((e) => e.employeeExternalId === "QH-1018");
+    expect(reused?.employeeName).toBe("Mia Fonoti");
+  });
+});
+
+/**
+ * **An unpaid month is not a departure.**
+ *
+ * Last, because it mutates the register. Tyler Whitcombe (QH-1030) worked 1–2
+ * April and then went off on an insurer-paid workers' compensation claim, so he
+ * is in the corrected April file and this year never exercises the absence
+ * path. Deleting that one row makes it: he vanishes for a month with no
+ * termination date and is back in May, which the presence diff scored as one
+ * leaver **plus** one joiner. The answer must stay five leavers and ten
+ * joiners.
+ */
+describe("PR 6.2: an absence with no termination date, on the register itself", () => {
+  it("still finds five leavers with QH-1030's April row deleted", async () => {
+    const april = periodIds[9];
+    expect(april).toBeTruthy();
+
+    const before = await ctx.db.execute(sql`
+      SELECT employee_name AS "employeeName", department, gross_salary AS "grossSalary",
+             net_salary AS "netSalary", currency_code AS "currencyCode", components,
+             hire_date AS "hireDate", termination_date AS "terminationDate",
+             fte, dimensions
+        FROM employee_snapshots
+       WHERE payroll_period_id = ${april} AND employee_external_id = 'QH-1030'
+    `);
+    expect(before.rows).toHaveLength(1);
+
+    await ctx.db.execute(sql`
+      DELETE FROM employee_snapshots
+       WHERE payroll_period_id = ${april} AND employee_external_id = 'QH-1030'
+    `);
+
+    try {
+      // A different `forecastMethod` is a different memo key, so the 30-second
+      // per-input memo cannot answer with a summary computed before the delete.
+      const summary = await annualCaller().getSummary({
+        year: 2026,
+        forecastMethod: "average",
+      });
+
+      expect(summary.headcount.leaverTotal).toBe(5);
+      expect(summary.headcount.joinerTotal).toBe(10);
+      // April now has 46 rows, and he is still employed through it.
+      expect(summary.headcount.perPeriod[9]?.notPaidPossiblyUnpaidLeave).toBe(1);
+      expect(summary.headcount.perPeriod[9]?.leavers).toBe(0);
+      expect(summary.headcount.perPeriod[10]?.joiners).toBe(3);
+    } finally {
+      const row = before.rows[0] as Record<string, unknown>;
+      await ctx.db.execute(sql`
+        INSERT INTO employee_snapshots
+          (payroll_period_id, employee_external_id, employee_name, department,
+           gross_salary, net_salary, currency_code, components, hire_date,
+           termination_date, fte, dimensions)
+        VALUES (${april}, 'QH-1030', ${row.employeeName}, ${row.department},
+                ${row.grossSalary}, ${row.netSalary}, ${row.currencyCode},
+                ${JSON.stringify(row.components)}::jsonb, ${row.hireDate},
+                ${row.terminationDate}, ${row.fte},
+                ${JSON.stringify(row.dimensions)}::jsonb)
+      `);
+    }
+  });
+});
+
+describe("PR 6.3: a recycled id is two people", () => {
+  /**
+   * **Answer key mistake 7.** QH-1018 was Darren Pike, a labourer who resigned
+   * on 18 September 2026, and is Mia Fonoti, an apprentice carpenter hired on 1
+   * February 2027.
+   *
+   * The file called this "Rehired" and then compared the two of them: a change
+   * log reading "Base rate · Ordinary Hours 3,856.19 → 2,988.77 (−22.49%)" and
+   * "Labourer → Apprentice Carpenter", and a February flag blaming a 39.9% net
+   * fall on "Unused Annual Leave on Termination" — which was Darren's final pay
+   * set against Mia's first.
+   */
+  it("reads 'Mia Fonoti · hired 1 Feb 2027', and not 'Rehired'", async () => {
+    const { file } = await employeeFileCaller().get({
+      externalId: "QH-1018",
+      year: 2026,
+      range: "ytd",
+    });
+
+    expect(file.latestName).toBe("Mia Fonoti");
+    expect(file.currentSpellHireDate).toBe("2027-02-01");
+    expect(file.presence.status.kind).not.toBe("rehired");
+    // Darren is not a prior *name* of Mia's — he is a previous holder.
+    expect(file.priorNames).toEqual([]);
+
+    /**
+     * The header reads its dates off the current spell's slots, so the hire
+     * date on the card is Mia's. It took the **first** slot in the range with a
+     * hire date, which is Darren's July, and printed "hired 2021-04-12" above
+     * her name — and the last slot with a termination date, which is his
+     * resignation, as hers.
+     */
+    const currentSpell = file.spells[file.spells.length - 1];
+    const spellSlots = file.slots.filter((s) => s.slot.index >= (currentSpell?.fromIndex ?? 0));
+    expect(spellSlots.find((s) => s.hireDate !== null)?.hireDate).toBe("2027-02-01");
+    expect(spellSlots.some((s) => s.terminationDate !== null)).toBe(false);
+  });
+
+  it("lists Darren Pike as a previous holder, to 18 Sep 2026", async () => {
+    const { file } = await employeeFileCaller().get({
+      externalId: "QH-1018",
+      year: 2026,
+      range: "ytd",
+    });
+
+    expect(file.spells).toHaveLength(2);
+    expect(file.priorSpells).toHaveLength(1);
+
+    const previous = file.priorSpells[0];
+    expect(previous?.latestName).toBe("Darren Pike");
+    expect(previous?.terminationDate).toBe("2026-09-18");
+    expect(previous?.hireDate).toBe("2021-04-12");
+  });
+
+  /** Critical, because year-to-date and STP figures under one id merge two people. */
+  it("raises a critical id-reuse flag naming both people and both dates", async () => {
+    const { file } = await employeeFileCaller().get({
+      externalId: "QH-1018",
+      year: 2026,
+      range: "ytd",
+    });
+
+    const flag = file.flags.find((f) => f.type === "id_reused_by_another_person");
+    expect(flag?.severity).toBe("critical");
+    expect(flag?.description).toBe(
+      "Employee ID QH-1018 was Darren Pike until 18 Sep 2026 and is Mia Fonoti from 1 Feb 2027. " +
+        "Year-to-date and STP figures under this ID merge two people.",
+    );
+  });
+
+  /**
+   * **Nothing is compared across the spells.** Every change-log entry and
+   * every flag sits inside Mia's own run of months, so none of them can reach
+   * back to September.
+   */
+  it("compares nothing between February and September", async () => {
+    const { file } = await employeeFileCaller().get({
+      externalId: "QH-1018",
+      year: 2026,
+      range: "ytd",
+    });
+
+    const current = file.spells[1];
+    expect(current?.fromIndex).toBe(8);
+
+    // Mia's spell starts at slot 8 (February). Nothing derived may name a
+    // slot before it.
+    for (const entry of file.changeLog) {
+      expect(entry.toIndex, JSON.stringify(entry)).toBeGreaterThanOrEqual(8);
+      if (entry.fromIndex !== null) {
+        expect(entry.fromIndex, JSON.stringify(entry)).toBeGreaterThanOrEqual(8);
+      }
+    }
+    for (const flag of file.flags) {
+      if (flag.slotIndex === null) continue;
+      expect(flag.slotIndex, JSON.stringify(flag)).toBeGreaterThanOrEqual(8);
+    }
+
+    /**
+     * The specific entries the review named are gone.
+     *
+     * Asserted on the **values**, not on the entry kinds: Mia is a first-year
+     * apprentice whose own rate moves during her five months, so a `base_rate`
+     * entry inside her spell is a real change and must survive. What must not
+     * survive is any entry carrying Darren's figures — his 3,856.19 base, his
+     * name, or his job title.
+     */
+    const serialised =
+      JSON.stringify(file.changeLog) +
+      // Every flag **except** the id-reuse one, which exists precisely to name
+      // the previous holder and is the one thing allowed across the boundary.
+      JSON.stringify(file.flags.filter((f) => f.type !== "id_reused_by_another_person"));
+
+    expect(serialised).not.toContain("Darren");
+    expect(serialised).not.toContain("3856.19");
+    expect(serialised).not.toContain("Labourer");
+    // His final pay is a termination component, so if anything reached across
+    // the boundary it would be this.
+    expect(serialised).not.toContain("Unused Annual Leave on Termination");
+  });
+
+  it("counts averages and tenure on the current spell only", async () => {
+    const { file } = await employeeFileCaller().get({
+      externalId: "QH-1018",
+      year: 2026,
+      range: "ytd",
+    });
+
+    // Mia was paid February to June: five slots, not the id's eight.
+    expect(file.kpis.coverage.paid).toBe(5);
+
+    const average = file.kpis.averageGrossPerPaidPeriod;
+    expect(average.ok).toBe(true);
+    if (average.ok) {
+      // Darren's final pay of 7,000-odd would pull this up if it were included.
+      expect(average.value.periods).toBeLessThanOrEqual(5);
+    }
+
+    // Tenure is Mia's, from 1 February — not Darren's from 2021.
+    expect(file.presence.tenureMonths).toBeLessThanOrEqual(5);
+  });
+
+  /** Spells are computed from rows the file already loads, not a new query. */
+  it("stays within the 3-round-trip budget", async () => {
+    ctx.resetRoundTrips();
+    await employeeFileCaller().get({ externalId: "QH-1018", year: 2026, range: "ytd" });
+    expect(ctx.roundTrips()).toBe(3);
+  });
+});
+
+describe("PR 6.4: leaving and first full period, said as life events", () => {
+  /** Run one consecutive pair and return its comparison. */
+  async function pairAt(index: number) {
+    const previous = periodIds[index - 1];
+    const current = periodIds[index];
+    expect(previous && current).toBeTruthy();
+    return comparisonsCaller().run({
+      previousPeriodId: previous!,
+      currentPeriodId: current!,
+    });
+  }
+
+  /**
+   * **February to March 2027: three people left, and none of them is a
+   * warning.** Jarrah Williams, Sione Tupou and Samuel Ng were made redundant
+   * on 25 March, paid notice and unused leave. Their nets move by tens of
+   * percent, which the comparison reported the same way it reports mistake 4 —
+   * a rate keyed as 64.50 instead of 46.50.
+   */
+  it("reports three leaving in Feb→Mar, with no warning on any of them", async () => {
+    const { summary, results } = await pairAt(8);
+
+    expect(summary.leftByDate).toBe(3);
+    expect(summary.lifeEvents.leaving).toBe(3);
+
+    const leaving = results.filter((r) => r.lifeEvent === "leaving");
+    expect(leaving.map((r) => r.employeeName).sort()).toEqual([
+      "Jarrah Williams",
+      "Samuel Ng",
+      "Sione Tupou",
+    ]);
+
+    for (const person of leaving) {
+      const severities = (person.anomalyFlags ?? []).map((f) => f.severity);
+      expect(severities, `${person.employeeName}: ${JSON.stringify(person.anomalyFlags)}`)
+        .not.toContain("warning");
+      expect(severities, person.employeeName).not.toContain("critical");
+    }
+
+    // And the note explains the movement rather than reporting it.
+    const note = (leaving[0]?.anomalyFlags ?? []).find(
+      (f) => f.type === "net_change_beyond_tolerance",
+    );
+    if (note) {
+      expect(note.severity).toBe("info");
+      expect(note.description).toMatch(/Final pay includes/);
+    }
+  });
+
+  /**
+   * **May to June 2027: one leaving.** Kieran Doyle resigned on 11 June, and
+   * "Departed" was 0 — June is the last upload, so presence had nothing to
+   * compare against.
+   */
+  it("reports one leaving in May→Jun, where departed was 0", async () => {
+    const { summary, results } = await pairAt(11);
+
+    expect(summary.leftByDate).toBe(1);
+    expect(summary.departedEmployees).toBe(0);
+
+    const leaving = results.filter((r) => r.lifeEvent === "leaving");
+    expect(leaving.map((r) => r.employeeName)).toEqual(["Kieran Doyle"]);
+  });
+
+  /**
+   * **October to November 2026: two first full periods.** Ella Whitford
+   * started on 6 October and Nathan Bose on 12 October, so November is their
+   * first whole month — up 15.8% and 46.7%, and neither is a mistake.
+   */
+  it("reports two first full periods in Oct→Nov", async () => {
+    const { summary, results } = await pairAt(4);
+
+    expect(summary.lifeEvents.firstFullPeriod).toBe(2);
+
+    const first = results.filter((r) => r.lifeEvent === "first_full_period");
+    expect(first.map((r) => r.employeeName).sort()).toEqual(["Ella Whitford", "Nathan Bose"]);
+
+    for (const person of first) {
+      const movement = (person.anomalyFlags ?? []).find(
+        (f) => f.type === "net_change_beyond_tolerance",
+      );
+      if (movement) expect(movement.severity).toBe("info");
+    }
+  });
+
+  /**
+   * **The five statuses are unchanged**, which is the point of keeping the
+   * life events separate: `status` is a stored column and the distribution's
+   * buckets, and a leaver is still whatever their pay movement makes them.
+   */
+  it("leaves the five statuses alone", async () => {
+    const { results } = await pairAt(8);
+
+    const statuses = new Set(results.map((r) => r.status));
+    for (const status of statuses) {
+      expect(["unchanged", "increased", "decreased", "new", "departed"]).toContain(status);
+    }
+
+    const jarrah = results.find((r) => r.employeeName === "Jarrah Williams");
+    expect(jarrah?.lifeEvent).toBe("leaving");
+    // Still in March's register, so not "departed".
+    expect(jarrah?.status).not.toBe("departed");
+  });
+
+  /**
+   * **Mistake 4 is still a warning.** Ethan Marsh's rate was keyed as 64.50
+   * instead of 46.50 for November and December. He is not leaving and not
+   * starting, so nothing about him is downgraded — which is the test that the
+   * downgrade is per flag and per life event rather than blanket.
+   */
+  it("still raises Ethan Marsh's keyed rate as a warning in Oct→Nov", async () => {
+    const { results } = await pairAt(4);
+
+    const ethan = results.find((r) => r.employeeName === "Ethan Marsh");
+    expect(ethan?.lifeEvent).toBeNull();
+    const severities = (ethan?.anomalyFlags ?? []).map((f) => f.severity);
+    expect(severities).toContain("warning");
+  });
+
+  /**
+   * **The one review figure for this PR that does not reproduce.**
+   *
+   * The review asks that the Jan→Feb 2027 comparison show QH-1018 as an id
+   * reuse rather than "new". It cannot, and the answer key says why itself:
+   * "In the month-to-month comparisons this looks like an ordinary new
+   * starter." Darren Pike's last row is September, so QH-1018 is **absent from
+   * October, November, December and January**. A comparison of two registers
+   * sees no row on the previous side — the same thing it sees for a genuine
+   * new starter — and the evidence that distinguishes them is four months
+   * earlier, outside both inputs.
+   *
+   * Inferring it would mean reading the id's whole history inside a pairwise
+   * comparison, which is the Employee File's job and is where the critical
+   * flag above is raised. What the comparison *can* do is catch a reuse inside
+   * one consecutive pair, where both rows are present and the name and hire
+   * date both differ; `packages/payroll-core/src/life-events.test.ts` pins
+   * that, and this test records the gap rather than hiding it.
+   */
+  it("cannot see QH-1018's reuse in Jan→Feb, because January has no row for it", async () => {
+    const { results } = await pairAt(7);
+
+    const reused = results.find((r) => r.employeeExternalId === "QH-1018");
+    expect(reused?.employeeName).toBe("Mia Fonoti");
+    expect(reused?.previousNet).toBeNull();
+    expect(reused?.status).toBe("new");
+    // Her hire date is in February, so she reads as a joiner by date — which
+    // is true of her, and says nothing about the id's previous holder.
+    expect(reused?.joinedInPeriod).toBe(true);
+    expect(reused?.lifeEvent).toBeNull();
+
+    // The Employee File is where the reuse is caught.
+    const { file } = await employeeFileCaller().get({
+      externalId: "QH-1018",
+      year: 2026,
+      range: "ytd",
+    });
+    expect(file.flags.some((f) => f.type === "id_reused_by_another_person")).toBe(true);
+  });
+});

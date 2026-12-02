@@ -163,10 +163,42 @@ describe("getSummary on Postgres (finding C1)", () => {
     expect(otherSummary.bridge.actual.gross).toBeCloseTo(90_000_000, 2);
   });
 
-  it("detects joiners and leavers across the seeded periods", async () => {
+  /**
+   * **E2 is absent in March, and that is not yet a departure** (PR 6.2).
+   *
+   * These three periods map neither `hire_date` nor `termination_date`, so the
+   * only evidence about E2 is one upload they do not appear in. The absence
+   * rule wants **two** before it will call a leaver, because one forgotten
+   * month — or a month of unpaid leave — is not somebody leaving: that is
+   * exactly the reading that made an unpaid workers' compensation month count
+   * as one leaver plus one joiner when they came back.
+   *
+   * So the answer is "not yet known" rather than 1, and rather than 0. A
+   * register that carries termination dates reports a number for every period,
+   * the last one included, which `review-au-us.test.ts` pins against a year
+   * whose answers are written down.
+   */
+  it("will not call a leaver from one absence with no termination date", async () => {
     const summary = await callerFor(acme, "admin").getSummary({ year: 2026 });
-    // E2 is absent in March.
-    expect(summary.headcount.leaverTotal).toBe(1);
+
+    expect(summary.headcount.leaverTotal).toBe(0);
+    expect(summary.headcount.leaversUnknownTotal).toBe(1);
+    expect(summary.headcount.terminationDatesMapped).toBe(false);
+
+    const february = summary.headcount.perPeriod[1];
+    expect(february?.leavers).toBeNull();
+    expect(february?.leaverBasis).toBe("not_yet_known");
+  });
+
+  it("counts employed at the period end, and says how many were paid", async () => {
+    const summary = await callerFor(acme, "admin").getSummary({ year: 2026 });
+    const actual = summary.periods.filter((p) => p.kind === "actual");
+
+    // Two in January and February, one in March. With no dates mapped these
+    // are the row counts, which is the honest reading of "nothing says who was
+    // still employed".
+    expect(actual.map((p) => p.headcount)).toEqual([2, 2, 1]);
+    expect(actual.map((p) => p.paid)).toEqual([2, 2, 1]);
   });
 });
 

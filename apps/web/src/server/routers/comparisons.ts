@@ -159,6 +159,11 @@ export const comparisonsRouter = router({
           components: s.components as Record<string, number | null>,
           grossSalary: Number(s.grossSalary),
           netSalary: Number(s.netSalary),
+          // PR 6.4: the dates are already on the row, and are what let the
+          // comparison say "leaving" in the month somebody is paid off rather
+          // than "departed" in the month after.
+          hireDate: s.hireDate,
+          terminationDate: s.terminationDate,
         }));
 
       const [run] = await ctx.db.insert(comparisonRuns).values({
@@ -173,10 +178,23 @@ export const comparisonsRouter = router({
         const { results, summary } = runComparison(
           toEmployeeRecord(currentSnapshots),
           toEmployeeRecord(previousSnapshots),
-          // Step 8a: the currency decides how many decimals every figure keeps
-          // and what counts as a change at all. Without it a KWD one-fils
-          // movement rounded to zero and read as "unchanged".
-          { currency },
+          {
+            // Step 8a: the currency decides how many decimals every figure keeps
+            // and what counts as a change at all. Without it a KWD one-fils
+            // movement rounded to zero and read as "unchanged".
+            currency,
+            // PR 6.4: the two windows, so a hire or termination date can be
+            // placed in one of them. Both periods were already loaded above.
+            currentPeriod: {
+              start: currentPeriod.periodStart,
+              end: currentPeriod.periodEnd,
+            },
+            previousPeriod: {
+              start: previousPeriod.periodStart,
+              end: previousPeriod.periodEnd,
+            },
+            previousPeriodLabel: `${previousPeriod.periodStart} to ${previousPeriod.periodEnd}`,
+          },
         );
 
         const values = results.map((r) => ({

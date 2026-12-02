@@ -46,6 +46,18 @@ export function toIsoDate(v: string | Date): string {
   return v.length >= 10 ? v.slice(0, 10) : v;
 }
 
+/**
+ * The same, for a nullable `date` column.
+ *
+ * `hire_date` and `termination_date` are both nullable — a company that never
+ * mapped the column has null in every row — and null must stay null rather
+ * than becoming "1970-01-01", which is what coercing it through `Date` does.
+ */
+export function toIsoDateOrNull(v: string | Date | null): string | null {
+  if (v === null) return null;
+  return toIsoDate(v);
+}
+
 export function toIsoTimestamp(v: string | Date): string {
   if (v instanceof Date) return v.toISOString();
   const parsed = new Date(v);

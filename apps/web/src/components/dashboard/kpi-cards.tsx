@@ -74,15 +74,39 @@ export function KpiCards({ summary, currency, previousLabel }: KpiCardsProps) {
             : `Nobody was paid more than${previousLabel ? ` in ${previousLabel}` : " before"}`
         }
       />
+      {/**
+       * **Joined and Left count by date, with presence as the caption** (PR
+       * 6.4).
+       *
+       * These led with "appeared in this register" and "absent from this
+       * register", which is not the same question. A final pay is the period
+       * somebody leaves *in*, so "Departed" could only ever notice the period
+       * after — May→June 2027 of the Australian year showed 0 departures with
+       * Kieran Doyle's termination dated the 11th on his own row.
+       *
+       * The presence figures stay, underneath, because they are a real and
+       * different fact: somebody can stop being paid without a termination
+       * date, and that is worth seeing. Where no date is mapped at all the
+       * by-date figure is null and the presence count leads instead — never a
+       * confident 0.
+       */}
       <KpiCard
-        label="New employees"
-        value={summary.newEmployees.toLocaleString("en-US")}
-        caption={`Joined${since}`}
+        label="Joined"
+        value={(summary.joinedByDate ?? summary.newEmployees).toLocaleString("en-US")}
+        caption={
+          summary.joinedByDate === null
+            ? `First appearance${since}`
+            : `By hire date${since} · ${summary.newEmployees} newly on the register`
+        }
       />
       <KpiCard
-        label="Departed employees"
-        value={summary.departedEmployees.toLocaleString("en-US")}
-        caption={`Left${since}`}
+        label="Left"
+        value={(summary.leftByDate ?? summary.departedEmployees).toLocaleString("en-US")}
+        caption={
+          summary.leftByDate === null
+            ? `No longer paid${since}`
+            : `By termination date${since} · ${summary.departedEmployees} no longer paid`
+        }
       />
       <KpiCard
         label="Largest decrease"

@@ -11,6 +11,15 @@ function makeSummary(overrides: Partial<AggregatedSummary> = {}): AggregatedSumm
     employeesAffected: { total: 100, increased: 30, decreased: 10, unchanged: 60 },
     newEmployees: 3,
     departedEmployees: 2,
+    /**
+     * Null, not 0: this fixture maps no hire or termination dates, and the
+     * by-date counts mean "no row in either register carried the date". A 0
+     * would be a claim that nobody joined or left, which is the mistake the
+     * nullable type exists to prevent.
+     */
+    joinedByDate: null,
+    leftByDate: null,
+    lifeEvents: { leaving: 0, firstFullPeriod: 0, idReused: 0 },
     largestIncrease: { employeeName: "Alice Smith", department: "Engineering", amount: 2500 },
     largestDecrease: { employeeName: "Bob Jones", department: "Sales", amount: -1800 },
     averageChange: { absolute: 150, percentage: 2.1 },
@@ -26,13 +35,34 @@ function makeSummary(overrides: Partial<AggregatedSummary> = {}): AggregatedSumm
       { component: "bonus", totalChange: 3000, employeeCount: 15 },
     ],
     departmentBreakdown: [
-      { department: "Engineering", headcountCurrent: 50, headcountPrevious: 48, totalCurrent: 500000, totalPrevious: 480000, absoluteChange: 20000, percentageChange: 4.17 },
+      {
+        department: "Engineering",
+        headcountCurrent: 50,
+        headcountPrevious: 48,
+        totalCurrent: 500000,
+        totalPrevious: 480000,
+        absoluteChange: 20000,
+        percentageChange: 4.17,
+      },
     ],
     topMovers: [
-      { employeeName: "Alice Smith", department: "Engineering", previousNet: 8000, currentNet: 10500, changeAmount: 2500, changePercentage: 31.25 },
+      {
+        employeeName: "Alice Smith",
+        department: "Engineering",
+        previousNet: 8000,
+        currentNet: 10500,
+        changeAmount: 2500,
+        changePercentage: 31.25,
+      },
     ],
     anomalies: [
-      { employeeId: "E123", employeeName: "Charlie Brown", type: "large_change_no_explanation", severity: "warning", description: "Net changed by 45% but no individual component changed" },
+      {
+        employeeId: "E123",
+        employeeName: "Charlie Brown",
+        type: "large_change_no_explanation",
+        severity: "warning",
+        description: "Net changed by 45% but no individual component changed",
+      },
     ],
     ...overrides,
   };
@@ -54,7 +84,13 @@ describe("generateNarrative", () => {
   it("sets critical severity for critical anomalies", async () => {
     const summary = makeSummary({
       anomalies: [
-        { employeeId: "E999", employeeName: "Critical Case", type: "duplicate_employee", severity: "critical", description: "Duplicate employee record detected" },
+        {
+          employeeId: "E999",
+          employeeName: "Critical Case",
+          type: "duplicate_employee",
+          severity: "critical",
+          description: "Duplicate employee record detected",
+        },
       ],
     });
     const result = await generateNarrative(summary, "Test Co", "Q2", "Q1", "USD");

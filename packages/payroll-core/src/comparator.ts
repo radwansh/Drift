@@ -5,6 +5,7 @@ import { calculateDelta } from "./delta-calculator";
 import { classifyMatchedPairs } from "./classifier";
 import { detectAnomalies, type AnomalyTolerances } from "./anomaly-detector";
 import { aggregateResults } from "./aggregator";
+import { detectLifeEvent, lifeEventNote, type PeriodWindow } from "./life-events";
 import { minorUnits } from "./money";
 
 export interface ComparisonResult {
@@ -87,7 +88,98 @@ export interface ComparisonOptions {
    * Omitted, `DEFAULT_TOLERANCES` applies.
    */
   tolerances?: Partial<AnomalyTolerances>;
+  /**
+   * The two period windows, so a hire or termination date can be placed in one
+   * of them (PR 6.4).
+   *
+   * Omitted, no life event is detected from a date — termination *pay* is still
+   * found, because that is on the row rather than in the calendar. A comparison
+   * run without them behaves exactly as it did before.
+   */
+  currentPeriod?: PeriodWindow;
+  previousPeriod?: PeriodWindow;
+  /** A label for the previous period, for the "first full period" note. */
+  previousPeriodLabel?: string;
 }
+
+type AnomalyFlag = NonNullable<ComparisonOutput["anomalyFlags"]>[number];
+
+/**
+ * A life event turns a **pay-movement** warning into an info note that
+ * explains the movement, and leaves everything else alone (PR 6.4).
+ *
+ * The three things this must get right:
+ *
+ *   - **critical stays critical.** A negative net is a negative net whether or
+ *     not somebody is leaving, and being paid after a termination date is
+ *     *more* interesting on a leaver, not less. Downgrading by employee rather
+ *     than by flag is how a real problem would have been hidden behind a life
+ *     event.
+ *   - only flags about the movement are rewritten. A reconciliation breach or a
+ *     missing-component flag is not explained by somebody leaving, so it keeps
+ *     its severity and its own words.
+ *   - the note **says what the movement is**, rather than that there was one:
+ *     "Final pay includes Unused Annual Leave on Termination 4,454.64."
+ */
+function applyLifeEvent(
+  flags: readonly AnomalyFlag[],
+  event: ReturnType<typeof detectLifeEvent>,
+  previousPeriodLabel?: string,
+): AnomalyFlag[] {
+  const extra: AnomalyFlag[] = [];
+
+  // Paid after the termination date had passed: either an overpayment to
+  // recover or a wrong date. Raised here because nothing else looks at the
+  // relationship between a date and a period window.
+  if (event.paidAfterTermination) {
+    extra.push({
+      type: "paid_after_termination",
+      severity: "critical",
+      description: `Paid in this period although the termination date is ${event.terminationDate}, which is before it began.`,
+    });
+  }
+
+  if (event.lifeEvent === null) return [...flags, ...extra];
+
+  const note = lifeEventNote(event, previousPeriodLabel);
+
+  const rewritten = flags.map((flag) => {
+    if (flag.severity === "critical") return flag;
+    if (!MOVEMENT_FLAGS.has(flag.type)) return flag;
+    return { type: flag.type, severity: "info" as const, description: note };
+  });
+
+  return [...rewritten, ...extra];
+}
+
+/**
+ * The flag types that are **about the size of the movement**, and so are
+ * explained by a life event rather than merely softened by one.
+ *
+ * A closed set, named here rather than guessed from the severity: a flag added
+ * later is loud until somebody decides it belongs in this list, which is the
+ * safe direction for the default to point.
+ */
+const MOVEMENT_FLAGS = new Set([
+  // "Net fell 39.9%, mostly from Unused Annual Leave on Termination."
+  "net_change_beyond_tolerance",
+  // "Base pay fell 59.1%" — a part-month, which is what leaving looks like.
+  "base_rate_change",
+]);
+
+/**
+ * Deliberately **not** in that set, though both fire on these employees:
+ *
+ *   `new_component_with_value` / `component_removed_with_value` are already
+ *   `info` and already name the component, so they read correctly as they are —
+ *   "Unused Annual Leave on Termination appears for the first time, at
+ *   4,454.64" is the explanation, not a complaint.
+ *
+ *   `employer_contribution_missing` is about a column that may not be mapped.
+ *   Leaving does not explain it, and the three super mistakes in the Australian
+ *   register are exactly the thing it exists to catch.
+ */
+
 
 export function runComparison(
   currentEmployees: EmployeeRecord[],
@@ -124,6 +216,11 @@ export function runComparison(
       decimals,
     );
 
+    const event = detectLifeEvent(pair, {
+      currentPeriod: opts.currentPeriod,
+      previousPeriod: opts.previousPeriod,
+    });
+
     const comparisonOutput: ComparisonOutput = {
       employeeExternalId: pair.employeeExternalId,
       employeeName: pair.employeeName,
@@ -138,15 +235,22 @@ export function runComparison(
       grossDelta,
       netDelta,
       status: pair.status,
+      lifeEvent: event.lifeEvent,
+      hireDate: event.hireDate,
+      terminationDate: event.terminationDate,
+      joinedInPeriod: event.joinedInPeriod,
+      leftInPeriod: event.leftInPeriod,
       anomalyFlags: null,
     };
 
-    const anomalyFlags = detectAnomalies(
+    const detected = detectAnomalies(
       pair.current,
       pair.previous,
       comparisonOutput,
       { tolerances: opts.tolerances, decimals },
     );
+
+    const anomalyFlags = applyLifeEvent(detected, event, opts.previousPeriodLabel);
 
     comparisonOutput.anomalyFlags = anomalyFlags.length > 0 ? anomalyFlags : null;
 

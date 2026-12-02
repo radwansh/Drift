@@ -18,6 +18,11 @@ function makeComparison(overrides: Partial<ComparisonOutput>): ComparisonOutput 
     grossDelta: null,
     netDelta: null,
     status: "unchanged",
+    lifeEvent: null,
+    hireDate: null,
+    terminationDate: null,
+    joinedInPeriod: false,
+    leftInPeriod: false,
     anomalyFlags: null,
     ...overrides,
   };

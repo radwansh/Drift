@@ -457,10 +457,65 @@ describe("computeSummary headcount flows", () => {
 
     const s = summaryFor({ periods: [jan, feb], previousYearLastEmployeeIds: ["1", "2"] });
     const flows = s.headcount.perPeriod;
-    expect(flows[0]).toMatchObject({ headcount: 3, joiners: 1, leavers: 0 });
-    expect(flows[1]).toMatchObject({ headcount: 2, joiners: 0, leavers: 1 });
+
+    // Joiners still come off the prior-year roster when no hire date is mapped:
+    // id 3 is not on it, so January holds one joiner.
+    expect(flows[0]).toMatchObject({ headcount: 3, joiners: 1 });
+    expect(flows[1]).toMatchObject({ headcount: 2, joiners: 0 });
     expect(s.headcount.joinerTotal).toBe(1);
+
+    /**
+     * **Leavers are "not yet known" here, where they used to be 1** (PR 6.2).
+     *
+     * Id 1 is in January and not in February, and this register maps no
+     * termination date. One later upload is not two, so the absence rule has
+     * not had enough of the year to call it — and February is the last upload,
+     * where neither a date nor an absence can say anything. Calling either
+     * period 0, or January's disappearance a departure on one month's evidence,
+     * is what made a month of unpaid leave read as a leaver **plus** a joiner.
+     *
+     * A register that maps `termination_date` reports a number for every
+     * period, the last one included.
+     */
+    expect(flows[0]?.leavers).toBeNull();
+    expect(flows[0]?.leaversUnknown).toBe(1);
+    expect(flows[0]?.leaverBasis).toBe("not_yet_known");
+    expect(flows[1]?.leavers).toBeNull();
+    expect(s.headcount.leaverTotal).toBe(0);
+  });
+
+  it("counts a leaver in the period its termination date falls in", () => {
+    const dated = (month: number, rows: { id: string; terminationDate?: string }[]) =>
+      period({
+        periodStart: `2026-0${month}-01`,
+        periodEnd: month === 2 ? "2026-02-28" : `2026-0${month}-31`,
+        gross: 1000,
+        net: 800,
+        headcount: rows.length,
+        employeeIds: rows.map((r) => r.id),
+        employmentRows: rows.map((r) => ({
+          employeeExternalId: r.id,
+          employeeName: `Name ${r.id}`,
+          hireDate: "2024-01-01",
+          terminationDate: r.terminationDate ?? null,
+          gross: 1000 / rows.length,
+        })),
+      });
+
+    // Somebody who leaves in the **last** uploaded period is counted, which the
+    // presence diff could never do: nothing follows it to be absent from.
+    const s = summaryFor({
+      periods: [
+        dated(1, [{ id: "1" }, { id: "2" }]),
+        dated(2, [{ id: "1" }, { id: "2", terminationDate: "2026-02-11" }]),
+      ],
+    });
+
+    expect(s.headcount.perPeriod.map((p) => p.leavers)).toEqual([0, 1]);
     expect(s.headcount.leaverTotal).toBe(1);
+    // Employed at the period end is 1, while 2 people were paid in February.
+    expect(s.headcount.perPeriod[1]).toMatchObject({ headcount: 1, paid: 2 });
+    expect(s.headcount.perPeriod[1]?.leaverBasis).toBe("termination_date");
   });
 
   it("reports the first period's flows as null without a prior-year roster", () => {

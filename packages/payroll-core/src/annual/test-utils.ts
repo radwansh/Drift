@@ -1,4 +1,9 @@
-import type { AnnualPeriodInput, ComponentAggregate, PeriodType } from "./types";
+import type {
+  AnnualPeriodInput,
+  ComponentAggregate,
+  EmploymentRowInput,
+  PeriodType,
+} from "./types";
 
 export function pos(key: string, amount: number): ComponentAggregate {
   return { key, total: amount, negRows: 0, posRows: 1 };
@@ -30,6 +35,12 @@ export interface PeriodSpec {
   components?: ComponentAggregate[];
   headcount?: number;
   employeeIds?: string[];
+  /**
+   * Per-employee rows with hire and termination dates. Omitted, the period
+   * behaves as a register that mapped neither column, which is what every
+   * fixture predating PR 6.1 is.
+   */
+  employmentRows?: EmploymentRowInput[];
   createdAt?: string;
   currency?: string;
 }
@@ -43,6 +54,7 @@ export function period(spec: PeriodSpec): AnnualPeriodInput {
     headcount: spec.headcount ?? 1,
     components: spec.components ?? [],
     employeeIds: spec.employeeIds ?? [],
+    ...(spec.employmentRows ? { employmentRows: spec.employmentRows } : {}),
     periodStart: spec.periodStart,
     periodEnd: spec.periodEnd,
     gross: spec.gross,

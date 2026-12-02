@@ -3,6 +3,7 @@ export * from "./totals";
 export * from "./slots";
 export * from "./flags";
 export * from "./presence";
+export * from "./employment";
 export * from "./kpis";
 export * from "./changelog";
 export * from "./file";

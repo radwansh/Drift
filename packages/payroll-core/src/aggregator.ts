@@ -88,6 +88,26 @@ export function aggregateResults(
   const newEmployees = results.filter((r) => r.status === "new").length;
   const departedEmployees = results.filter((r) => r.status === "departed").length;
 
+  /**
+   * **Joined and left by date** (PR 6.4), which is what the cards lead with.
+   *
+   * Null rather than 0 when no row on either side carries the date: a company
+   * that mapped no date columns cannot be told it had no leavers. With dates
+   * present these count the people whose hire or termination date falls inside
+   * the current period — so a final pay is counted in the month it was paid,
+   * where "departed" could only ever notice the month *after*.
+   */
+  const anyHireDate = results.some((r) => r.hireDate !== null);
+  const anyTerminationDate = results.some((r) => r.terminationDate !== null);
+  const joinedByDate = anyHireDate ? results.filter((r) => r.joinedInPeriod).length : null;
+  const leftByDate = anyTerminationDate ? results.filter((r) => r.leftInPeriod).length : null;
+
+  const lifeEvents = {
+    leaving: results.filter((r) => r.lifeEvent === "leaving").length,
+    firstFullPeriod: results.filter((r) => r.lifeEvent === "first_full_period").length,
+    idReused: results.filter((r) => r.lifeEvent === "id_reused").length,
+  };
+
   const resultsWithDelta = results.filter(
     (r) => r.netDelta !== null && r.status !== "new" && r.status !== "departed",
   );
@@ -132,6 +152,9 @@ export function aggregateResults(
     employeesAffected: { total, increased, decreased, unchanged },
     newEmployees,
     departedEmployees,
+    joinedByDate,
+    leftByDate,
+    lifeEvents,
     largestIncrease: largestIncrease
       ? { employeeName: largestIncrease.employeeName, department: largestIncrease.department, amount: largestIncrease.netDelta! }
       : null,

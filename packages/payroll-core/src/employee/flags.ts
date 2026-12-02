@@ -130,6 +130,18 @@ function comparisonOf(
     // `detectAnomalies` never reads `status`; the classifier that produces it
     // compares whole registers, which is not what a slot pair is.
     status: "unchanged",
+    /**
+     * Nor does it read any of these (PR 6.4). The Employee File has its own,
+     * richer account of leaving and starting — `presence.ts`'s final settlement
+     * and "possibly prorated" slots, and now the employment spells — so the
+     * comparison's life events are deliberately not computed here. Reusing
+     * them would give one screen two answers to the same question.
+     */
+    lifeEvent: null,
+    hireDate: current.hireDate,
+    terminationDate: current.terminationDate,
+    joinedInPeriod: false,
+    leftInPeriod: false,
     anomalyFlags: null,
   };
 }
