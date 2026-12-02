@@ -94,21 +94,42 @@ function ruleBasedNarrative(
   };
 }
 
+export interface GeneratedNarrative {
+  narrative: AiNarrative;
+  /** Which produced the text, so the store and the UI never mislabel it. */
+  source: "ai" | "rules";
+  /** Which model answered. Null whenever `source` is `"rules"`. */
+  model: string | null;
+  /** Why the model was not used, when it wasn't. */
+  error: string | null;
+}
+
 /**
- * `currency` is required rather than defaulted (step 8b). A default is what let
- * every caller omit it and every figure print in dollars; a required argument
- * makes the compiler find the next caller that forgets.
+ * The narrative **and where it came from**, in the shape
+ * `generateAnnualInsights` already returns.
+ *
+ * The rule-based fallback below is indistinguishable from model output by
+ * looking at the text, and `comparison_runs.ai_narrative` is stored and read
+ * back — so a caller that cannot tell the two apart has no choice but to
+ * label deterministic prose with a model name, which CLAUDE.md's "Optional
+ * services degrade" forbids. `callClaude` already reports its own failures
+ * rather than swallowing them; this passes that through.
  */
-export async function generateNarrative(
+export async function generateNarrativeWithSource(
   summary: AggregatedSummary,
   companyName: string,
   currentPeriod: string,
   previousPeriod: string,
   currency: string,
-): Promise<AiNarrative> {
-  if (!isAiAvailable) {
-    return ruleBasedNarrative(summary, companyName, currentPeriod, previousPeriod, currency);
-  }
+): Promise<GeneratedNarrative> {
+  const asRules = (error: string | null): GeneratedNarrative => ({
+    narrative: ruleBasedNarrative(summary, companyName, currentPeriod, previousPeriod, currency),
+    source: "rules",
+    model: null,
+    error,
+  });
+
+  if (!isAiAvailable) return asRules("ANTHROPIC_API_KEY is not configured");
 
   // The currency goes to the model too, so it can name it rather than guess.
   const userMessage = JSON.stringify({
@@ -119,21 +140,50 @@ export async function generateNarrative(
     summary,
   });
 
-  const { text: claudeRaw } = await callClaude(NARRATIVE_SYSTEM_PROMPT, userMessage);
+  const { text: claudeRaw, error, model } = await callClaude(NARRATIVE_SYSTEM_PROMPT, userMessage);
 
-  if (!claudeRaw) {
-    return ruleBasedNarrative(summary, companyName, currentPeriod, previousPeriod, currency);
-  }
+  if (!claudeRaw) return asRules(error ?? "Model returned no text");
 
   try {
     const parsed = JSON.parse(claudeRaw.replace(/```json|```/g, "").trim());
     return {
-      summary: parsed.summary ?? "",
-      highlights: parsed.highlights ?? [],
-      concerns: parsed.concerns ?? [],
-      severity: parsed.severity ?? "routine",
+      narrative: {
+        summary: parsed.summary ?? "",
+        highlights: parsed.highlights ?? [],
+        concerns: parsed.concerns ?? [],
+        severity: parsed.severity ?? "routine",
+      },
+      source: "ai",
+      model,
+      error: null,
     };
   } catch {
-    return ruleBasedNarrative(summary, companyName, currentPeriod, previousPeriod, currency);
+    return asRules("Model returned text that is not the expected JSON");
   }
+}
+
+/**
+ * `currency` is required rather than defaulted (step 8b). A default is what let
+ * every caller omit it and every figure print in dollars; a required argument
+ * makes the compiler find the next caller that forgets.
+ *
+ * Kept as the narrative on its own for the callers that only render it. Anything
+ * that **stores** the text wants `generateNarrativeWithSource` instead, because
+ * stored text outlives the knowledge of what wrote it.
+ */
+export async function generateNarrative(
+  summary: AggregatedSummary,
+  companyName: string,
+  currentPeriod: string,
+  previousPeriod: string,
+  currency: string,
+): Promise<AiNarrative> {
+  const result = await generateNarrativeWithSource(
+    summary,
+    companyName,
+    currentPeriod,
+    previousPeriod,
+    currency,
+  );
+  return result.narrative;
 }

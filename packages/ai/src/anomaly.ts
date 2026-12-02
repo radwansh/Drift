@@ -9,7 +9,7 @@ const SEVERITY_ORDER: Record<string, number> = {
   info: 2,
 };
 
-function bySeverity(a: AnomalyFlag, b: AnomalyFlag): number {
+function bySeverity(a: { severity: string }, b: { severity: string }): number {
   return (SEVERITY_ORDER[a.severity] ?? 2) - (SEVERITY_ORDER[b.severity] ?? 2);
 }
 
@@ -17,6 +17,48 @@ function bySeverity(a: AnomalyFlag, b: AnomalyFlag): number {
 function keyOf(employeeId: string, type: string): string {
   return `${employeeId}\u0000${type}`;
 }
+
+/**
+ * The eight fields of a comparison row this function actually sends to the
+ * model — nothing else is read, so nothing else is asked for.
+ *
+ * A full `ComparisonOutput` still satisfies it, so the comparison pipeline
+ * passes its rows unchanged. The narrower type is for the other caller:
+ * `routers/ai.ts` reads `comparison_results` from the database, whose rows are
+ * not `ComparisonOutput`, and the only way to pass them before was
+ * `as unknown as` — the cast CLAUDE.md's "alias and parse, never cast" rule
+ * exists to stop. A mapped object checked by the compiler is the alternative.
+ */
+export type AnomalyContext = Pick<
+  ComparisonOutput,
+  | "employeeExternalId"
+  | "employeeName"
+  | "department"
+  | "status"
+  | "grossDelta"
+  | "netDelta"
+  | "componentDeltas"
+  | "anomalyFlags"
+>;
+
+/**
+ * A finding as the engine actually produces it: `type` is a string, not the
+ * eight-value enum on `@saas/types`' `AnomalyFlag`.
+ *
+ * **That enum is stale and nothing noticed, because nothing parsed with it.**
+ * `anomaly-detector.ts` emits `negative_net`, `net_exceeds_gross`,
+ * `net_change_beyond_tolerance`, `base_rate_change`,
+ * `new_component_with_value`, `component_removed_with_value` and
+ * `employer_contribution_missing` — not one of which is in the enum's list. So
+ * validating stored flags against it would drop **every** finding a real
+ * comparison made, which is the silent suppression the function below exists to
+ * prevent, arriving by the other door.
+ *
+ * `type` is therefore open here. Reconciling the enum with the detector is a
+ * separate change: `AnomalyFlag` is also what `packages/types` publishes for
+ * the comparison payload, so narrowing it touches the dashboard's contract.
+ */
+export type AnomalyFinding = Omit<AnomalyFlag, "type"> & { type: string };
 
 /**
  * Let the model improve how a finding reads. Nothing else.
@@ -48,9 +90,9 @@ function keyOf(employeeId: string, type: string): string {
  * suppression above by another route.
  */
 export async function refineAnomalies(
-  ruleBasedAnomalies: AnomalyFlag[],
-  comparisonResults: ComparisonOutput[],
-): Promise<AnomalyFlag[]> {
+  ruleBasedAnomalies: AnomalyFinding[],
+  comparisonResults: AnomalyContext[],
+): Promise<AnomalyFinding[]> {
   const asFound = () => ruleBasedAnomalies.slice().sort(bySeverity);
 
   if (!isAiAvailable || ruleBasedAnomalies.length === 0) {
