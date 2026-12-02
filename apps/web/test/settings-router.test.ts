@@ -244,7 +244,10 @@ describe("settings.updateCompany merges settings rather than replacing them", ()
     });
 
     // The returned row and the stored row agree, and both still hold billing.
-    for (const after of [updated.settings as Record<string, unknown>, await settingsOf(globex.companyId)]) {
+    for (const after of [
+      updated.settings as Record<string, unknown>,
+      await settingsOf(globex.companyId),
+    ]) {
       expect(after.plan).toBe("enterprise");
       expect(after.polarSubscriptionId).toBe("sub_test_123");
       expect(after.polarSubscriptionStatus).toBe("active");
@@ -278,8 +281,9 @@ describe("settings.updateCompany merges settings rather than replacing them", ()
   });
 
   it("deletes a key that is not there without failing", async () => {
-    await expect(caller(globex, "admin").updateCompany({ unsetSettings: ["tolerances"] })).resolves
-      .toBeDefined();
+    await expect(
+      caller(globex, "admin").updateCompany({ unsetSettings: ["tolerances"] }),
+    ).resolves.toBeDefined();
     expect(await settingsOf(globex.companyId)).not.toHaveProperty("tolerances");
   });
 
@@ -313,7 +317,9 @@ describe("settings.updateCompany merges settings rather than replacing them", ()
     // A scalar is only reachable by a direct write — which is how `plan` is
     // set, so a typo there is reachable. `jsonb || jsonb` would append and
     // turn the column into an array; the CASE keeps it an object.
-    await ctx.db.execute(sql`UPDATE companies SET settings = 'null'::jsonb WHERE id = ${acme.companyId}`);
+    await ctx.db.execute(
+      sql`UPDATE companies SET settings = 'null'::jsonb WHERE id = ${acme.companyId}`,
+    );
     await caller(acme, "admin").updateCompany({ settings: { tolerances: { minAbsolute: 2 } } });
     const after = await settingsOf(acme.companyId);
     expect(Array.isArray(after)).toBe(false);
@@ -361,23 +367,23 @@ describe("settings.updateCompany refuses the keys it does not own", () => {
   ];
 
   it.each(RENAMED)("refuses the old name %s and names its replacement", async (was, now) => {
-    await expect(
-      caller(acme, "admin").updateCompany({ settings: { [was]: "x" } }),
-    ).rejects.toThrow(new RegExp(`now "${now}"`));
+    await expect(caller(acme, "admin").updateCompany({ settings: { [was]: "x" } })).rejects.toThrow(
+      new RegExp(`now "${now}"`),
+    );
   });
 
   it.each(REFUSED)("refuses to write %s, and says what does own it", async (key, message) => {
-    await expect(
-      caller(acme, "admin").updateCompany({ settings: { [key]: "x" } }),
-    ).rejects.toThrow(message);
+    await expect(caller(acme, "admin").updateCompany({ settings: { [key]: "x" } })).rejects.toThrow(
+      message,
+    );
   });
 
   it.each(REFUSED)("refuses to delete %s too", async (key, message) => {
     // Deleting is as damaging as writing: dropping `plan` downgrades a paying
     // company to the "free" default every reader falls back to.
-    await expect(
-      caller(acme, "admin").updateCompany({ unsetSettings: [key] }),
-    ).rejects.toThrow(message);
+    await expect(caller(acme, "admin").updateCompany({ unsetSettings: [key] })).rejects.toThrow(
+      message,
+    );
   });
 
   it("fails closed on a key nobody has heard of, naming what it does write", async () => {
@@ -387,7 +393,18 @@ describe("settings.updateCompany refuses the keys it does not own", () => {
   });
 
   it("writes nothing at all when one key of several is refused", async () => {
+    /**
+     * The settings are read from the column, not from `getCompany`, which no
+     * longer returns them: it used to hand the whole `companies` row to any
+     * signed-in user, Polar billing keys and trial keys included. Reading the
+     * column is the better assertion anyway — this is about what the write
+     * did, not about what an endpoint chooses to expose.
+     */
+    const settingsBefore = await ctx.db.execute(
+      sql`SELECT settings FROM companies WHERE id = ${acme.companyId}`,
+    );
     const before = await caller(acme, "admin").getCompany();
+
     await expect(
       caller(acme, "admin").updateCompany({
         name: "Should Not Land",
@@ -396,8 +413,33 @@ describe("settings.updateCompany refuses the keys it does not own", () => {
     ).rejects.toThrow(/Polar webhook/i);
 
     const after = await caller(acme, "admin").getCompany();
+    const settingsAfter = await ctx.db.execute(
+      sql`SELECT settings FROM companies WHERE id = ${acme.companyId}`,
+    );
+
     expect(after.name).toBe(before.name);
-    expect(after.settings).toEqual(before.settings);
+    expect(settingsAfter.rows[0]).toEqual(settingsBefore.rows[0]);
+  });
+
+  /**
+   * The narrowed payload, pinned. `companies.settings` is one jsonb column
+   * shared by five features (`CLAUDE.md`), so returning it whole put the
+   * company's plan, its Polar customer and subscription ids and all five trial
+   * keys — `trialEndsAt` among them — into a response whose three callers want
+   * a company name and a currency.
+   */
+  it("returns only the fields the screens use, and no settings", async () => {
+    const company = await caller(acme, "admin").getCompany();
+
+    expect(Object.keys(company).sort()).toEqual(["country", "currencyCode", "id", "name"]);
+    expect(company).not.toHaveProperty("settings");
+  });
+
+  /** A viewer gets the same narrow payload, and still no billing state. */
+  it("gives a viewer the same four fields", async () => {
+    const company = await caller(acme, "viewer").getCompany();
+
+    expect(Object.keys(company).sort()).toEqual(["country", "currencyCode", "id", "name"]);
   });
 
   it("leaves acme on the free plan after all of that", async () => {
@@ -509,14 +551,13 @@ describe("settings.getCheckout", () => {
    * A mistyped variable must not become a link on a billing page. Anything that
    * is not https on a polar.sh host is dropped rather than rendered.
    */
-  it.each([
-    "http://buy.polar.sh/polar_cl_x",
-    "https://evil.example.com/polar_cl_x",
-    "not-a-url",
-  ])("ignores %s rather than linking to it", async (value) => {
-    vi.stubEnv("POLAR_CHECKOUT_LINK_STARTER", value);
-    const result = await caller(acme, "admin").getCheckout();
-    expect(result.plans.find((entry) => entry.plan === "starter")?.url).toBeNull();
-    expect(result.configured).toBe(false);
-  });
+  it.each(["http://buy.polar.sh/polar_cl_x", "https://evil.example.com/polar_cl_x", "not-a-url"])(
+    "ignores %s rather than linking to it",
+    async (value) => {
+      vi.stubEnv("POLAR_CHECKOUT_LINK_STARTER", value);
+      const result = await caller(acme, "admin").getCheckout();
+      expect(result.plans.find((entry) => entry.plan === "starter")?.url).toBeNull();
+      expect(result.configured).toBe(false);
+    },
+  );
 });

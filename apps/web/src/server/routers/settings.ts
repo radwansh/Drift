@@ -1,13 +1,13 @@
 import { z } from "zod";
 import { TRPCError } from "@trpc/server";
 import { eq } from "drizzle-orm";
-import { users, companies } from "@saas/db";
+import { companies } from "@saas/db";
 import {
   EDITOR_ROLES,
   billingEditorProcedure,
   billingProcedure,
   editorProcedure,
-  protectedProcedure,
+  memberProcedure,
   router,
 } from "../trpc";
 import {
@@ -88,15 +88,14 @@ const SETTINGS_OWNED_ELSEWHERE = new Map<string, string>([
    * Three writers only: completing onboarding, the trial-ended email code, and
    * the Polar webhook — all of them through `server/company-settings.ts`.
    */
-  ...TRIAL_SETTINGS_KEY_NAMES.map(
-    (key): [string, string] => [
-      key,
-      "the trial is written by onboarding, the trial-ended email and the Polar webhook, not by this form",
-    ],
-  ),
-  ...POLAR_SETTINGS_KEY_NAMES.map(
-    (key): [string, string] => [key, "billing state is written by the Polar webhook, not by this form"],
-  ),
+  ...TRIAL_SETTINGS_KEY_NAMES.map((key): [string, string] => [
+    key,
+    "the trial is written by onboarding, the trial-ended email and the Polar webhook, not by this form",
+  ]),
+  ...POLAR_SETTINGS_KEY_NAMES.map((key): [string, string] => [
+    key,
+    "billing state is written by the Polar webhook, not by this form",
+  ]),
   /**
    * The three Stripe-shaped names, refused with the name that replaced each.
    *
@@ -106,11 +105,15 @@ const SETTINGS_OWNED_ELSEWHERE = new Map<string, string>([
    * "does not write" and has to go and find out why, which is the moment the
    * rename stops being discoverable.
    */
-  ...[...RENAMED_BILLING_KEYS].map(
-    ([was, now]): [string, string] => [was, `that key is now "${now}", written by the Polar webhook`],
-  ),
+  ...[...RENAMED_BILLING_KEYS].map(([was, now]): [string, string] => [
+    was,
+    `that key is now "${now}", written by the Polar webhook`,
+  ]),
   ["integrations", "use integrations.configure or integrations.disconnect"],
-  ["fiscalStartMonth", "use annual.setFiscalStartMonth, which bounds the month and clears the summary memo"],
+  [
+    "fiscalStartMonth",
+    "use annual.setFiscalStartMonth, which bounds the month and clears the summary memo",
+  ],
   ["aiEnabled", "use annual.setAiEnabled"],
 ]);
 
@@ -140,17 +143,59 @@ function assertWritableSettingsKey(key: string): void {
 }
 
 export const settingsRouter = router({
-  getCompany: protectedProcedure.query(async ({ ctx }) => {
-    const currentUser = await ctx.db.query.users.findFirst({
-      where: eq(users.clerkUserId, ctx.userId),
-    });
-    if (!currentUser) throw new TRPCError({ code: "NOT_FOUND" });
+  /**
+   * The company, as the screens need it — **and no more than that.**
+   *
+   * It used to be a `protectedProcedure` returning the whole `companies` row
+   * from `findFirst`, which meant `settings` went out intact to any signed-in
+   * user, viewers included. That column is shared by five features
+   * (`CLAUDE.md`, "`companies.settings` is not one capability"): it carries
+   * `plan`, the Polar billing keys — `polarCustomerId`,
+   * `polarSubscriptionId`/`…Status`, `polarCurrentPeriodEnd`, `polarProductId`
+   * — and the five trial keys, `trialEndsAt` among them. None of that belongs
+   * in a payload whose readers want a company name.
+   *
+   * Three callers, and between them they read four fields: the navbar wants
+   * `name`; the settings form wants `name`, `currencyCode` and `id`; the
+   * upload modal passes the row to `isAustralianCompany`, which reads
+   * `country` and `currencyCode`. So that is what this returns.
+   *
+   * **`country` is lifted out of `settings` to the top level**, which is where
+   * `isAustralianCompany` has always looked for it. The modal was passing a row
+   * whose `country` was permanently `undefined`, so the predicate fell through
+   * to the currency proxy every time. Lifting it costs nothing and makes the
+   * client half of that right; the server half — `runPaydaySuperCheck` and
+   * `suggestColumnRole` reading the country rather than the currency — is a
+   * separate change and is not done here.
+   *
+   * `memberProcedure` rather than `protectedProcedure`: it supplies
+   * `ctx.companyId` from the same join `currentAccount()` uses, so the
+   * hand-rolled `users` lookup above was a second query for something the
+   * middleware already had.
+   */
+  getCompany: memberProcedure.query(async ({ ctx }) => {
+    const [company] = await ctx.db
+      .select({
+        id: companies.id,
+        name: companies.name,
+        currencyCode: companies.currencyCode,
+        settings: companies.settings,
+      })
+      .from(companies)
+      .where(eq(companies.id, ctx.companyId))
+      .limit(1);
 
-    const company = await ctx.db.query.companies.findFirst({
-      where: eq(companies.id, currentUser.companyId),
-    });
     if (!company) throw new TRPCError({ code: "NOT_FOUND" });
-    return company;
+
+    const settings = company.settings as Record<string, unknown> | null;
+    const country = typeof settings?.country === "string" ? settings.country : null;
+
+    return {
+      id: company.id,
+      name: company.name,
+      currencyCode: company.currencyCode,
+      country,
+    };
   }),
 
   /**
@@ -198,12 +243,14 @@ export const settingsRouter = router({
    * write `plan` and unlock Integrations for their own company.
    */
   updateCompany: editorProcedure
-    .input(z.object({
-      name: z.string().min(1).max(200).optional(),
-      currencyCode: z.string().length(3).optional(),
-      settings: z.record(z.string(), z.unknown()).optional(),
-      unsetSettings: z.array(z.string().min(1)).optional(),
-    }))
+    .input(
+      z.object({
+        name: z.string().min(1).max(200).optional(),
+        currencyCode: z.string().length(3).optional(),
+        settings: z.record(z.string(), z.unknown()).optional(),
+        unsetSettings: z.array(z.string().min(1)).optional(),
+      }),
+    )
     .mutation(async ({ ctx, input }) => {
       const patch = input.settings ?? {};
       const patchKeys = Object.keys(patch);
@@ -234,7 +281,8 @@ export const settingsRouter = router({
         updateData.settings = unsetCompanySettingsKeys(base, unsetKeys);
       }
 
-      const [updated] = await ctx.db.update(companies)
+      const [updated] = await ctx.db
+        .update(companies)
         .set(updateData)
         .where(eq(companies.id, ctx.companyId))
         .returning();
@@ -366,9 +414,7 @@ export const settingsRouter = router({
       }
 
       const url = await createCustomerPortalUrl(customerId, input.returnUrl);
-      return url === null
-        ? { url: null, reason: "unavailable" as const }
-        : { url, reason: null };
+      return url === null ? { url: null, reason: "unavailable" as const } : { url, reason: null };
     }),
 
   /**
