@@ -14,6 +14,7 @@ import {
 import {
   aggregateResults,
   classifyComponent,
+  detectLifeEvent,
   minorUnits,
   runComparison,
   DuplicateEmployeeIdsError,
@@ -52,13 +53,7 @@ const JsonNumberSchema = z
 
 const ComponentMapSchema = z.record(z.string(), JsonNumberSchema);
 
-const ComparisonStatusSchema = z.enum([
-  "unchanged",
-  "increased",
-  "decreased",
-  "new",
-  "departed",
-]);
+const ComparisonStatusSchema = z.enum(["unchanged", "increased", "decreased", "new", "departed"]);
 
 const ResultRowSchema = z.object({
   employeeExternalId: z.string(),
@@ -102,10 +97,12 @@ const ResultRowSchema = z.object({
  */
 export const comparisonsRouter = router({
   run: memberProcedure
-    .input(z.object({
-      currentPeriodId: z.string().uuid(),
-      previousPeriodId: z.string().uuid(),
-    }))
+    .input(
+      z.object({
+        currentPeriodId: z.string().uuid(),
+        previousPeriodId: z.string().uuid(),
+      }),
+    )
     .mutation(async ({ ctx, input }) => {
       const [currentPeriod, previousPeriod, company] = await Promise.all([
         ctx.db.query.payrollPeriods.findFirst({
@@ -145,9 +142,13 @@ export const comparisonsRouter = router({
       const currency = company?.currencyCode ?? "USD";
 
       const [currentSnapshots, previousSnapshots] = await Promise.all([
-        ctx.db.select().from(employeeSnapshots)
+        ctx.db
+          .select()
+          .from(employeeSnapshots)
           .where(eq(employeeSnapshots.payrollPeriodId, input.currentPeriodId)),
-        ctx.db.select().from(employeeSnapshots)
+        ctx.db
+          .select()
+          .from(employeeSnapshots)
           .where(eq(employeeSnapshots.payrollPeriodId, input.previousPeriodId)),
       ]);
 
@@ -166,13 +167,16 @@ export const comparisonsRouter = router({
           terminationDate: s.terminationDate,
         }));
 
-      const [run] = await ctx.db.insert(comparisonRuns).values({
-        companyId: ctx.companyId,
-        currentPeriodId: input.currentPeriodId,
-        previousPeriodId: input.previousPeriodId,
-        status: "running",
-        createdById: ctx.currentUser.id,
-      }).returning();
+      const [run] = await ctx.db
+        .insert(comparisonRuns)
+        .values({
+          companyId: ctx.companyId,
+          currentPeriodId: input.currentPeriodId,
+          previousPeriodId: input.previousPeriodId,
+          status: "running",
+          createdById: ctx.currentUser.id,
+        })
+        .returning();
 
       try {
         const { results, summary } = runComparison(
@@ -213,7 +217,8 @@ export const comparisonsRouter = router({
 
         await ctx.db.insert(comparisonResults).values(values);
 
-        const [updated] = await ctx.db.update(comparisonRuns)
+        const [updated] = await ctx.db
+          .update(comparisonRuns)
           .set({
             status: "completed",
             resultSummary: summary as unknown as Record<string, unknown>,
@@ -242,7 +247,8 @@ export const comparisonsRouter = router({
 
         return { comparisonRun: updated, summary, results, currency, canExport };
       } catch (cause) {
-        await ctx.db.update(comparisonRuns)
+        await ctx.db
+          .update(comparisonRuns)
           .set({ status: "error", updatedAt: new Date() })
           .where(eq(comparisonRuns.id, run.id));
 
@@ -266,7 +272,9 @@ export const comparisonsRouter = router({
       });
       if (!run) throw new TRPCError({ code: "NOT_FOUND", message: "Comparison run not found" });
 
-      const results = await ctx.db.select().from(comparisonResults)
+      const results = await ctx.db
+        .select()
+        .from(comparisonResults)
         .where(eq(comparisonResults.comparisonRunId, input.id))
         .orderBy(comparisonResults.employeeName);
 
@@ -300,20 +308,22 @@ export const comparisonsRouter = router({
    * table.
    */
   exportWorkbook: payDetailProcedure
-    .input(z.object({
-      runId: z.string().uuid(),
-      format: z.enum(["xlsx", "csv"]).default("xlsx"),
-      /** Component keys for the Components sheet. All of them when absent. */
-      columns: z.array(z.string().max(200)).max(1000).optional(),
-      /** The filter row on screen. Omit a field for "all". */
-      filters: z
-        .object({
-          search: z.string().max(200).optional(),
-          department: z.string().max(200).optional(),
-          status: ComparisonStatusSchema.optional(),
-        })
-        .optional(),
-    }))
+    .input(
+      z.object({
+        runId: z.string().uuid(),
+        format: z.enum(["xlsx", "csv"]).default("xlsx"),
+        /** Component keys for the Components sheet. All of them when absent. */
+        columns: z.array(z.string().max(200)).max(1000).optional(),
+        /** The filter row on screen. Omit a field for "all". */
+        filters: z
+          .object({
+            search: z.string().max(200).optional(),
+            department: z.string().max(200).optional(),
+            status: ComparisonStatusSchema.optional(),
+          })
+          .optional(),
+      }),
+    )
     .mutation(async ({ ctx, input }) => {
       const run = await ctx.db.query.comparisonRuns.findFirst({
         where: and(eq(comparisonRuns.id, input.runId), eq(comparisonRuns.companyId, ctx.companyId)),
@@ -337,10 +347,9 @@ export const comparisonsRouter = router({
             periodEnd: payrollPeriods.periodEnd,
           })
           .from(payrollPeriods)
-          .where(and(
-            eq(payrollPeriods.companyId, ctx.companyId),
-            inArray(payrollPeriods.id, periodIds),
-          )),
+          .where(
+            and(eq(payrollPeriods.companyId, ctx.companyId), inArray(payrollPeriods.id, periodIds)),
+          ),
         ctx.db
           .select()
           .from(comparisonResults)
@@ -370,6 +379,18 @@ export const comparisonsRouter = router({
             employeeExternalId: employeeSnapshots.employeeExternalId,
             grossSalary: employeeSnapshots.grossSalary,
             netSalary: employeeSnapshots.netSalary,
+            /**
+             * The life event is **not** stored on `comparison_results` — only
+             * `status` is — so the workbook recomputes it with the same
+             * `detectLifeEvent` the dashboard uses, and these are what it
+             * needs. The per-period name matters as much as the dates: an id
+             * reuse is a changed name **and** a changed hire date, and the
+             * stored result row carries one name for both sides, so it could
+             * never tell. The snapshots carry each period's own.
+             */
+            employeeName: employeeSnapshots.employeeName,
+            hireDate: employeeSnapshots.hireDate,
+            terminationDate: employeeSnapshots.terminationDate,
           })
           .from(employeeSnapshots)
           .where(inArray(employeeSnapshots.payrollPeriodId, periodIds)),
@@ -423,20 +444,90 @@ export const comparisonsRouter = router({
        * be found — which is the distinction `aggregateResults` draws between an
        * expected absence and a data gap it has to count.
        */
+      /**
+       * The identity each register carried, for `detectLifeEvent`.
+       *
+       * Taken from the **first** snapshot row of that period for the id: hire
+       * and termination dates and the name are per employee, not per row, so
+       * summing is meaningless here and the first is the answer. (A run cannot
+       * hold duplicates anyway — `runComparison` throws before one completes.)
+       */
+      const identities = new Map<
+        string,
+        { name: string; hireDate: string | null; terminationDate: string | null }
+      >();
+      for (const s of snapshotRows) {
+        const key = `${s.payrollPeriodId}\u0000${s.employeeExternalId}`;
+        if (identities.has(key)) continue;
+        identities.set(key, {
+          name: s.employeeName,
+          hireDate: s.hireDate,
+          terminationDate: s.terminationDate,
+        });
+      }
+
+      const periodWindow = (id: string) => {
+        const p = periodRows.find((r) => r.id === id);
+        return p ? { start: p.periodStart, end: p.periodEnd } : undefined;
+      };
+      const currentWindow = periodWindow(run.currentPeriodId);
+      const previousWindow = periodWindow(run.previousPeriodId);
+
+      /**
+       * One side of the pair, in the shape `detectLifeEvent` reads. `null`
+       * when that register had no row for the id — which is what tells a
+       * joiner from a leaver.
+       */
+      const sideFor = (
+        periodId: string,
+        row: (typeof parsed)[number],
+        components: Record<string, number | null>,
+      ) => {
+        const identity = identities.get(`${periodId}\u0000${row.employeeExternalId}`);
+        if (!identity) return null;
+        const figures = figureFor(periodId, row.employeeExternalId);
+        return {
+          externalId: row.employeeExternalId,
+          name: identity.name,
+          department: row.department,
+          grossSalary: figures?.gross ?? 0,
+          netSalary: figures?.net ?? 0,
+          components,
+          hireDate: identity.hireDate,
+          terminationDate: identity.terminationDate,
+        };
+      };
+
       const results: ComparisonOutput[] = parsed.map((row) => {
         const currentFigures = figureFor(run.currentPeriodId, row.employeeExternalId);
         const previousFigures = figureFor(run.previousPeriodId, row.employeeExternalId);
+
+        // The same function the dashboard calls, so the workbook's Summary
+        // cannot report a different life event from the screen it came from.
+        const event = detectLifeEvent(
+          {
+            current: sideFor(run.currentPeriodId, row, row.currentComponents),
+            previous: sideFor(run.previousPeriodId, row, row.previousComponents),
+          },
+          { currentPeriod: currentWindow, previousPeriod: previousWindow },
+        );
+
         return {
+          lifeEvent: event.lifeEvent,
+          hireDate: event.hireDate,
+          terminationDate: event.terminationDate,
+          joinedInPeriod: event.joinedInPeriod,
+          leftInPeriod: event.leftInPeriod,
           employeeExternalId: row.employeeExternalId,
           employeeName: row.employeeName,
           department: row.department,
           currentComponents: row.currentComponents,
           previousComponents: row.previousComponents,
           componentDeltas: row.componentDeltas,
-          currentGross: row.status === "departed" ? null : currentFigures?.gross ?? null,
-          previousGross: row.status === "new" ? null : previousFigures?.gross ?? null,
-          currentNet: row.status === "departed" ? null : currentFigures?.net ?? null,
-          previousNet: row.status === "new" ? null : previousFigures?.net ?? null,
+          currentGross: row.status === "departed" ? null : (currentFigures?.gross ?? null),
+          previousGross: row.status === "new" ? null : (previousFigures?.gross ?? null),
+          currentNet: row.status === "departed" ? null : (currentFigures?.net ?? null),
+          previousNet: row.status === "new" ? null : (previousFigures?.net ?? null),
           grossDelta: Number(row.grossDelta),
           netDelta: Number(row.netDelta),
           status: row.status,
@@ -449,10 +540,14 @@ export const comparisonsRouter = router({
       const filters = input.filters ?? {};
       const search = filters.search?.trim().toLowerCase();
       const filtered = results.filter((r) => {
-        if (search && !(
-          r.employeeName.toLowerCase().includes(search) ||
-          r.employeeExternalId.toLowerCase().includes(search)
-        )) return false;
+        if (
+          search &&
+          !(
+            r.employeeName.toLowerCase().includes(search) ||
+            r.employeeExternalId.toLowerCase().includes(search)
+          )
+        )
+          return false;
         if (filters.department && r.department !== filters.department) return false;
         if (filters.status && r.status !== filters.status) return false;
         return true;
@@ -544,20 +639,26 @@ export const comparisonsRouter = router({
     }),
 
   list: memberProcedure
-    .input(z.object({
-      page: z.number().int().positive().default(1),
-      pageSize: z.number().int().min(1).max(100).default(20),
-    }))
+    .input(
+      z.object({
+        page: z.number().int().positive().default(1),
+        pageSize: z.number().int().min(1).max(100).default(20),
+      }),
+    )
     .query(async ({ ctx, input }) => {
       const offset = (input.page - 1) * input.pageSize;
 
       const [data, total] = await Promise.all([
-        ctx.db.select().from(comparisonRuns)
+        ctx.db
+          .select()
+          .from(comparisonRuns)
           .where(eq(comparisonRuns.companyId, ctx.companyId))
           .orderBy(desc(comparisonRuns.createdAt))
           .limit(input.pageSize)
           .offset(offset),
-        ctx.db.select({ count: sql<number>`count(*)` }).from(comparisonRuns)
+        ctx.db
+          .select({ count: sql<number>`count(*)` })
+          .from(comparisonRuns)
           .where(eq(comparisonRuns.companyId, ctx.companyId)),
       ]);
 
@@ -588,8 +689,12 @@ export const comparisonsRouter = router({
         aiNarrative: run.aiNarrative,
         companyName: company?.name ?? "",
         currency: company?.currencyCode ?? "USD",
-        currentPeriod: currentPeriod ? `${currentPeriod.periodStart} - ${currentPeriod.periodEnd}` : "",
-        previousPeriod: previousPeriod ? `${previousPeriod.periodStart} - ${previousPeriod.periodEnd}` : "",
+        currentPeriod: currentPeriod
+          ? `${currentPeriod.periodStart} - ${currentPeriod.periodEnd}`
+          : "",
+        previousPeriod: previousPeriod
+          ? `${previousPeriod.periodStart} - ${previousPeriod.periodEnd}`
+          : "",
       };
     }),
 });
