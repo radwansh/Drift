@@ -417,6 +417,27 @@ const ROLE_RULES: readonly RoleRule[] = [
   { words: ["echelon"], role: { kind: "dimension", name: "Grade" } },
   { words: ["contract", "type"], role: { kind: "dimension", name: "Contract Type" } },
   { words: ["type", "contrat"], role: { kind: "dimension", name: "Contract Type" } },
+
+  /**
+   * The categorical text a US register carries beside the money
+   * (`docs/US_PAYROLL_SPEC.md` section 5).
+   *
+   * All four held text and all four were classified as **money**: `FLSA Status`
+   * and `Work State` were `uncategorised` and therefore carried toward gross,
+   * and `Pay Frequency` ("Bi-weekly") and `Pay Type` ("Salary") were read as
+   * `base_salary` by the bare-salary rule and stored as `Number(val) || 0` —
+   * 0.00 of base pay against every employee, in the bridge, with one
+   * zero-valued component per head for the anomaly detector to flag.
+   *
+   * A dimension rather than `ignore`, because each is a real reporting
+   * dimension and a later PR reads `FLSA Status` for the exempt-overtime check
+   * (U4 in `samples/us-biweekly-2025-2026/README.md`). `classify.ts` keeps them
+   * out of the money as well, for the admin who maps one as a component anyway.
+   */
+  { words: ["flsa"], role: { kind: "dimension", name: "FLSA Status" } },
+  { words: ["work", "state"], role: { kind: "dimension", name: "Work State" } },
+  { words: ["pay", "frequency"], role: { kind: "dimension", name: "Pay Frequency" } },
+  { words: ["pay", "type"], role: { kind: "dimension", name: "Pay Type" } },
 ];
 
 /**

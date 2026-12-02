@@ -227,13 +227,25 @@ describe("the error the user sees", () => {
     expect(error.message).toContain(
       `${APPLIED_AT_INCIDENT} of ${MIGRATION_TAGS.length} migrations are applied`,
     );
-    for (const tag of MIGRATION_TAGS.slice(APPLIED_AT_INCIDENT)) {
+
+    /**
+     * The first two pending tags and the last one, which is what
+     * `formatTagList` names on **both** of its branches — in full up to three
+     * tags, and `"<first>, <second> and N more, ending at <last>"` beyond that.
+     *
+     * This asserted that *every* pending tag appeared, which was only true
+     * while exactly three were pending: the incident had 9 of 12 applied, and
+     * the twelfth migration was the last one that existed. Migration 0012 made
+     * four pending, the message abbreviated as designed, and a test about the
+     * incident's wording failed for a reason that had nothing to do with it.
+     * The exact three-tag sentence it also pinned lives in the
+     * `describeMigrationStatus` block below, on literal inputs, where no future
+     * migration can move it.
+     */
+    const pending = MIGRATION_TAGS.slice(APPLIED_AT_INCIDENT);
+    for (const tag of [pending[0], pending[1], pending[pending.length - 1]]) {
       expect(error.message).toContain(tag);
     }
-    expect(error.message).toContain(
-      "0009_snapshot_dimensions_and_minor_units, 0010_mapping_column_roles and " +
-        "0011_employee_file are not",
-    );
     // ...and names none of the applied ones, so the list is a to-do rather than
     // an inventory.
     expect(error.message).not.toContain("0008_nullable_clerk_user_id");

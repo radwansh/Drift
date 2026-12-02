@@ -26,12 +26,12 @@ import { ArrowLeft, FileSpreadsheet, RefreshCw } from "lucide-react";
 import { cn, formatCurrency } from "@/lib/utils";
 import type { PeriodType } from "@saas/types";
 import {
-  ambiguityFor,
   isAustralianCompany,
   suggestColumnRole,
   type Category,
   type SnapshotField,
 } from "@saas/payroll-core";
+import { uploadQuestions, type UploadQuestion } from "./upload-questions";
 import { PERIOD_TYPE_HINTS, PERIOD_TYPE_LABELS } from "@/lib/constants";
 
 /**
@@ -610,32 +610,47 @@ export function UploadModal({ open, onOpenChange }: UploadModalProps) {
   }, [mappings]);
 
   /**
-   * Step 11b: columns whose question nobody has answered yet.
-   *
-   * Computed from the same `ambiguityFor` the server uses, suppressed by the
-   * same saved answers, so Next is disabled for exactly the columns the gate
-   * would refuse — the admin is not sent to a Data check that tells them to
-   * come back here.
+   * The file's cells per column, which the question rule needs to tell an
+   * empty pay item from a column carrying money nobody has placed.
    */
-  const unansweredQuestions = useMemo(() => {
-    const answered = answeredQuery.data ?? {};
-    return mappings.filter((m) => {
-      if (hasRecordRole(m)) return false;
-      if (
-        m.isEmployeeId ||
-        m.isEmployeeName ||
-        m.isDepartment ||
-        m.isGrossSalary ||
-        m.isNetSalary
-      ) {
-        return false;
-      }
-      if (!m.mappedComponent || m.mappedComponent === "ignore") return false;
-      if (m.resolvedCategory !== null) return false;
-      if (answered[m.mappedComponent] !== undefined) return false;
-      return ambiguityFor(m.mappedComponent) !== undefined;
+  const cellsByColumn = useMemo(() => {
+    const out: Record<string, unknown[]> = {};
+    const headers = fileData?.[0];
+    if (!headers) return out;
+    headers.forEach((header, i) => {
+      out[header.trim()] = fileData.slice(1).map((row) => row[i] ?? "");
     });
-  }, [mappings, answeredQuery.data]);
+    return out;
+  }, [fileData]);
+
+  /**
+   * Columns whose question nobody has answered yet.
+   *
+   * Step 11b asked only about the declared ambiguity list, so a column the
+   * classifier could not place at all got **no question**, was added to gross,
+   * and the admin met it as row errors in step 4 blaming their own file
+   * (review 3.2). The rule now covers both kinds and lives in
+   * `upload-questions.ts`, built on the two `payroll-core` functions
+   * `validateRows` uses — so Next is disabled for exactly the columns the
+   * server would ask about, and the admin is not sent to a Data check that
+   * tells them to come back here.
+   */
+  const unansweredQuestions = useMemo(
+    () =>
+      uploadQuestions({
+        columns: mappings,
+        cells: cellsByColumn,
+        answered: answeredQuery.data ?? {},
+      }),
+    [mappings, cellsByColumn, answeredQuery.data],
+  );
+
+  /** The question on a given row, for `MappingRow` to draw. */
+  const questionFor = useMemo(() => {
+    const byColumn = new Map<string, UploadQuestion>();
+    for (const question of unansweredQuestions) byColumn.set(question.sourceColumn, question);
+    return byColumn;
+  }, [unansweredQuestions]);
 
   const handleCreateComponent = (sourceColumn: string) => {
     setCreateComponentColumn(sourceColumn);
@@ -732,6 +747,20 @@ export function UploadModal({ open, onOpenChange }: UploadModalProps) {
 
   /** The currency the check read off the register, for every figure in step 4. */
   const checkCurrency = validationResult?.detectedCurrency ?? "USD";
+
+  /**
+   * Review 3.2, point 4: with a money column unplaced, neither identity was
+   * computed, so step 4's two lines say "Not checked" rather than "Passed".
+   *
+   * The whole defect was the opposite of this — the sums *were* run, with an
+   * unplaced deduction counted as an earning, and the result was presented as
+   * 84 facts about the admin's rows.
+   */
+  const unplacedList = validationResult?.reconciliation?.unplacedColumns ?? [];
+  const unplacedColumns = unplacedList.length > 0;
+  const unplacedDetail = `Not checked: ${unplacedList.map((c) => c.componentKey).join(", ")} ${
+    unplacedList.length === 1 ? "has no category" : "have no category"
+  }`;
 
   return (
     <Dialog open={open} onOpenChange={handleOpenChangeWrapper}>
@@ -975,6 +1004,7 @@ export function UploadModal({ open, onOpenChange }: UploadModalProps) {
                     {...mapping}
                     sample={fileData?.[1]?.[idx] ?? null}
                     availableComponents={availableComponents}
+                    question={questionFor.get(mapping.sourceColumn)}
                     alreadyAnswered={answeredQuery.data?.[mapping.mappedComponent] !== undefined}
                     aiConfidence={0.75 + (idx % 3) * 0.08}
                     onChange={(updated) =>
@@ -1000,9 +1030,10 @@ export function UploadModal({ open, onOpenChange }: UploadModalProps) {
                   }
                 >
                   Clarivo cannot tell which category{" "}
-                  {unansweredQuestions.map((m) => m.mappedComponent).join(", ")} belongs to, and the
-                  answer changes which report it appears in. Choose above. Your answer is saved for
-                  this company, so you will not be asked again.
+                  {unansweredQuestions.map((q) => q.componentKey).join(", ")} belongs to, and the
+                  answer changes which report it appears in — and whether the column counts toward
+                  gross at all, so the totals cannot be checked until it is placed. Choose above.
+                  Your answer is saved for this company, so you will not be asked again.
                 </Notice>
               )}
 
@@ -1102,22 +1133,30 @@ export function UploadModal({ open, onOpenChange }: UploadModalProps) {
                       label="Earnings add up to gross"
                       // Not a tick when nothing is mapped on that side: there
                       // is no statement to verify, and showing a tick would
-                      // claim one.
-                      muted={!validationResult.reconciliation.coverage.earnings}
+                      // claim one. Review 3.2 adds the second case — an
+                      // unplaced column means the sum was not run, and a tick
+                      // here would be the same false claim.
+                      muted={!validationResult.reconciliation.coverage.earnings || unplacedColumns}
                       detail={
-                        validationResult.reconciliation.coverage.earnings
-                          ? `${formatCurrency(validationResult.reconciliation.totals.earnings + validationResult.reconciliation.totals.unplaced, checkCurrency)} against ${formatCurrency(validationResult.reconciliation.totals.gross, checkCurrency)}`
-                          : "No earnings columns mapped"
+                        unplacedColumns
+                          ? unplacedDetail
+                          : validationResult.reconciliation.coverage.earnings
+                            ? `${formatCurrency(validationResult.reconciliation.totals.earnings + validationResult.reconciliation.totals.unplaced, checkCurrency)} against ${formatCurrency(validationResult.reconciliation.totals.gross, checkCurrency)}`
+                            : "No earnings columns mapped"
                       }
                     />
                     <CheckLine
                       passed={!validationResult.errors.some((e) => e.message.includes("Net says"))}
                       label="Gross minus deductions equals net"
-                      muted={!validationResult.reconciliation.coverage.deductions}
+                      muted={
+                        !validationResult.reconciliation.coverage.deductions || unplacedColumns
+                      }
                       detail={
-                        validationResult.reconciliation.coverage.deductions
-                          ? `${formatCurrency(validationResult.reconciliation.totals.gross - validationResult.reconciliation.totals.deductions, checkCurrency)} against ${formatCurrency(validationResult.reconciliation.totals.net, checkCurrency)}`
-                          : "No deduction columns mapped"
+                        unplacedColumns
+                          ? unplacedDetail
+                          : validationResult.reconciliation.coverage.deductions
+                            ? `${formatCurrency(validationResult.reconciliation.totals.gross - validationResult.reconciliation.totals.deductions, checkCurrency)} against ${formatCurrency(validationResult.reconciliation.totals.net, checkCurrency)}`
+                            : "No deduction columns mapped"
                       }
                     />
                     <CheckLine

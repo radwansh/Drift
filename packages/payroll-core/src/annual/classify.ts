@@ -40,16 +40,44 @@ import type { Category } from "./types";
  * that never touched the setting has as `USD`. Only the Payday Super check is
  * gated; see `src/au/`.
  *
+ * `docs/US_PAYROLL_SPEC.md` added the American vocabulary, and its section 7
+ * lists what this file did to a clean Gusto/ADP register: nine standard columns
+ * — `Regular Earnings`, `Employee Medicare`, `401(k) Pre-Tax`, `Medical
+ * Pre-Tax`, `Dental Pre-Tax`, `Employer Medicare`, `Employer FUTA`,
+ * `Employer SUTA` and `401(k) Employer Match` — were in no vocabulary at all,
+ * so each was carried toward gross as an unplaced earning and all 42 rows of
+ * `samples/us-biweekly-2025-2026`'s first register breached both identities.
+ * Four more were read outright wrongly: `Employee Additional Medicare` as an
+ * employer cost (the bare `additional` rule), `Pay Frequency` and `Pay Type` as
+ * **base salary** although they hold text, and `Annual Salary` / `Pay Rate` as
+ * base salary although they are a rate rather than money for the period.
+ *
+ * The US block, like the Australian one, is **not** gated on the company's
+ * country (spec 1.1 of both): `OASDI`, `FUTA`, `SUTA`, `401(k)` and `FICA` are
+ * not words a French, Lebanese or Gulf register carries, and `classifyComponent`
+ * takes no country to gate on. The one genuine collision — `Medicare Levy`,
+ * which is Australian and is withheld inside PAYG — is settled by matching the
+ * phrase ahead of the US `medicare` rule, not by a country flag.
+ *
  * Rule order matters and is load-bearing:
  *   1.  total columns        never a component; mapping them double-counts
  *   1b. text columns         a cost centre code or a fund USI would store as 0.00
  *   1c. date columns         `Pay Period Start` stored 0.00 against every head
  *   1d. aggregate columns    `Taxable Earnings` is half of gross, not a component
+ *   1e. rate columns         `Annual Salary` is a rate, not this period's pay
  *   2.  superannuation       before every salary, sacrifice and levy rule
  *   2b. salary sacrifice     before bare "salary": the marker is `sacrifice`
  *   2c. ordinary earnings    before quantities: `Ordinary Hours` is money
  *   3.  quantities           days/hours are not money
  *   3b. FTE                  a count, but only when the header is nothing else
+ *   3c. Medicare levy        Australian, and withheld inside PAYG — before the
+ *                            US `medicare` rule and before both `levy` rules
+ *   3d. United States        before the pre-tax guard, so `401(k) Pre-Tax` is a
+ *                            deduction and not a reporting basis; before the
+ *                            leave rules, so `Paid Family Leave` is a state
+ *                            contribution and not an absence; and before rule
+ *                            12b, so `Employee Additional Medicare` is the
+ *                            employee's contribution and not an employer cost
  *   4.  taxable-base guard   "Taxable Salary" is a base, not a tax or a salary
  *   5.  employer side        before employee social, so "NSSF ER" lands right
  *   5b. employer taxes       before income tax, so `Payroll Tax` is not the
@@ -459,6 +487,37 @@ const IGNORE_TEXT_PATTERNS: readonly RegExp[] = [
   /\bbsb\b/,
   /\baccount (number|no|name)\b/,
   /\bpayslip (number|no|id)\b/,
+  // US registers carry a block of categorical text next to the money. `Pay
+  // Frequency` holds "Bi-weekly" and `Pay Type` holds "Salary" or "Hourly", and
+  // the bare-salary rule read **both** as `base_salary` — so two text columns
+  // were stored as 0.00 against every employee and sat in the bridge as base
+  // pay (US spec 7). `FLSA Status` holds "Exempt"/"Non-exempt" and a later PR
+  // reads it as a dimension; until then it must not be money either.
+  /\bpay frequency\b/,
+  /\bpay (type|basis|group|cycle)\b/,
+  /\bflsa\b/,
+  /\bexempt status\b/,
+  /\bwork state\b/,
+  /\b(employment|worker) type\b/,
+];
+
+/**
+ * Columns that hold a **rate** rather than money paid for this period.
+ *
+ * `Annual Salary`, `Pay Rate` and `Hourly Rate` are what the employee is paid
+ * *at*, not what they were paid. Every one of them was `base_salary` through the
+ * bare-salary rule, so an annual figure was added to a fortnight's earnings and
+ * identity 1 broke by that whole amount — on a register that is otherwise
+ * arithmetically perfect (US spec 7). `ignore` rather than `uncategorised`,
+ * because `uncategorised` is carried toward gross, which is the defect.
+ *
+ * Phrases only, never a bare `rate`: `penalty rate` is a loading and real pay.
+ */
+const IGNORE_RATE_PATTERNS: readonly RegExp[] = [
+  /\bannual salary\b/,
+  /\bannuali[sz]ed salary\b/,
+  /\b(annual|pay|hourly|daily|weekly|monthly|salary|base) rate\b/,
+  /\brate (of|per) (pay|hour)\b/,
 ];
 
 /**
@@ -501,6 +560,187 @@ const IGNORE_AGGREGATE_PATTERNS: readonly RegExp[] = [
   /\bresc\b/,
   /\breportable (employer )?super/,
 ];
+
+/* --------------------------- the United States --------------------------- */
+
+/**
+ * The Australian Medicare levy, which collides head-on with the US `medicare`
+ * rule below.
+ *
+ * `Medicare Levy` on an Australian payslip is **income tax**: it is withheld as
+ * part of the PAYG amount and is not a separate contribution (AU spec 5.2, the
+ * same reasoning that puts STSL on the tax line). Before this it reached
+ * `levy-unmarked` and was booked as an *employer* cost, so a deduction taken
+ * from the employee was moved outside gross altogether.
+ *
+ * It has to be a phrase rule rather than a country gate: `classifyComponent`
+ * takes no country, so a guard in `suggestColumnRole` would never reach the
+ * annual engine, and the only thing that distinguishes the two meanings is the
+ * word `levy` standing next to `medicare`. A bare `Medicare` with an employee
+ * or employer word on it is the US contribution and falls through.
+ */
+const AU_MEDICARE_LEVY = /\bmedicare levy\b/;
+
+/** Normalised-text tests for the US vocabulary. One entry per surface group. */
+const US = {
+  /**
+   * State employee programmes: disability and paid family leave, withheld from
+   * the employee in CA, NY, NJ, WA, MA and the rest. `Paid Family Leave` was
+   * read as an **absence deduction** — the bare word `leave` — which puts a
+   * statutory contribution in the absences report and its percentage of gross.
+   */
+  stateProgramme:
+    /\b(sdi|tdi|pfml|pfl|fli)\b|\bstate disability\b|\bpaid family (and medical )?leave\b|\bfamily leave insurance\b|\bpaid medical leave\b/,
+  /** Medicare, both sides. 1.45% each, plus 0.9% Additional Medicare. */
+  medicare: /\bmedicare\b/,
+  /** Social Security, in the three spellings a US export uses. */
+  socialSecurity: /\bsocial security\b|\boasdi\b|\bfica\b/,
+  /** Federal unemployment tax: the employer's, 6.0% less the state credit. */
+  futa: /\bfuta\b|\bfederal unemployment\b/,
+  /** State unemployment: the employer's, at the state's experience rate. */
+  suta: /\bsuta\b|\bsui\b|\bstate unemployment\b|\bunemployment insurance\b/,
+  /** Retirement plans: a deferral is the employee's, a match is the employer's. */
+  retirementPlan: /\b401\s?k\b|\b403\s?b\b|\b457\s?b\b|\bsimple ira\b|\bsep ira\b|\broth\b|\btsp\b|\bthrift savings\b/,
+  /** An employer contribution to one, however the export words it. */
+  employerMatch: /\bmatch(ing|ed)?\b/,
+  /**
+   * Section 125 and the spending accounts: pre-tax employee deductions.
+   * `Medical Pre-Tax` and its siblings reached the taxable-base guard and came
+   * back `uncategorised`, so each was carried toward gross as an earning.
+   */
+  benefitPlan: /\b(hsa|fsa|hra)\b|\bdependent care\b|\bsection 125\b|\bcafeteria\b/,
+  benefitKind: /\b(medical|dental|vision|health|drug|optical)\b/,
+  /** The abbreviations the spelled-out tax rules already cover in full. */
+  taxAbbreviation: /\b(fit|fitw|sit|sitw)\b/,
+  /** Ordinary pay for hours worked, under its US names. */
+  regularEarnings: /\bregular (earnings?|pay|wages?|salary|hourly)\b/,
+  /** A premium for an unsociable shift. Paid for ordinary hours, so base pay. */
+  shiftDifferential: /\bdifferentials?\b/,
+  /** Double time, which is overtime at 2x and matched no overtime surface. */
+  doubleTime: /\bdouble ?(time|overtime)\b|\bdbl time\b/,
+  /** Declared tips: an earning inside gross. */
+  tips: /\btips?\b|\btipped (wages|earnings)\b/,
+} as const;
+
+/**
+ * The US reading of a header, or `undefined` when no US rule claims it.
+ *
+ * Split out of the cascade so the block is one reviewable thing and so the
+ * guards it needs — `termination_pay`, `loading`, `deduction` — are passed in
+ * rather than duplicated. Each rule carries its own name: a later PR keys the
+ * Social Security wage-base check, the Additional Medicare threshold and the
+ * 401(k) deferral limit off `us-social-security`, `us-medicare` and
+ * `us-401k-deferral` rather than off the category, exactly as
+ * `qualifying-earnings.ts` keys off `au-salary-sacrifice-super`.
+ *
+ * A heading the global vocabulary **already places correctly** is deliberately
+ * not re-claimed here, so its rule name does not move: `Holiday Pay`, `PTO
+ * Pay`, `Vacation Pay` and `Sick Pay` reach `base_salary` through the
+ * bare-salary rule, `Federal Income Tax` and `City Tax` reach `income_tax`
+ * through the tax rule, `Severance` through `termination-pay`, `Child Support`
+ * and `Garnishment` through `other-deduction`, `Workers' Comp` through
+ * `employer-tax`, and `Employer Health Insurance` through `employer-insurance`.
+ * `docs/US_PAYROLL_SPEC.md` section 6 lists them, and `us-vocabulary.test.ts`
+ * pins the category of every one.
+ */
+function usReading(
+  text: string,
+  guards: {
+    employerSide: boolean;
+    employeeSide: boolean;
+    namesAnotherLine: boolean;
+    isTerminationPay: boolean;
+    isLoading: boolean;
+  },
+): { category: Category; rule: string } | undefined {
+  const { employerSide, employeeSide } = guards;
+  /** The employer's half of a contribution the employee also pays. */
+  const employerHalf = employerSide && !employeeSide;
+
+  // Before the US `medicare` rule, so an Australian levy is not read as the
+  // American contribution. Both `levy` rules are later still.
+  if (AU_MEDICARE_LEVY.test(text)) {
+    return { category: "income_tax", rule: "au-medicare-levy" };
+  }
+
+  if (US.stateProgramme.test(text)) {
+    return {
+      category: employerHalf ? "social_security_employer" : "social_security_employee",
+      rule: "us-state-programme",
+    };
+  }
+
+  if (US.medicare.test(text)) {
+    return {
+      category: employerHalf ? "social_security_employer" : "social_security_employee",
+      rule: "us-medicare",
+    };
+  }
+
+  if (US.socialSecurity.test(text)) {
+    return {
+      category: employerHalf ? "social_security_employer" : "social_security_employee",
+      rule: "us-social-security",
+    };
+  }
+
+  // Both are the employer's tax on wages, with no employee half at all, so the
+  // side marker is not consulted: a bare `SUTA` column is still the employer's.
+  if (US.futa.test(text)) {
+    return { category: "social_security_employer", rule: "us-futa" };
+  }
+  if (US.suta.test(text)) {
+    return { category: "social_security_employer", rule: "us-suta" };
+  }
+
+  if (US.retirementPlan.test(text)) {
+    // The match is an employer cost outside gross and is **not** a statutory
+    // contribution, so `other_employer_cost` rather than
+    // `social_security_employer`: counting it on the statutory line would
+    // overstate every social-security reconciliation by the match.
+    if (employerHalf || US.employerMatch.test(text)) {
+      return { category: "other_employer_cost", rule: "us-401k-match" };
+    }
+    return { category: "other_deduction", rule: "us-401k-deferral" };
+  }
+
+  // A spending account, or a benefit named together with the basis it is taken
+  // on. `Employer Health Insurance` carries neither, so it falls through to the
+  // employer-insurance rule and keeps its category and its name.
+  const preTaxBenefit =
+    US.benefitPlan.test(text) ||
+    (US.benefitKind.test(text) && /\bpre ?tax\b|\bpost ?tax\b/.test(text));
+  if (preTaxBenefit && !guards.namesAnotherLine) {
+    return employerHalf
+      ? { category: "other_employer_cost", rule: "us-employer-benefit" }
+      : { category: "other_deduction", rule: "us-pretax-benefit" };
+  }
+
+  if (US.taxAbbreviation.test(text)) {
+    return { category: "income_tax", rule: "us-income-tax" };
+  }
+
+  if (US.regularEarnings.test(text)) {
+    return { category: "base_salary", rule: "us-regular-earnings" };
+  }
+
+  // Guarded on the two headers that share a word with a loading or a payout:
+  // `Shift Loading` is rule 7's loading and `Unused Holiday Pay` is rule 6's
+  // termination pay, and both must keep their own rule and category.
+  if (US.shiftDifferential.test(text) && !guards.isLoading && !guards.isTerminationPay) {
+    return { category: "base_salary", rule: "us-shift-differential" };
+  }
+
+  if (US.doubleTime.test(text)) {
+    return { category: "overtime", rule: "us-overtime" };
+  }
+
+  if (US.tips.test(text) && !guards.namesAnotherLine && !guards.isTerminationPay) {
+    return { category: "other_earning", rule: "us-other-earning" };
+  }
+
+  return undefined;
+}
 
 /**
  * Which sacrifice this is: to superannuation, or to something else.
@@ -640,9 +880,120 @@ export function ambiguityFor(key: string): AmbiguityNote | undefined {
   return undefined;
 }
 
+/**
+ * The categories the wizard offers, grouped the way a payroll person thinks.
+ *
+ * Step 3.2 of the review. A column the classifier cannot place used to get no
+ * question at all — it was added to gross and the admin was shown row errors
+ * blaming their file — so the picker has to offer the whole model rather than
+ * two candidates. `uncategorised` is not on it: "I don't know" is the state
+ * being left, not an answer. Nor is `absence_days` separate from a quantity in
+ * the heading, because "hours, days" is how the column reads on a register.
+ */
+export interface CategoryChoiceGroup {
+  label: string;
+  categories: readonly Category[];
+}
+
+export const CATEGORY_CHOICE_GROUPS: readonly CategoryChoiceGroup[] = [
+  {
+    label: "Earnings",
+    categories: ["base_salary", "allowance", "bonus_commission", "overtime", "other_earning"],
+  },
+  { label: "Employee taxes", categories: ["income_tax", "social_security_employee"] },
+  { label: "Employee deductions", categories: ["other_deduction", "absence_deduction"] },
+  { label: "Employer costs", categories: ["social_security_employer", "other_employer_cost"] },
+  { label: "Quantities (hours, days)", categories: ["other_quantity", "absence_days"] },
+  { label: "Not pay", categories: ["ignore"] },
+];
+
+/** Every category a column can be answered with, in the groups' order. */
+export const PICKABLE_CATEGORIES: readonly Category[] = CATEGORY_CHOICE_GROUPS.flatMap(
+  (group) => group.categories,
+);
+
+/**
+ * Why a column is being asked about.
+ *
+ * `ambiguous` is step 11b's case: the vocabulary knows two readings and will
+ * not choose. `unplaced` is the review's 3.2: the vocabulary knows nothing at
+ * all, which until now produced **no question** and a column silently carried
+ * toward gross. They are asked in the same place and answered the same way, and
+ * they are told apart because only the first is a question a payroll manager
+ * would also have to ask — the second is Clarivo admitting it cannot read a
+ * heading, and its picker offers every category rather than two.
+ */
+export type QuestionKind = "ambiguous" | "unplaced";
+
 /** One column still waiting for an answer, with the question to put. */
 export interface OpenQuestion extends AmbiguityNote {
   componentKey: string;
+  kind: QuestionKind;
+  /**
+   * The column's signed total across the register, and up to three of its
+   * values, so the admin can answer without reopening the file. Present for an
+   * `unplaced` question, where the caller has counted the column; `undefined`
+   * for an `ambiguous` one, which is raised from the header alone.
+   */
+  total?: number;
+  samples?: string[];
+}
+
+/** A mapped column the caller has counted, for `unplacedQuestionsFor`. */
+export interface CountedColumn {
+  componentKey: string;
+  /** Signed total across every row. A column totalling zero is not asked about. */
+  total: number;
+  /** Up to three values as the file prints them, for the picker to show. */
+  samples?: readonly string[];
+}
+
+const UNPLACED_QUESTION =
+  "is money Clarivo cannot place from its heading, so it is not counted anywhere yet. " +
+  "Which part of the payroll is it?";
+
+/**
+ * Review 3.2: the columns the vocabulary cannot place, as questions.
+ *
+ * Three exclusions, each of which would otherwise flood the wizard:
+ *   - a column the company has already answered, the same suppression
+ *     `openQuestionsFor` applies;
+ *   - a column the classifier **can** place, including one it places as
+ *     `ignore` — a total, a date, a rate or a text column is not a question;
+ *   - a column whose total is zero, because a register carries pay items that
+ *     are empty this period and asking about 20 of them is how a gate gets
+ *     switched off.
+ *
+ * An `ambiguous` column is excluded too: it is already asked about, with a
+ * better question, by `openQuestionsFor`.
+ */
+export function unplacedQuestionsFor(
+  columns: readonly CountedColumn[],
+  answered: Readonly<Record<string, Category>> = {},
+): OpenQuestion[] {
+  const seen = new Set<string>();
+  const questions: OpenQuestion[] = [];
+
+  for (const column of columns) {
+    const key = column.componentKey;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    if (answered[key]) continue;
+    if (column.total === 0) continue;
+    if (ambiguityFor(key)) continue;
+    if (classifyComponent(key) !== "uncategorised") continue;
+
+    questions.push({
+      componentKey: key,
+      kind: "unplaced",
+      candidates: [...PICKABLE_CATEGORIES],
+      question: UNPLACED_QUESTION,
+      total: column.total,
+      samples: [...(column.samples ?? [])],
+    });
+  }
+
+  return questions;
 }
 
 /**
@@ -666,7 +1017,7 @@ export function openQuestionsFor(
     seen.add(key);
     if (answered[key]) continue;
     const note = ambiguityFor(key);
-    if (note) questions.push({ componentKey: key, ...note });
+    if (note) questions.push({ componentKey: key, kind: "ambiguous", ...note });
   }
   return questions;
 }
@@ -728,6 +1079,13 @@ export function classifyComponentWithReason(key: string): ClassificationReason {
   // 1d. Disaggregations of a total and reporting-only figures.
   if (IGNORE_AGGREGATE_PATTERNS.some((r) => r.test(text))) {
     return { category: "ignore", rule: "aggregate-column", matched };
+  }
+
+  // 1e. A rate is what somebody is paid *at*, not what they were paid. Adding
+  //     `Annual Salary` to a fortnight's earnings double-counts the pay and
+  //     breaks identity 1 by the annual figure.
+  if (IGNORE_RATE_PATTERNS.some((r) => r.test(text))) {
+    return { category: "ignore", rule: "rate-column", matched };
   }
 
   const employerSide = has("employer") || hasEmployerToken(text);
@@ -808,6 +1166,24 @@ export function classifyComponentWithReason(key: string): ClassificationReason {
   // withholding, so the pre/post-tax phrase disarms the tax signal.
   const namesAnotherLine =
     has("deduction") || has("loan") || has("social") || (has("tax") && !preOrPostTax);
+
+  // 3c and 3d. The Australian Medicare levy, then the United States.
+  //
+  //    Here rather than lower down because four of its rules have to win
+  //    against a rule that already claims the header and gets it wrong: the
+  //    pre-tax guard below (`401(k) Pre-Tax`, `Medical Pre-Tax`), the absence
+  //    rule (`Paid Family Leave`), the bare-`additional` rule (`Employee
+  //    Additional Medicare`) and the bare-salary rule (`Regular Earnings`).
+  //    And after the quantity rule above, so `Regular Hours`, `Overtime Hours`
+  //    and `PTO Hours` stay counts rather than becoming the pay they measure.
+  const us = usReading(text, {
+    employerSide,
+    employeeSide,
+    namesAnotherLine,
+    isTerminationPay: has("termination_pay"),
+    isLoading: has("loading"),
+  });
+  if (us) return { ...us, matched };
 
   // 4. A taxable-base or pre-tax column is a reporting basis, neither a tax nor
   //    a salary component. Must precede both the tax and the salary rules.

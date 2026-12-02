@@ -157,6 +157,14 @@ export const payrollPeriodsRouter = router({
    * are none, which is precisely the first-upload case this has to work for.
    *
    * One indexed select on the unique key, returning keys and categories only.
+   *
+   * The category is parsed rather than cast on the way out. `category` is a
+   * `varchar(40)` in the schema, so drizzle types it `string`, and review 3.2's
+   * question rule in the wizard takes `Record<string, Category>` — a cast there
+   * would let a row written by an older build, or by hand, reach the engine as
+   * a category it does not have. A row that does not parse is dropped, which
+   * leaves the column unanswered and therefore asked about again: the safe
+   * direction.
    */
   answeredComponents: memberProcedure.query(async ({ ctx }) => {
     const rows = await ctx.db
@@ -167,8 +175,11 @@ export const payrollPeriodsRouter = router({
       .from(componentCategories)
       .where(eq(componentCategories.companyId, ctx.companyId));
 
-    const answers: Record<string, string> = {};
-    for (const row of rows) answers[row.componentKey] = row.category;
+    const answers: Record<string, Category> = {};
+    for (const row of rows) {
+      const parsed = CategoryEnum.safeParse(row.category);
+      if (parsed.success) answers[row.componentKey] = parsed.data;
+    }
     return answers;
   }),
 

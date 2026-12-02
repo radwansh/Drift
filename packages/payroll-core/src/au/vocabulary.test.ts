@@ -103,6 +103,20 @@ describe("the Australian vocabulary — spec 9.1's misclassifications", () => {
     // --- employee social security, which Australia does not have ---
     ["Social Club", "other_deduction", "other-deduction"],
     ["Social Club Fund", "other_deduction", "other-deduction"],
+    /**
+     * The Medicare levy, added with the US vocabulary (spec 6.4, and
+     * `docs/US_PAYROLL_SPEC.md` 4.4). The levy and its surcharge are withheld
+     * **inside** the PAYG amount, like STSL, so they belong on the tax line.
+     *
+     * They were reaching the unmarked-`levy` rule and being read as an
+     * *employer* cost — so an amount withheld from the employee was moved
+     * outside gross altogether, understating the deduction side and
+     * overstating the on-cost rate at once. The phrase is matched ahead of the
+     * US `medicare` rule, which is the only thing that keeps the two readings
+     * of the word apart: `classifyComponent` takes no country.
+     */
+    ["Medicare Levy", "income_tax", "au-medicare-levy"],
+    ["Medicare Levy Surcharge", "income_tax", "au-medicare-levy"],
     // --- a money column read as a quantity ---
     ["Ordinary Hours", "base_salary", "au-ordinary-earnings"],
     // --- a date column stored as 0.00 against every employee ---
