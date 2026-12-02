@@ -3,6 +3,7 @@ import { sql } from "drizzle-orm";
 import { createTestDb, type TestDb } from "./pglite-neon";
 import { employeesRouter } from "@/server/routers/employees";
 import { exportsRouter } from "@/server/routers/exports";
+import { comparisonsRouter } from "@/server/routers/comparisons";
 import { columnMappingsRouter } from "@/server/routers/column-mappings";
 
 /**
@@ -100,6 +101,13 @@ function employeesCaller(seeded: Seeded, role: Role) {
 
 function exportsCaller(seeded: Seeded, role: Role) {
   return exportsRouter.createCaller({ userId: seeded.users[role].clerkUserId, db: ctx.db } as never);
+}
+
+function comparisonsCaller(seeded: Seeded, role: Role) {
+  return comparisonsRouter.createCaller({
+    userId: seeded.users[role].clerkUserId,
+    db: ctx.db,
+  } as never);
 }
 
 beforeAll(async () => {
@@ -212,17 +220,35 @@ describe("exports router is scoped to the caller's company", () => {
     ).rejects.toThrow(/NOT_FOUND|not found/i);
   });
 
-  it("requestExport accepts the caller's own comparison run", async () => {
-    const rec = await exportsCaller(acme, "admin").requestExport({
-      comparisonRunId: acme.runId,
+  /**
+   * `exports.requestExport` used to be the writer of these rows, and the hole
+   * it had was that it stamped the caller's own `companyId` onto a row without
+   * checking the comparison run belonged to that company. It was a stub — the
+   * `pending` rows it wrote were never processed by anything — and the real
+   * export is now `comparisons.exportWorkbook`, so the check it needed is
+   * followed there rather than deleted with it.
+   */
+  it("comparisons.exportWorkbook files its history row under the caller's own company", async () => {
+    const result = await comparisonsCaller(acme, "admin").exportWorkbook({
+      runId: acme.runId,
       format: "csv",
     });
-    expect(rec?.companyId).toBe(acme.companyId);
+    // This fixture's run has no `comparison_results` rows, so the file is a
+    // header and nothing else. What is under test is whose company it lands in.
+    expect(result.rowCount).toBe(0);
+
+    const rows = await ctx.db.execute(sql`
+      SELECT company_id AS "companyId", status, format
+      FROM export_history
+      WHERE comparison_run_id = ${acme.runId} AND status = 'completed'
+    `);
+    expect(rows.rows).toHaveLength(1);
+    expect((rows.rows[0] as { companyId: string }).companyId).toBe(acme.companyId);
   });
 
-  it("requestExport refuses another company's comparison run", async () => {
+  it("comparisons.exportWorkbook refuses another company's comparison run", async () => {
     await expect(
-      exportsCaller(acme, "admin").requestExport({ comparisonRunId: globex.runId, format: "csv" }),
+      comparisonsCaller(acme, "admin").exportWorkbook({ runId: globex.runId, format: "csv" }),
     ).rejects.toThrow(/NOT_FOUND|not found/i);
   });
 
