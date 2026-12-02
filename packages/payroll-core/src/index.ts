@@ -8,6 +8,7 @@ export * from "./delta-calculator";
 export * from "./classifier";
 export * from "./anomaly-detector";
 export * from "./aggregator";
+export * from "./life-events";
 export * from "./comparator";
 export * from "./annual";
 export * from "./employee";

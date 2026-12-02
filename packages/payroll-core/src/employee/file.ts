@@ -3,17 +3,89 @@ import { classifyComponent, ambiguityFor } from "../annual/classify";
 import type { AnomalyTolerances } from "../anomaly-detector";
 import { minorUnits } from "../money";
 import { buildChangeLog } from "./changelog";
+import {
+  currentSpell as currentSpellOf,
+  employmentSpells,
+  priorSpells as priorSpellsOf,
+  type EmploymentSpell,
+} from "./employment";
 import { buildEmployeeFlags } from "./flags";
 import { buildEmployeeKpis } from "./kpis";
 import { buildPresence } from "./presence";
 import { buildEmployeeSlots, paidSlots } from "./slots";
 import type {
   EmployeeFileResult,
+  EmployeeFlag,
   EmployeePeriodInput,
   EmployeeSlotRow,
   EmployeeSnapshotRow,
   EmployeeTieOuts,
 } from "./types";
+
+/** "2026-09-18" as "18 Sep 2026", for a message a payroll admin reads. */
+const MONTHS = [
+  "Jan",
+  "Feb",
+  "Mar",
+  "Apr",
+  "May",
+  "Jun",
+  "Jul",
+  "Aug",
+  "Sep",
+  "Oct",
+  "Nov",
+  "Dec",
+] as const;
+
+export function formatSpellDate(date: string | null): string {
+  if (date === null) return "an unknown date";
+  const [year, month, day] = date.split("-");
+  if (!year || !month || !day) return date;
+  const name = MONTHS[Number(month) - 1];
+  if (!name) return date;
+  return `${Number(day)} ${name} ${year}`;
+}
+
+/**
+ * **A recycled id is two people, and the file says so** (PR 6.3, answer key
+ * mistake 7).
+ *
+ * QH-1018 was Darren Pike, who left on 18 September 2026, and is Mia Fonoti,
+ * hired on 1 February 2027. The file called that "Rehired" and then compared
+ * the two of them: a change log reading "Base rate · Ordinary Hours 3,856.19 →
+ * 2,988.77 (−22.49%)" and "Labourer → Apprentice Carpenter", and a February
+ * flag blaming a 39.9% net fall on "Unused Annual Leave on Termination" — which
+ * was Darren's final pay set against Mia's first.
+ *
+ * Critical, because the harm is not on this screen. Year-to-date and STP
+ * figures reported under one id merge two people's pay, and that reaches the
+ * ATO.
+ */
+function idReuseFlag(
+  externalId: string,
+  previous: EmploymentSpell,
+  current: EmploymentSpell,
+): EmployeeFlag {
+  const until = formatSpellDate(previous.terminationDate ?? null);
+  const from = formatSpellDate(current.hireDate ?? null);
+
+  return {
+    type: "id_reused_by_another_person",
+    severity: "critical",
+    description:
+      `Employee ID ${externalId} was ${previous.latestName ?? "an earlier holder"} until ${until} ` +
+      `and is ${current.latestName ?? "a new holder"} from ${from}. ` +
+      "Year-to-date and STP figures under this ID merge two people.",
+    source: "anomaly",
+    slotLabel: current.fromLabel,
+    slotIndex: current.fromIndex,
+    expected: null,
+    actual: null,
+    difference: null,
+    spansGap: false,
+  };
+}
 
 /**
  * The whole file, assembled from snapshot rows and a slot calendar.
@@ -186,21 +258,66 @@ export function buildEmployeeFile(opts: BuildEmployeeFileOptions): EmployeeFileR
     decimals,
   });
 
-  const presence = buildPresence({ slots, decimals });
+  /**
+   * **Employment spells, and nothing compared across them** (PR 6.3).
+   *
+   * A spell is the run of slots sharing a `hire_date`; a new one starts when
+   * the hire date changes or after a termination. The slot list the UI draws
+   * stays whole — every slot in R, as section 3 requires — but everything
+   * *derived* reads the current spell only, because an entry comparing one
+   * spell with the previous one is comparing two different people whenever the
+   * id was recycled.
+   */
+  const spells = employmentSpells(
+    paidSlots(slots).map((slot) => ({
+      index: slot.slot.index,
+      label: slot.slot.label,
+      name: slot.name,
+      hireDate: slot.hireDate,
+      terminationDate: slot.terminationDate,
+    })),
+  );
+  const spell = currentSpellOf(spells);
+  const earlierSpells = priorSpellsOf(spells);
 
-  const { flags, tolerancesSource } = buildEmployeeFlags({
+  // The current spell's window. With no paid slot at all there is no spell, and
+  // the whole range is the honest scope.
+  const spellSlots = spell ? slots.filter((s) => s.slot.index >= spell.fromIndex) : slots;
+  const spellExpected = spell ? expected.filter((s) => s.index >= spell.fromIndex) : expected;
+
+  /**
+   * The status is the **current spell's**, so a recycled id does not read
+   * "Rehired" — which said one person came back and put her predecessor's name
+   * in the header beside hers.
+   *
+   * `idMayBeReused` is passed in because it is a fact about the spell list, and
+   * the restricted slot set has exactly one span by construction.
+   */
+  const idMayBeReused = spell?.startedBy === "id_reuse";
+
+  const presence = buildPresence({ slots: spellSlots, decimals, idMayBeReused });
+
+  const { flags: spellFlags, tolerancesSource } = buildEmployeeFlags({
     externalId,
-    slots,
+    slots: spellSlots,
     decimals,
     savedCategories,
     tolerances,
   });
 
-  const changeLog = buildChangeLog({ slots, decimals });
+  // The id-reuse flag is the one thing that must look across the boundary: it
+  // exists to report that the boundary is there.
+  const previousSpell = earlierSpells[0];
+  const flags =
+    idMayBeReused && spell && previousSpell
+      ? [idReuseFlag(externalId, previousSpell, spell), ...spellFlags]
+      : spellFlags;
+
+  const changeLog = buildChangeLog({ slots: spellSlots, decimals });
 
   const kpis = buildEmployeeKpis({
-    slots,
-    expected,
+    slots: spellSlots,
+    expected: spellExpected,
     presence,
     flags,
     changeLog,
@@ -209,7 +326,7 @@ export function buildEmployeeFile(opts: BuildEmployeeFileOptions): EmployeeFileR
     slotsPerYear,
   });
 
-  const paid = paidSlots(slots);
+  const paid = paidSlots(spellSlots);
   const latest = paid[paid.length - 1];
 
   return {
@@ -221,6 +338,9 @@ export function buildEmployeeFile(opts: BuildEmployeeFileOptions): EmployeeFileR
     currency,
     decimals,
     slots,
+    spells,
+    priorSpells: earlierSpells,
+    currentSpellHireDate: spell?.hireDate ?? null,
     presence,
     kpis,
     flags,

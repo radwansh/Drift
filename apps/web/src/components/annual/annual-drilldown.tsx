@@ -19,7 +19,11 @@ import {
 } from "@/components/ui/table";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Notice } from "@/components/cv";
-import { formatCount, formatMoney } from "@/components/annual/annual-utils";
+import {
+  formatCount,
+  formatHeadcountAverage,
+  formatMoney,
+} from "@/components/annual/annual-utils";
 import { ScrollShadow } from "@/components/annual/scroll-shadow";
 
 interface AnnualDrilldownProps {
@@ -34,8 +38,14 @@ interface AnnualDrilldownProps {
  *
  * A department opens its periods, which any member may see — they are the same
  * aggregates already on the page. Employee-level rows come from a separate
- * admin-only procedure, so a viewer (and a manager) simply never receives them:
- * the gate is server-side, not a hidden section.
+ * `payDetailProcedure`, so a viewer simply never receives them: the gate is
+ * server-side, not a hidden section.
+ *
+ * **A manager does receive them.** The procedure moved to `payDetailProcedure`
+ * with the Employee File (step A2) and the copy here was never updated, so the
+ * refusal notice told admins and managers alike that the rows were "visible to
+ * admins only" — wrong for the manager reading it, and wrong about who is being
+ * refused.
  */
 export function AnnualDrilldown({ summary, department, onClose }: AnnualDrilldownProps) {
   const open = department !== null;
@@ -61,14 +71,14 @@ export function AnnualDrilldown({ summary, department, onClose }: AnnualDrilldow
           <DialogTitle>{department}</DialogTitle>
           <DialogDescription>
             {dept
-              ? `${formatMoney(dept.actual, summary.currency)} to date across an average headcount of ${dept.avgHeadcount.toFixed(1)}.`
+              ? `${formatMoney(dept.actual, summary.currency)} to date across an average headcount of ${formatHeadcountAverage(dept.avgHeadcount)}.`
               : "Department detail."}
           </DialogDescription>
         </DialogHeader>
 
         <div className="flex flex-col gap-4">
           {forbidden ? (
-            <Notice tone="info" title="Employee-level figures are visible to admins only">
+            <Notice tone="info" title="Employee-level figures are visible to admins and managers">
               The department totals above are available to everyone with access to this dashboard.
             </Notice>
           ) : employees.isLoading ? (

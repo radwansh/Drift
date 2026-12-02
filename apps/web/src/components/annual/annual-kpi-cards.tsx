@@ -5,6 +5,7 @@ import { AnnualKpiCard, AnnualKpiCardSkeleton } from "@/components/annual/annual
 import {
   formatCompact,
   formatCount,
+  formatHeadcountAverage,
   formatMoney,
   formatPct,
   periodNameFor,
@@ -44,8 +45,18 @@ export function AnnualKpiCards({ summary }: AnnualKpiCardsProps) {
   const statutory = summary.statutory;
 
   const actualPeriods = summary.periods.filter((p) => p.kind === "actual");
-  const latestHeadcount =
-    actualPeriods.length > 0 ? actualPeriods[actualPeriods.length - 1]!.headcount : null;
+  const latestPeriod =
+    actualPeriods.length > 0 ? actualPeriods[actualPeriods.length - 1] : undefined;
+  /**
+   * **Employed at the latest period end** — the headline (PR 6.1).
+   *
+   * It was the register's row count, which is "people paid": June 2027 of the
+   * Australian year has 50 rows and 49 people still employed, so this card said
+   * 50 while the Employee File list said 49 about the same company on the same
+   * day. The two now read the same definition.
+   */
+  const latestHeadcount = latestPeriod?.headcount ?? null;
+  const latestPaid = latestPeriod?.paid ?? null;
 
   const costPerEmployeeToDate =
     summary.avgHeadcountYtd > 0 ? actual.totalEmploymentCost / summary.avgHeadcountYtd : null;
@@ -99,16 +110,30 @@ export function AnnualKpiCards({ summary }: AnnualKpiCardsProps) {
       badge: estimatedBadge,
     },
     {
-      title: "Headcount",
+      title: "Employed",
       display: latestHeadcount !== null ? formatCount(latestHeadcount) : "—",
       scope: "to_date",
       subtext: [
-        `Average ${summary.avgHeadcountYtd.toFixed(1)}`,
+        // "N paid" sits under the headline, because the two differ by exactly
+        // the people a final pay covers and a reader needs both.
+        latestPaid !== null ? `${formatCount(latestPaid)} paid in ${lastPeriod}` : null,
+        `average ${formatHeadcountAverage(summary.avgHeadcountYtd)}`,
         `${formatCount(summary.headcount.joinerTotal)} joined`,
-        `${formatCount(summary.headcount.leaverTotal)} left`,
-        // Turnover was computed and then never shown (finding C9 / KPI 9).
+        summary.headcount.rehireTotal > 0
+          ? `of which ${formatCount(summary.headcount.rehireTotal)} rehires`
+          : null,
+        // Null is "not yet known", and must not print as "0 left".
+        summary.headcount.terminationDatesMapped || summary.headcount.leaverTotal > 0
+          ? `${formatCount(summary.headcount.leaverTotal)} left`
+          : "leavers not yet known",
+        /**
+         * **One turnover figure for a complete year.** Turnover was computed
+         * and never shown at all (finding C9 / KPI 9); then it was shown twice,
+         * as "8.3% · 8.3% annualised", which is not two facts. The annualised
+         * rate only appears while the year is still running.
+         */
         `turnover ${formatPct(summary.headcount.turnoverRate)}`,
-        summary.headcount.annualisedTurnoverRate !== null
+        !summary.headcount.complete && summary.headcount.annualisedTurnoverRate !== null
           ? `${formatPct(summary.headcount.annualisedTurnoverRate)} annualised`
           : null,
       ]
@@ -126,7 +151,7 @@ export function AnnualKpiCards({ summary }: AnnualKpiCardsProps) {
       scope: "to_date",
       subtext:
         costPerEmployeeAnnualised !== null
-          ? `Annualised ${formatCompact(costPerEmployeeAnnualised, currency)} on average headcount ${summary.avgHeadcountFullYear.toFixed(1)}.`
+          ? `Annualised ${formatCompact(costPerEmployeeAnnualised, currency)} on average headcount ${formatHeadcountAverage(summary.avgHeadcountFullYear)}.`
           : undefined,
     },
     {

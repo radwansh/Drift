@@ -50,10 +50,13 @@ export function AnnualHeadcountChart({ summary }: AnnualHeadcountChartProps) {
         label: row ? shortPeriodLabel(row.label, summary.periodType) : p.periodEnd,
         fullLabel: row?.label ?? p.periodEnd,
         headcount: p.headcount,
+        paid: p.paid,
         joiners: p.joiners,
-        // Leavers are drawn downward from zero.
+        // Leavers are drawn downward from zero, **in the period the
+        // termination date falls in** rather than the one after it (PR 6.2).
         leaversNegative: p.leavers === null ? null : -p.leavers,
         leavers: p.leavers,
+        leaverBasis: p.leaverBasis,
         spansGap: p.spansGap,
       };
     });
@@ -66,6 +69,11 @@ export function AnnualHeadcountChart({ summary }: AnnualHeadcountChartProps) {
 
   const turnover = summary?.headcount.turnoverRate ?? null;
   const annualised = summary?.headcount.annualisedTurnoverRate ?? null;
+  /**
+   * **One figure for a complete year** (PR 6.2). A full twelve months printed
+   * "10.5% · 10.5% annualised", which reads as two measurements and is one.
+   */
+  const showAnnualised = summary !== null && !summary.headcount.complete && annualised !== null;
 
   return (
     <Panel
@@ -73,7 +81,7 @@ export function AnnualHeadcountChart({ summary }: AnnualHeadcountChartProps) {
       title="Headcount, joiners and leavers"
       /* Turnover in the subtitle, per KPI 9 — it was computed but never shown. */
       description={`Turnover ${formatPct(turnover)}${
-        annualised !== null ? ` · ${formatPct(annualised)} annualised` : ""
+        showAnnualised ? ` · ${formatPct(annualised)} annualised` : ""
       }`}
     >
       {!summary ? (
@@ -85,14 +93,16 @@ export function AnnualHeadcountChart({ summary }: AnnualHeadcountChartProps) {
       ) : (
         <div className="flex flex-col gap-2">
           <ChartFrame
-            label={`Headcount by period for ${summary.year}, with joiners and leavers.`}
-            columns={["Headcount", "Joiners", "Leavers"]}
+            label={`Employed at each period end for ${summary.year}, with the number paid, joiners and leavers.`}
+            columns={["Employed", "Paid", "Joiners", "Leavers"]}
             rows={data.map((d) => ({
               name: d.fullLabel,
               values: [
                 formatCount(d.headcount),
+                formatCount(d.paid),
                 d.joiners === null ? "not known" : formatCount(d.joiners),
-                d.leavers === null ? "not known" : formatCount(d.leavers),
+                // "not yet known" is a third answer, and never 0.
+                d.leavers === null ? "not yet known" : formatCount(d.leavers),
               ],
             }))}
             className="h-[200px]"
@@ -202,8 +212,22 @@ export function AnnualHeadcountChart({ summary }: AnnualHeadcountChartProps) {
               />
               Leavers (below the line)
             </span>
+            {/* How the leaver bars were reached, stated rather than implied
+                (PR 6.2). A bar drawn from a termination date and one inferred
+                from an absence are different kinds of claim. */}
+            {data.some((d) => d.leaverBasis === "termination_date") && (
+              <span>Leavers by termination date.</span>
+            )}
+            {data.some((d) => d.leaverBasis === "inferred_from_absence") && (
+              <span>Some leavers inferred from absence, with no termination date mapped.</span>
+            )}
+            {data.some((d) => d.leaverBasis === "not_yet_known") && (
+              <span>
+                Recent leavers are not yet known: an absence needs two later periods to confirm.
+              </span>
+            )}
             {data.some((d) => d.joiners === null) && (
-              <span>First period has no prior roster, so its flows are unknown.</span>
+              <span>First period has no hire dates or prior roster, so its flows are unknown.</span>
             )}
             {data.some((d) => d.spansGap) && (
               <span>Some flows span a period that was not uploaded.</span>

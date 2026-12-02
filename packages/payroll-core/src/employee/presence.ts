@@ -247,6 +247,16 @@ function monthsBetween(from: string, to: string): number {
 export function buildPresence(opts: {
   slots: readonly EmployeeSlotRow[];
   decimals: number;
+  /**
+   * Set by `buildEmployeeFile`, which knows the whole spell list (PR 6.3).
+   *
+   * The caller passes the **current spell's** slots, so the span count here is
+   * 1 by construction and the detection below cannot see the boundary it is
+   * looking for. Deciding it from the spells rather than from one spell's rows
+   * is also what stops a recycled id reading "Rehired": a different person is
+   * not somebody coming back.
+   */
+  idMayBeReused?: boolean;
 }): PresenceResult {
   const { slots, decimals } = opts;
   const paid = paidSlots(slots);
@@ -273,8 +283,8 @@ export function buildPresence(opts: {
    * on the normalised name, so a re-transliteration or a marriage is not
    * mistaken for a different person.
    */
-  let idMayBeReused = false;
-  if (spans.length >= 2 && names.length >= 2) {
+  let idMayBeReused = opts.idMayBeReused ?? false;
+  if (!idMayBeReused && spans.length >= 2 && names.length >= 2) {
     const first = names[names.length - 1];
     const last = names[0];
     if (first && last && normaliseEmployeeName(first) !== normaliseEmployeeName(last)) {

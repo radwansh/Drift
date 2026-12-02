@@ -96,11 +96,22 @@ matcher      group both periods by employee externalId, pair them, collect dupli
 classifier   assign status: unchanged | increased | decreased | new | departed
 differ       per-component deltas (absolute + percentage)
 delta-calculator   null-safe arithmetic on gross/net
+life-events  leaving | first_full_period | id_reused, from hire/termination dates
 anomaly-detector   per-employee flags (info | warning | critical)
 aggregator   roll everything into AggregatedSummary for the dashboard
 ```
 
 Dashboard changes usually mean changing `AggregatedSummary` in `payroll-core/src/types.ts` and the corresponding `compute*` function, not the React components.
+
+**A life event is a second axis, and the five statuses did not grow.** `status` stays `unchanged | increased | decreased | new | departed`: it is a stored column on `comparison_results`, it buckets the distribution, and widening it would change the meaning of rows already in the database. `lifeEvent` on `ComparisonOutput` is orthogonal — somebody is both "decreased" **and** "leaving", and the reader needs both. The three values come from `life-events.ts`:
+
+- **`leaving`** — a termination date inside the current period, or a component whose classifier rule is `termination-pay`. `departed` means "absent from the current register", so it can only ever notice the period *after* the final pay; May→June 2027 of the AU year reported 0 departures with a termination dated the 11th on the row.
+- **`first_full_period`** — a hire date in the *previous* period. Somebody who started on 12 October is up 46.7% in November, and that is the payroll working.
+- **`id_reused`** — both rows present, and the name **and** the hire date both differ. Two facts: a rename alone is a marriage, a changed hire date alone is a correction.
+
+A life event rewrites only the **pay-movement** flags (`net_change_beyond_tolerance`, `base_rate_change`) into `info` notes that explain the movement. **Critical flags survive untouched** — a negative net is a negative net, and `paid_after_termination` is more interesting on a leaver, not less — and so do mapping warnings like `employer_contribution_missing`, which leaving does not explain. The downgrade is per flag, never per employee; blanket-downgrading an employee is how a real problem hides behind a life event.
+
+**The comparison cannot see a reuse across a gap.** It holds two registers, so an id whose previous holder left four months earlier has no row on the previous side and reads as an ordinary new starter — which is what `samples/au-construction-fy2027/ANSWER_KEY.md` says of QH-1018 itself. The Employee File is where that is caught, as a critical flag. Do not try to infer it pairwise.
 
 ### The annual engine
 
@@ -111,7 +122,7 @@ slots.ts      assignSlot/groupBySlot/splitCoverage — THE calendar model (see b
 periods.ts    generates a cadence's slot calendar for a year; de-duplicates re-uploads
 classify.ts   component key -> Category, with the rule that matched
 forecast.ts   projects remaining slots, and estimates missing past ones
-headcount.ts  joiners/leavers/turnover
+headcount.ts  an adapter over employee/employment.ts — NOT a second definition
 yoy.ts        like-for-like year-on-year, aligned by slot index
 warnings.ts   structured warnings ({code, severity, title, detail, items, action})
 scenario.ts   what-if layer on top of a computed forecast
@@ -119,6 +130,17 @@ fiscal.ts     fiscal-year boundaries; every year rule goes through here
 ```
 
 **One slot model, used everywhere.** `assignSlot()` maps a payroll period onto a calendar slot (month, half-month, or nearest weekly/bi-weekly grid point). Coverage, labels, de-duplication, year-on-year and the prior-year forecast all go through it. Before it existed, five places matched periods to slots by exact end-date equality, so a 26th-to-25th payroll matched nothing and the same year simultaneously reported months missing, forecast one month twice, and labelled bars with raw ISO dates. **If you add anything that needs to know which period belongs where, call `assignSlot` — do not compare end dates.**
+
+**One definition of "employed" and "paid", and it is not in this folder.** `packages/payroll-core/src/employee/employment.ts` owns it, and the annual engine, the comparison and both Employee File procedures call it rather than each deciding again. Before it, the Employee File *list* read `hire_date` and `termination_date` while the annual engine decided who joined and left from whether an id appeared in the next upload, so the two disagreed about the same company by construction — the AU KPI card said 50 for June 2027 against the list's 49, and turnover read 8.3% over 4 leavers against a register holding 5 and 10.5%.
+
+- **Employed at period end** — a row in the period, `hire_date` on or before the period end (or unknown), and no `termination_date` on or before it. This is `AnnualPeriodRow.headcount` and what the KPI card leads with.
+- **Paid in the period** — gross is not zero. `AnnualPeriodRow.paid`, printed underneath as "N paid". The two differ by exactly the people a final pay covers.
+- **Average headcount** is the mean of the period-end employed figures, and it is the denominator for turnover, cost per head and the department table. The forecast **holds** the last period-end employed figure, not the last paid count.
+- **Leaver in P** — the termination date falls in P, once per employment spell. With no date mapped, the fallback is the last paid period of an id absent from the next **two** uploaded periods, so one forgotten month is not a departure; inside the final two periods, and whenever no row in range carries a termination date at all, the answer is **"not yet known" and never 0**. An id absent for up to three periods that returns with the same `hire_date` is "not paid (possibly unpaid leave)", not a leaver — that reading counted an unpaid workers' compensation month as one leaver *plus* one joiner.
+- **Joiner in P** — the hire date falls in P, **the first period of a year included**; fallback, the first appearance (or the prior-year roster). It reported `null` for the first period unconditionally, so a year whose intake is all in month one showed no joiners.
+- **Turnover** annualises over the periods **elapsed**, counting the ones nobody uploaded; a complete year reports one figure, because "8.3% · 8.3% annualised" is not two facts.
+
+`AnnualPeriodInput.headcount` is still the register's **row count** and still what the reconciliation tie-outs read. Do not conflate the two.
 
 **Two balancing lines keep the bridge honest.** `other_earnings_balance` is gross minus the mapped earnings; `balance` is gross minus net minus the mapped deductions. Both are forecast like any other line. They exist because real uploads have unmapped columns, and without them the forecast silently omitted whatever was not categorised.
 
@@ -348,9 +370,25 @@ Steps 1–47 are done. Outstanding: **step 48** (the release itself — needs Gi
 
 `docs/EMPLOYEE_FILE_PLAN.md` is a 34-step implementation plan in seven phases; `docs/EMPLOYEE_FILE_SPEC.md` is the payroll spec it checks against. Read it the same way as the annual review: **most of the shapes in this feature are the result of a numbered finding**, and the plan's section 1 lists eleven places where the spec and the codebase disagreed, each with what was done instead. Commit messages cite them (`feat(employee-file): …`, findings `F1`-`F11`).
 
-The narrowings worth knowing before changing anything here: the list's flag column is the three SQL-expressible flags only (F5 — the identity breaches need the classifier and live on the file page); there is **no AI narrative and no "all clear" badge** (F11, spec section 10); the export, the dimension columns and filters, and the §7.4 id-change badge are deferred, each with its reason; and `annual.ts:1106`'s `MAX(r.employee_name)` is the **alphabetical** maximum rather than the latest, so do not copy it — use `(array_agg(employee_name ORDER BY period_end DESC, created_at DESC))[1]`.
+The narrowings worth knowing before changing anything here: the list's flag column is the three SQL-expressible flags only (F5 — the identity breaches need the classifier and live on the file page); there is **no AI narrative and no "all clear" badge** (F11, spec section 10); and the export, the dimension columns and filters, and the §7.4 id-change badge are deferred, each with its reason.
+
+**Take the latest name with `array_agg`, never `MAX()`.** `MAX(employee_name)` is the **alphabetical** maximum rather than the latest: on a recycled id it returns whichever holder sorts last, so QH-1018 read "Darren Pike" months after he left. Use `(array_agg(employee_name ORDER BY period_end DESC, created_at DESC))[1]`. `annual.ts`'s drill-down was the one place still doing it and no longer is, so there is nothing left in the repo to copy the mistake from.
+
+### Employment spells: a recycled id is two people
+
+**An employment spell is the run of slots sharing a `hire_date`**; a new one starts when the hire date changes, or after a termination. `employee/employment.ts` owns this too (`employmentSpells`, `currentSpell`, `priorSpells`).
+
+Answer key mistake 7: QH-1018 was Darren Pike, who resigned on 18 September 2026, and is Mia Fonoti, hired on 1 February 2027. The file called that **"Rehired"** and then compared the two people — a change log reading "Base rate · Ordinary Hours 3,856.19 → 2,988.77 (−22.49%)" and "Labourer → Apprentice Carpenter", and a February flag blaming a 39.9% net fall on "Unused Annual Leave on Termination", which was Darren's final pay against Mia's first.
+
+- A new spell under the same **normalised** name is a **rehire**; under a different name it is an **id reuse**, which is a `critical` flag (`id_reused_by_another_person`) rather than a status. The harm is off-screen: year-to-date and STP figures under one id merge two people.
+- **Nothing is compared across spells.** `EmployeeFileResult.slots` is still every slot in R, because the table and the charts draw the whole range — but the change log, the flags, the averages, the KPIs, the status and the tenure all read the **current spell only**. `buildEmployeeFile` passes the restricted slot list and a restricted `expected` to each builder; `idMayBeReused` is passed *into* `buildPresence` because the restricted list has one span by construction.
+- The header's facts are the current spell's too. Reading them off `file.slots` is what printed Darren's 2021 hire date above Mia's name — the first slot in range with a hire date is his.
+- Earlier spells are listed collapsed under the current one, with their own dates, in `priorSpells`.
+- **The one flag allowed across the boundary is the id-reuse flag itself**, which exists to say the boundary is there.
+
+The same rule applies to the comparison, as `id_reused` — but only within one consecutive pair. See "A life event is a second axis" above for why a reuse across a gap is not detectable pairwise.
 
 ## Other directories
 
-- `samples/` — upload fixtures, with a README: `payroll_june_2026.csv` / `payroll_july_2026.csv` for the comparison (**July does not reconcile and the upload gate refuses it**, by design — see `samples/README.md`), `2025/` for the annual year, and `employee-file/` for the Employee File's duplicate-row and re-upload cases
+- `samples/` — upload fixtures, with a README: `payroll_june_2026.csv` / `payroll_july_2026.csv` for the comparison (**July does not reconcile and the upload gate refuses it**, by design — see `samples/README.md`), `2025/` for the annual year, `employee-file/` for the Employee File's duplicate-row and re-upload cases, and `au-construction-fy2027/` — a twelve-month Australian fiscal year (Jul 2026–Jun 2027) with an `ANSWER_KEY.md` of seven planted mistakes, which `apps/web/test/review-au-us.test.ts` ingests through the routers and asserts against. **Keep `ANSWER_KEY.md` away from anyone being given a demo.** April is refused at upload by design (mistake 6, a negative net); ingest `corrected/` for it
 - `Drift Website/` — standalone static landing page, unrelated to the Next.js app and outside the pnpm workspace
