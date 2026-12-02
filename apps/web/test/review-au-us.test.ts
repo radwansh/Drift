@@ -32,8 +32,9 @@ import { suggestColumnRole } from "@saas/payroll-core";
  * file pins of it today is the **first upload**, because that is where the
  * review found the worst failure and it needs no category answers to
  * reproduce. The rest of the US year — all 48 files, the annual summary, the
- * 47 comparisons — needs the categories that PR 3 teaches the classifier, so
- * those assertions arrive with PR 3 rather than being faked here.
+ * 47 comparisons — is PR 1's `describe.todo` at the foot of this file: PR 3
+ * taught the classifier the vocabulary that lands them, and PR 3.3 and 3.4 are
+ * what the comparisons across them still need.
  *
  * ## How to use this file
  *
@@ -391,14 +392,20 @@ describe("every consecutive pair compares", () => {
  * it anyway, because nine standard US columns are in no vocabulary and are
  * counted toward gross as earnings.
  *
- * The cruelty is in the second number: **zero open questions.** The wizard
- * asks only about columns on its ambiguity list, so a column the classifier
- * calls `uncategorised` is silently added to gross and the admin is shown
- * dozens of row errors blaming their file. There is nothing in the screen to
+ * The cruelty was in the second number: **zero open questions.** The wizard
+ * asked only about columns on its ambiguity list, so a column the classifier
+ * called `uncategorised` was silently added to gross and the admin was shown
+ * dozens of row errors blaming their file. There was nothing in the screen to
  * answer.
  *
- * Only the first file is exercised here. Landing all 48 needs the categories
- * PR 3 supplies; writing them out by hand in this test would measure a
+ * **PR 3 closed both halves**, and this block now asserts the fix rather than
+ * the defect: 3.1 taught the classifier the US vocabulary
+ * (`docs/US_PAYROLL_SPEC.md`), so the register goes in with no answers at all;
+ * 3.2 gave an unreadable heading a question and a category picker, which is the
+ * last test here.
+ *
+ * Only the first file is exercised. Landing all 48 is PR 1's `describe.todo`
+ * below; writing the categories out by hand in this test would measure a
  * customer who already knows the answers, which is the opposite of the point.
  */
 describe("the first US register, with no category answers", () => {
@@ -441,42 +448,30 @@ describe("the first US register, with no category answers", () => {
   }, 120_000);
 
   /**
-   * Today's behaviour, recorded so PR 3 can show it changing. The review
-   * measured 84 row errors on 30 Nov 2026; the count is asserted loosely
-   * because it is a symptom, not a contract — what matters is that there are
-   * many errors and no questions.
-   */
-  it("is refused, with many row errors and nothing to answer", () => {
-    expect(check.valid).toBe(false);
-    // 84 when the review measured it on 30 Nov 2026, and 84 here: its figure
-    // reproduces exactly, which is why the rest of its US numbers are worth
-    // acting on before they can each be checked.
-    expect(check.errors).toHaveLength(84);
-    expect(check.openQuestions ?? []).toEqual([]);
-  });
-
-  it("blames the arithmetic rather than the unrecognised columns", () => {
-    // "the earnings columns add up to 12271.39, but Gross says 10192.31"
-    expect(JSON.stringify(check.errors)).toMatch(/add up to|Gross/i);
-  });
-
-  /**
    * PR 3.1 and 3.2. The target: a US register goes in with no answers, or asks
-   * a question a payroll manager would also have to ask. Flip this to `it`
-   * when PR 3 lands, and delete the two assertions above.
+   * a question a payroll manager would also have to ask.
+   *
+   * The two assertions that stood here recorded what the review measured on
+   * 30 Nov 2026 — 84 row errors, no open questions, and an error text blaming
+   * the arithmetic of a file that is perfect to the cent. They were written to
+   * be deleted when this landed, and this is where they were deleted. The
+   * figure reproduced exactly: 42 employees breaching both identities, because
+   * nine standard Gusto headings were in no vocabulary and were carried toward
+   * gross as earnings — `Employee Medicare` and the two Section 125 lines among
+   * them, which are deductions.
    */
-  it.fails("PR 3: is accepted with no answers, or asks at most two questions", () => {
+  it("PR 3: is accepted with no answers, or asks at most two questions", () => {
     expect(check.valid).toBe(true);
     expect(check.errors).toEqual([]);
     expect((check.openQuestions ?? []).length).toBeLessThanOrEqual(2);
   });
 
   /**
-   * PR 3.1. Every one of these is a standard US payroll column, and each is
-   * currently added to gross as an earning. Named individually so the PR that
-   * fixes them can show which.
+   * PR 3.1. Every one of these is a standard US payroll column, and each was
+   * added to gross as an earning. Named individually so the PR that fixed them
+   * can show which.
    */
-  it.fails("PR 3: recognises the nine standard US columns", () => {
+  it("PR 3: recognises the nine standard US columns", () => {
     const placed = new Set(
       (check.openQuestions ?? []).map((q: { componentKey?: string }) => q.componentKey),
     );
@@ -484,6 +479,58 @@ describe("the first US register, with no category answers", () => {
       expect(placed.has(column), `${column} is still unrecognised`).toBe(false);
     }
     expect(check.valid).toBe(true);
+  });
+
+  /**
+   * PR 3.2, and the half of it that 3.1 cannot fix.
+   *
+   * A vocabulary is always behind the world: another country, or an export
+   * nobody here has seen, will produce a heading Clarivo cannot read. Before
+   * 3.2 such a column raised **no question at all** — it was counted toward
+   * gross and the admin got per-row arithmetic errors about their own
+   * employees. So the first register is run again with one heading renamed to
+   * something no vocabulary knows, and what comes back is the question, not a
+   * verdict on the file: 42 rows, every one of which now fails identity 1 by
+   * the renamed column's amount, and **no row errors**.
+   */
+  it("PR 3: asks about an unknown column, and blames no row for it", async () => {
+    const renamed = usRows(FIRST_US).map((row) => {
+      const { "Medical Pre-Tax": medical, ...rest } = row;
+      return { ...rest, "Wellness Stipend": medical };
+    });
+    const mappings = usMappingsFor(FIRST_US).map((m) =>
+      m.sourceColumn === "Medical Pre-Tax"
+        ? { ...m, sourceColumn: "Wellness Stipend", mappedComponent: "Wellness Stipend" }
+        : m,
+    );
+
+    const unknown = await periodsCaller(US_USER).checkData({
+      rows: renamed,
+      mappings,
+      currencyCode: "USD",
+      periodStart: "2024-12-29",
+      periodEnd: "2025-01-11",
+      ...usControlTotals(FIRST_US),
+    });
+
+    expect(unknown.openQuestions.map((q) => q.componentKey)).toEqual(["Wellness Stipend"]);
+    expect(unknown.openQuestions[0]?.kind).toBe("unplaced");
+    // The picker offers the whole model, grouped, rather than two candidates:
+    // this is Clarivo admitting it cannot read a heading, not a payroll
+    // question with two answers.
+    expect(unknown.openQuestions[0]?.candidates.length).toBeGreaterThan(2);
+    // The column's own total and a few of its values, so the admin can answer
+    // without reopening the file.
+    expect(unknown.openQuestions[0]?.total).toBeGreaterThan(0);
+    expect(unknown.openQuestions[0]?.samples?.length).toBeGreaterThan(0);
+
+    // The point of 3.2.4: not one error naming a row.
+    expect(unknown.errors.filter((e) => e.row !== undefined)).toEqual([]);
+    expect(unknown.errors).toEqual([]);
+    // Said once, with the count and the column named.
+    expect(unknown.warnings.map((w) => w.message).join(" ")).toContain(
+      "We can't check the totals until this column is placed",
+    );
   });
 });
 
