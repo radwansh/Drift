@@ -13,8 +13,10 @@ import {
 import {
   SNAPSHOT_FIELDS,
   ambiguityFor,
+  CATEGORY_CHOICE_GROUPS,
   CATEGORY_LABELS,
   type Category,
+  type OpenQuestion,
   type SnapshotField,
 } from "@saas/payroll-core";
 import { cn, formatComponentName } from "@/lib/utils";
@@ -61,6 +63,39 @@ const RECORD_AS_LABELS: Record<string, string> = {
   ...SNAPSHOT_FIELD_LABELS,
 };
 
+/**
+ * One category the admin can pick, as the board draws a choice chip.
+ *
+ * Shared by both pickers — the two-candidate ambiguity and review 3.2's full
+ * grouped list — so the chosen state cannot look different between them.
+ */
+function CategoryChip({
+  candidate,
+  chosen,
+  onPick,
+}: {
+  candidate: Category;
+  chosen: boolean;
+  onPick: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      aria-pressed={chosen}
+      onClick={onPick}
+      className={cn(
+        "rounded-cv-md px-2 py-1 text-xs font-semibold transition-colors duration-[120ms]",
+        "focus-visible:shadow-cv-focus-ring focus-visible:outline-none",
+        chosen
+          ? "bg-cv-primary text-cv-on-primary"
+          : "border border-cv-border bg-cv-surface text-cv-ink hover:bg-cv-surface-sunken",
+      )}
+    >
+      {CATEGORY_LABELS[candidate]}
+    </button>
+  );
+}
+
 interface MappingRowProps {
   sourceColumn: string;
   mappedComponent: string;
@@ -78,6 +113,18 @@ interface MappingRowProps {
   resolvedCategory?: Category | null;
   /** Already decided for this company, so the question is not asked again. */
   alreadyAnswered?: boolean;
+  /**
+   * Review 3.2: the open question for this row, decided by
+   * `upload-questions.ts` rather than here.
+   *
+   * It used to be derived on the row from `ambiguityFor(mappedComponent)`,
+   * which is why a column the classifier could not place at all raised nothing:
+   * the row could only ask about the declared ambiguity list. The rule now
+   * needs the column's cells — a pay item that is empty this period must not be
+   * asked about — and cells are not something a row has, so the question is
+   * passed in. `undefined` means nothing to ask.
+   */
+  question?: OpenQuestion;
   availableComponents: string[];
   onChange: (mapping: {
     sourceColumn: string;
@@ -107,6 +154,7 @@ export function MappingRow({
   dimensionName = null,
   resolvedCategory = null,
   alreadyAnswered = false,
+  question,
   availableComponents,
   onChange,
 }: MappingRowProps) {
@@ -124,18 +172,31 @@ export function MappingRow({
     !hasRecordRole && (!mappedComponent || mappedComponent === "ignore" || !isIdentifier);
 
   /**
-   * Step 11b: the question, asked here rather than on the annual dashboard.
+   * Step 11b and review 3.2: the question, asked here rather than on the
+   * annual dashboard.
    *
    * It is keyed on the component the column is mapped *to*, because that is
    * what the classifier sees and what the answer is saved against — renaming
-   * `Maladie` to `Sick Leave` in the dropdown is itself an answer. Nothing to
-   * ask when the column is not a pay component at all.
+   * `Maladie` to `Sick Leave` in the dropdown is itself an answer.
+   *
+   * `question` is the live one, computed with the column's values. The
+   * `ambiguityFor` fallback keeps the panel drawn for a column already answered
+   * for this company (which has no open question by definition) so the row can
+   * still say *why* it needed deciding and that it is settled.
    */
-  const ambiguity =
+  const panel =
     hasRecordRole || isIdentifier || mappedComponent === "" || mappedComponent === "ignore"
       ? undefined
-      : ambiguityFor(mappedComponent);
-  const needsAnswer = ambiguity !== undefined && !alreadyAnswered && resolvedCategory === null;
+      : (question ?? ambiguityFor(mappedComponent));
+  const needsAnswer = question !== undefined && !alreadyAnswered && resolvedCategory === null;
+
+  /**
+   * An unplaced column's picker offers every category, so it is drawn as a
+   * grouped list rather than a chip per candidate: eleven chips in a row is not
+   * a choice anyone reads, and "Earnings / Employee taxes / Employer costs" is
+   * how a payroll person already sorts a register.
+   */
+  const unplaced = question?.kind === "unplaced";
 
   const update = (
     partial: Partial<{
@@ -288,7 +349,7 @@ export function MappingRow({
         answer, and asking afterwards means the ambiguity is already in the data
         and every annual view carries the gap until somebody replies.
       */}
-      {ambiguity && (
+      {panel && (
         <div
           className={cn(
             "rounded-cv-md px-2.5 py-2",
@@ -298,37 +359,73 @@ export function MappingRow({
           <p className="m-0 flex items-start gap-1.5 text-[13px] leading-[18px] text-cv-ink">
             <Icon name="info" size={16} className="mt-px shrink-0 text-cv-ink-muted" />
             <span>
-              <span className="font-semibold">{mappedComponent}</span> {ambiguity.question}
+              <span className="font-semibold">{mappedComponent}</span> {panel.question}
             </span>
           </p>
+
+          {/*
+            Review 3.2, point 2: the column's own total and three of its values,
+            beside the picker. A heading Clarivo cannot read is one the admin
+            may not recognise either — "Code 217" is answerable from the numbers
+            under it and not from the name — and the alternative is asking them
+            to reopen the spreadsheet next to the wizard.
+          */}
+          {unplaced && question?.total !== undefined && (
+            <p className="m-0 mt-1 pl-[22px] font-cv-mono text-xs leading-4 text-cv-ink-subtle">
+              Total {question.total.toLocaleString(undefined, { minimumFractionDigits: 2 })}
+              {question.samples && question.samples.length > 0 && (
+                <> · {question.samples.join(" · ")}</>
+              )}
+            </p>
+          )}
+
           {alreadyAnswered ? (
             <p className="m-0 mt-1.5 pl-[22px] text-[13px] leading-[18px] text-cv-ink-subtle">
               Already answered for this company, in Settings → Categories.
             </p>
+          ) : unplaced ? (
+            <div className="mt-1.5 flex flex-col gap-1.5 pl-[22px]">
+              {CATEGORY_CHOICE_GROUPS.map((group) => (
+                <div key={group.label} className="flex flex-wrap items-center gap-1.5">
+                  <span className="w-36 shrink-0 text-xs font-medium leading-4 text-cv-ink-subtle">
+                    {group.label}
+                  </span>
+                  {group.categories.map((candidate) => (
+                    <CategoryChip
+                      key={candidate}
+                      candidate={candidate}
+                      chosen={resolvedCategory === candidate}
+                      onPick={() =>
+                        update({
+                          resolvedCategory: resolvedCategory === candidate ? null : candidate,
+                        })
+                      }
+                    />
+                  ))}
+                </div>
+              ))}
+              {needsAnswer && (
+                <span className="flex items-center gap-1 text-[13px] leading-[18px] text-cv-danger-ink">
+                  <Icon name="x-circle" size={14} />
+                  Required before importing.
+                </span>
+              )}
+            </div>
           ) : (
             <div className="mt-1.5 flex flex-wrap items-center gap-1.5 pl-[22px]">
-              {ambiguity.candidates.map((candidate) => (
-                <button
+              {panel.candidates.map((candidate) => (
+                <CategoryChip
                   key={candidate}
-                  type="button"
-                  aria-pressed={resolvedCategory === candidate}
-                  onClick={() =>
+                  candidate={candidate}
+                  chosen={resolvedCategory === candidate}
+                  onPick={() =>
                     update({
                       // Clicking the chosen one again clears it, so a
                       // misclick is undoable without reloading the file.
                       resolvedCategory: resolvedCategory === candidate ? null : candidate,
                     })
                   }
-                  className={cn(
-                    "rounded-cv-md px-2 py-1 text-xs font-semibold transition-colors duration-[120ms]",
-                    "focus-visible:shadow-cv-focus-ring focus-visible:outline-none",
-                    resolvedCategory === candidate
-                      ? "bg-cv-primary text-cv-on-primary"
-                      : "border border-cv-border bg-cv-surface text-cv-ink hover:bg-cv-surface-sunken",
-                  )}
-                >
-                  {CATEGORY_LABELS[candidate]}
-                </button>
+                />
               ))}
               {needsAnswer && (
                 <span className="flex items-center gap-1 text-[13px] leading-[18px] text-cv-danger-ink">
