@@ -1,6 +1,8 @@
 import type { ComparisonOutput, AggregatedSummary, PeriodTotal } from "./types";
 import { collectAnomalies } from "./anomaly-detector";
-import { DEFAULT_MINOR_UNITS, roundToMinorUnits } from "./money";
+import { DEFAULT_MINOR_UNITS, roundToMinorUnits, smallestUnit } from "./money";
+import { classifyComponent } from "./annual/classify";
+import type { Category } from "./annual/types";
 
 /** Rounds to the currency's minor units; see ./money. */
 type Round = (value: number) => number;
@@ -43,6 +45,11 @@ function periodTotal(previous: number, current: number, round: Round): PeriodTot
 export function aggregateResults(
   results: ComparisonOutput[],
   decimals: number = DEFAULT_MINOR_UNITS,
+  /**
+   * The company's saved answer for what a component is, else the built-in
+   * vocabulary. Used to keep quantities out of the money breakdown.
+   */
+  categoryOf: (componentKey: string) => Category = classifyComponent,
 ): AggregatedSummary {
   // One rounder for the whole aggregation, built from the company's currency.
   const round: Round = (value) => roundToMinorUnits(value, decimals);
@@ -120,20 +127,26 @@ export function aggregateResults(
     .map((r) => pctOfPreviousNet(r))
     .filter((p): p is number => p !== null);
 
-  const avgPct = pctDeltas.length > 0
-    ? pctDeltas.reduce((s, v) => s + v, 0) / pctDeltas.length
-    : null;
+  const avgPct =
+    pctDeltas.length > 0 ? pctDeltas.reduce((s, v) => s + v, 0) / pctDeltas.length : null;
 
-  const largestIncrease = resultsWithDelta
-    .filter((r) => (r.netDelta ?? 0) > 0)
-    .sort((a, b) => (b.netDelta ?? 0) - (a.netDelta ?? 0))[0] ?? null;
+  const largestIncrease =
+    resultsWithDelta
+      .filter((r) => (r.netDelta ?? 0) > 0)
+      .sort((a, b) => (b.netDelta ?? 0) - (a.netDelta ?? 0))[0] ?? null;
 
-  const largestDecrease = resultsWithDelta
-    .filter((r) => (r.netDelta ?? 0) < 0)
-    .sort((a, b) => (a.netDelta ?? 0) - (b.netDelta ?? 0))[0] ?? null;
+  const largestDecrease =
+    resultsWithDelta
+      .filter((r) => (r.netDelta ?? 0) < 0)
+      .sort((a, b) => (a.netDelta ?? 0) - (b.netDelta ?? 0))[0] ?? null;
 
   const distribution = computeDistribution(results);
-  const componentBreakdown = computeComponentBreakdown(results, round);
+  const { componentBreakdown, quantityBreakdown } = computeComponentBreakdown(
+    results,
+    round,
+    categoryOf,
+    decimals,
+  );
   const departmentBreakdown = computeDepartmentBreakdown(results, round);
   const topMovers = computeTopMovers(results, round);
   const anomalies = collectAnomalies(results);
@@ -156,10 +169,18 @@ export function aggregateResults(
     leftByDate,
     lifeEvents,
     largestIncrease: largestIncrease
-      ? { employeeName: largestIncrease.employeeName, department: largestIncrease.department, amount: largestIncrease.netDelta! }
+      ? {
+          employeeName: largestIncrease.employeeName,
+          department: largestIncrease.department,
+          amount: largestIncrease.netDelta!,
+        }
       : null,
     largestDecrease: largestDecrease
-      ? { employeeName: largestDecrease.employeeName, department: largestDecrease.department, amount: largestDecrease.netDelta! }
+      ? {
+          employeeName: largestDecrease.employeeName,
+          department: largestDecrease.department,
+          amount: largestDecrease.netDelta!,
+        }
       : null,
     averageChange: {
       absolute: round(avgAbsolute),
@@ -167,6 +188,7 @@ export function aggregateResults(
     },
     distribution,
     componentBreakdown,
+    quantityBreakdown,
     departmentBreakdown,
     topMovers,
     anomalies,
@@ -233,32 +255,70 @@ function computeDistribution(results: ComparisonOutput[]) {
   }));
 }
 
-function computeComponentBreakdown(results: ComparisonOutput[], round: Round) {
-  const componentMap: Record<string, { totalChange: number; employeeCount: number }> = {};
+/**
+ * The money breakdown, and **only** money.
+ *
+ * It summed every component, so a register's hours columns were added to a
+ * chart of currency — "Ordinary Hours" led the Australian one, and the US
+ * year put "Regular Hours" and "Overtime Hours" in beside the pay. Hours are
+ * not dropped on the floor: they go to `quantityBreakdown`, which a caller
+ * formats with a non-money formatter (`formatRatio`, never `formatMoney`).
+ *
+ * `employeeCount` counted anybody whose delta was not null — **a change of
+ * zero included** — so every component reported the whole compared
+ * population: "Bonus, 43 employees" in a period where nobody's bonus moved.
+ * It now counts a movement of at least the currency's smallest unit, the
+ * same threshold the anomaly detector uses.
+ */
+function computeComponentBreakdown(
+  results: ComparisonOutput[],
+  round: Round,
+  categoryOf: (componentKey: string) => Category,
+  decimals: number,
+) {
+  /** A movement smaller than this is rounding, not a change. */
+  const quantum = smallestUnit(decimals);
+
+  /** Neither money nor a figure this chart can add up. */
+  const isQuantity = (category: Category): boolean =>
+    category === "other_quantity" || category === "absence_days";
+  const isIgnored = (category: Category): boolean => category === "ignore";
+
+  type Tally = { totalChange: number; employeeCount: number; category: Category };
+  const money: Record<string, Tally> = {};
+  const quantities: Record<string, Tally> = {};
 
   for (const r of results) {
     if (!r.componentDeltas) continue;
 
     for (const delta of r.componentDeltas) {
       const component = delta.component;
+      const category = categoryOf(component);
+      if (isIgnored(category)) continue;
 
-      if (!componentMap[component]) {
-        componentMap[component] = { totalChange: 0, employeeCount: 0 };
-      }
-      componentMap[component].totalChange += delta.absoluteDiff ?? 0;
-      if (delta.absoluteDiff !== null) {
-        componentMap[component].employeeCount++;
+      const into = isQuantity(category) ? quantities : money;
+      const tally = (into[component] ??= { totalChange: 0, employeeCount: 0, category });
+
+      tally.totalChange += delta.absoluteDiff ?? 0;
+      // A change of zero is not an affected employee.
+      if (delta.absoluteDiff !== null && Math.abs(delta.absoluteDiff) >= quantum) {
+        tally.employeeCount++;
       }
     }
   }
 
-  return Object.entries(componentMap)
-    .map(([component, data]) => ({
-      component,
-      totalChange: round(data.totalChange),
-      employeeCount: data.employeeCount,
-    }))
-    .sort((a, b) => Math.abs(b.totalChange) - Math.abs(a.totalChange));
+  const toList = (map: Record<string, Tally>) =>
+    Object.entries(map)
+      .map(([component, data]) => ({
+        component,
+        totalChange: round(data.totalChange),
+        employeeCount: data.employeeCount,
+        /** So a chart can group earnings, deductions and employer costs. */
+        category: data.category,
+      }))
+      .sort((a, b) => Math.abs(b.totalChange) - Math.abs(a.totalChange));
+
+  return { componentBreakdown: toList(money), quantityBreakdown: toList(quantities) };
 }
 
 /**
@@ -267,12 +327,15 @@ function computeComponentBreakdown(results: ComparisonOutput[], round: Round) {
  * department's "total" carried its deductions as well as its pay.
  */
 function computeDepartmentBreakdown(results: ComparisonOutput[], round: Round) {
-  const deptMap: Record<string, {
-    headcountCurrent: Set<string>;
-    headcountPrevious: Set<string>;
-    totalCurrent: number;
-    totalPrevious: number;
-  }> = {};
+  const deptMap: Record<
+    string,
+    {
+      headcountCurrent: Set<string>;
+      headcountPrevious: Set<string>;
+      totalCurrent: number;
+      totalPrevious: number;
+    }
+  > = {};
 
   for (const r of results) {
     const dept = r.department ?? "Unassigned";
@@ -300,9 +363,8 @@ function computeDepartmentBreakdown(results: ComparisonOutput[], round: Round) {
   return Object.entries(deptMap)
     .map(([department, data]) => {
       const absoluteChange = data.totalCurrent - data.totalPrevious;
-      const percentageChange = data.totalPrevious !== 0
-        ? round((absoluteChange / data.totalPrevious) * 100)
-        : null;
+      const percentageChange =
+        data.totalPrevious !== 0 ? round((absoluteChange / data.totalPrevious) * 100) : null;
       return {
         department,
         headcountCurrent: data.headcountCurrent.size,

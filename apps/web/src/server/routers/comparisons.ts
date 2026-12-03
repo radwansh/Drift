@@ -104,7 +104,7 @@ export const comparisonsRouter = router({
       }),
     )
     .mutation(async ({ ctx, input }) => {
-      const [currentPeriod, previousPeriod, company] = await Promise.all([
+      const [currentPeriod, previousPeriod, company, savedCategories] = await Promise.all([
         ctx.db.query.payrollPeriods.findFirst({
           where: and(
             eq(payrollPeriods.id, input.currentPeriodId),
@@ -124,6 +124,21 @@ export const comparisonsRouter = router({
           where: eq(companies.id, ctx.companyId),
           columns: { currencyCode: true },
         }),
+        /**
+         * The answers a payroll admin gave in the upload wizard.
+         *
+         * The gate and the annual engine have always read these; the
+         * comparison never did, so it decided what counted as base pay from
+         * the built-in vocabulary alone. In the same batch, so it costs no
+         * extra round trip.
+         */
+        ctx.db
+          .select({
+            componentKey: componentCategories.componentKey,
+            category: componentCategories.category,
+          })
+          .from(componentCategories)
+          .where(eq(componentCategories.companyId, ctx.companyId)),
       ]);
       if (!currentPeriod || !previousPeriod) {
         throw new TRPCError({ code: "NOT_FOUND", message: "One or both periods not found" });
@@ -140,6 +155,21 @@ export const comparisonsRouter = router({
        * recorded as a finding rather than guessed at here.
        */
       const currency = company?.currencyCode ?? "USD";
+
+      /**
+       * The company's own mapping first, the shared classifier second — the
+       * resolution order the annual router and the workbook both use, so one
+       * component cannot be an earning on the dashboard and an employer cost
+       * in the annual view.
+       */
+      const saved = new Map(
+        parseRows(
+          z.object({ componentKey: z.string(), category: CategoryEnum }),
+          savedCategories,
+          "component category",
+        ).map((o) => [o.componentKey, o.category as Category]),
+      );
+      const categoryOf = (key: string): Category => saved.get(key) ?? classifyComponent(key);
 
       const [currentSnapshots, previousSnapshots] = await Promise.all([
         ctx.db
@@ -198,6 +228,9 @@ export const comparisonsRouter = router({
               end: previousPeriod.periodEnd,
             },
             previousPeriodLabel: `${previousPeriod.periodStart} to ${previousPeriod.periodEnd}`,
+            // The company's saved answers reach the detector and the
+            // aggregator, so base pay is what this company says it is.
+            categoryOf,
           },
         );
 

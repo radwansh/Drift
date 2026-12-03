@@ -44,7 +44,10 @@ function makeSummary(overrides: Partial<AggregatedSummary> = {}): AggregatedSumm
     largestDecrease: { employeeName: "Bob Jones", department: "Sales", amount: -1800 },
     averageChange: { absolute: 150, percentage: 2.1 },
     distribution: [],
-    componentBreakdown: [{ component: "base_salary", totalChange: 12000, employeeCount: 40 }],
+    componentBreakdown: [
+      { component: "base_salary", totalChange: 12000, employeeCount: 40, category: "base_salary" },
+    ],
+    quantityBreakdown: [],
     departmentBreakdown: [],
     topMovers: [],
     anomalies: [],

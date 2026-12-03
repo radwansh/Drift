@@ -303,3 +303,136 @@ describe("collectAnomalies", () => {
     expect(collectAnomalies(results)).toHaveLength(0);
   });
 });
+
+/**
+ * The company's saved answers, which this detector ignored.
+ *
+ * The built-in vocabulary cannot know every heading. It learned the US ones in
+ * review PR 3.1 — "Regular Earnings" is `base_salary` now — but a company with
+ * an unusual pay item still answers it by hand in the upload wizard, and both
+ * the upload gate and the annual engine honour that answer. This detector did
+ * not: it asked `classifyComponent` directly, so it decided what counted as
+ * base pay from the vocabulary alone.
+ *
+ * That is the shape of the 479 "Base pay fell 100.0%" warnings the review
+ * measured: base computed from the components the vocabulary happened to
+ * recognise, and a period in which the employee was paid only through one it
+ * did not. "Wellness Stipend" stands in for that here, because it is a heading
+ * no vocabulary claims — which is the case that will always exist, whatever is
+ * added to `classify.ts`.
+ */
+describe("categoryOf: the company's own answer for what a component is", () => {
+  const withUnknownHeading = (previous: number, current: number) => ({
+    current: {
+      externalId: "E1",
+      name: "Dana",
+      department: null,
+      components: { "Wellness Stipend": current },
+      grossSalary: current,
+      netSalary: current,
+    },
+    previous: {
+      externalId: "E1",
+      name: "Dana",
+      department: null,
+      components: { "Wellness Stipend": previous },
+      grossSalary: previous,
+      netSalary: previous,
+    },
+  });
+
+  const outputFor = (previous: number, current: number) => ({
+    employeeExternalId: "E1",
+    employeeName: "Dana",
+    department: null,
+    currentComponents: { "Wellness Stipend": current },
+    previousComponents: { "Wellness Stipend": previous },
+    componentDeltas: [
+      {
+        component: "Wellness Stipend",
+        previousValue: previous,
+        currentValue: current,
+        absoluteDiff: current - previous,
+        percentageDiff: ((current - previous) / previous) * 100,
+      },
+    ],
+    currentGross: current,
+    previousGross: previous,
+    currentNet: current,
+    previousNet: previous,
+    grossDelta: current - previous,
+    netDelta: current - previous,
+    status: "increased" as const,
+    anomalyFlags: null,
+    lifeEvent: null,
+    hireDate: null,
+    terminationDate: null,
+    joinedInPeriod: false,
+    leftInPeriod: false,
+  });
+
+  it("treats a component the company answered as base pay as base pay", () => {
+    const { current, previous } = withUnknownHeading(5000, 7500);
+    const flags = detectAnomalies(current, previous, outputFor(5000, 7500), {
+      categoryOf: () => "base_salary",
+    });
+
+    expect(flags.map((f) => f.type)).toContain("base_rate_change");
+  });
+
+  /**
+   * Without the option the vocabulary decides, and it does not know the
+   * heading — so there is no base pay on either side and no base movement to
+   * report. This is the behaviour every pure test in this file relies on, and
+   * it is why the default has to stay `classifyComponent`.
+   */
+  it("finds no base movement without the option, because the heading is unknown", () => {
+    const { current, previous } = withUnknownHeading(5000, 7500);
+    const flags = detectAnomalies(current, previous, outputFor(5000, 7500));
+
+    expect(flags.map((f) => f.type)).not.toContain("base_rate_change");
+  });
+
+  /**
+   * The 479 "fell 100.0%" warnings in one sentence: base computed from
+   * components the vocabulary recognised, a period in which the employee took
+   * no leave, and the whole of their base apparently gone.
+   */
+  it("does not report a 100% fall when only the unrecognised heading is paid", () => {
+    const paidLeaveThenNot = {
+      current: {
+        externalId: "E2",
+        name: "Sam",
+        department: null,
+        components: { "Wellness Stipend": 4000, "PTO Pay": 0 },
+        grossSalary: 4000,
+        netSalary: 4000,
+      },
+      previous: {
+        externalId: "E2",
+        name: "Sam",
+        department: null,
+        components: { "Wellness Stipend": 3200, "PTO Pay": 800 },
+        grossSalary: 4000,
+        netSalary: 4000,
+      },
+    };
+    const output = {
+      ...outputFor(4000, 4000),
+      employeeExternalId: "E2",
+      employeeName: "Sam",
+      status: "unchanged" as const,
+      currentComponents: paidLeaveThenNot.current.components,
+      previousComponents: paidLeaveThenNot.previous.components,
+      componentDeltas: [
+        { component: "Wellness Stipend", previousValue: 3200, currentValue: 4000, absoluteDiff: 800, percentageDiff: 25 },
+        { component: "PTO Pay", previousValue: 800, currentValue: 0, absoluteDiff: -800, percentageDiff: -100 },
+      ],
+    };
+
+    const honoured = detectAnomalies(paidLeaveThenNot.current, paidLeaveThenNot.previous, output, {
+      categoryOf: () => "base_salary",
+    });
+    expect(honoured.map((f) => f.description).join(" ")).not.toContain("100.0%");
+  });
+});

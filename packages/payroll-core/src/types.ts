@@ -1,3 +1,4 @@
+import type { Category } from "./annual/types";
 export interface PeriodBoundaries {
   periodType: "monthly" | "weekly" | "bi_monthly" | "bi_weekly";
   start: Date;
@@ -145,14 +146,52 @@ export interface AggregatedSummary {
   largestDecrease: { employeeName: string; department: string | null; amount: number } | null;
   averageChange: { absolute: number; percentage: number | null };
   distribution: Array<{ label: string; count: number; color: string }>;
-  componentBreakdown: Array<{ component: string; totalChange: number; employeeCount: number }>;
+  /**
+   * Money only. Quantities and ignored columns are not here — see
+   * `quantityBreakdown`. `category` is carried so a chart can group earnings,
+   * deductions and employer costs rather than plotting them on one axis.
+   */
+  componentBreakdown: Array<{
+    component: string;
+    totalChange: number;
+    employeeCount: number;
+    category: Category;
+  }>;
+  /**
+   * Hours, days and anything else `other_quantity` or `absence_days`.
+   *
+   * Its own list because these are **not money**: they went into the component
+   * breakdown and were drawn on a currency axis, so "Ordinary Hours" led the
+   * Australian chart. Format with `formatRatio`, never `formatMoney`.
+   */
+  quantityBreakdown: Array<{
+    component: string;
+    totalChange: number;
+    employeeCount: number;
+    category: Category;
+  }>;
   departmentBreakdown: Array<{
-    department: string; headcountCurrent: number; headcountPrevious: number;
-    totalCurrent: number; totalPrevious: number; absoluteChange: number; percentageChange: number | null;
+    department: string;
+    headcountCurrent: number;
+    headcountPrevious: number;
+    totalCurrent: number;
+    totalPrevious: number;
+    absoluteChange: number;
+    percentageChange: number | null;
   }>;
   topMovers: Array<{
-    employeeName: string; department: string | null;
-    previousNet: number; currentNet: number; changeAmount: number; changePercentage: number | null;
+    employeeName: string;
+    department: string | null;
+    previousNet: number;
+    currentNet: number;
+    changeAmount: number;
+    changePercentage: number | null;
   }>;
-  anomalies: Array<{ employeeId: string; employeeName: string; type: string; severity: "info" | "warning" | "critical"; description: string }>;
+  anomalies: Array<{
+    employeeId: string;
+    employeeName: string;
+    type: string;
+    severity: "info" | "warning" | "critical";
+    description: string;
+  }>;
 }

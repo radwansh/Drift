@@ -31,9 +31,10 @@ function makeSummary(overrides: Partial<AggregatedSummary> = {}): AggregatedSumm
       { label: "decreased >10%", count: 2, color: "#ef4444" },
     ],
     componentBreakdown: [
-      { component: "gross_salary", totalChange: 12000, employeeCount: 40 },
-      { component: "bonus", totalChange: 3000, employeeCount: 15 },
+      { component: "gross_salary", totalChange: 12000, employeeCount: 40, category: "base_salary" },
+      { component: "bonus", totalChange: 3000, employeeCount: 15, category: "bonus_commission" },
     ],
+    quantityBreakdown: [],
     departmentBreakdown: [
       {
         department: "Engineering",
