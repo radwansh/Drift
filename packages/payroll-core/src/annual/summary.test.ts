@@ -431,7 +431,19 @@ describe("computeSummary departments", () => {
 
     // 1200 + 150. v1 added the 200 of tax on top and reported 1550.
     expect(s.departments[0]!.actual).toBe(1350);
-    expect(s.departments[0]!.costPerHead).toBe(135);
+    /**
+     * Both figures, named (review PR 8.4). This asserted `costPerHead`, which
+     * was cost **to date** over heads while sitting beside a column headed
+     * "Full year" — so the field is now two fields with the period in each
+     * name, and the gap between them is the point: one January of a monthly
+     * year is a twelfth of it, so a department costing 1,350 so far is on
+     * course for 16,200, and 135 a head becomes 1,620. Reading the first
+     * against last year's whole year is the comparison the "Full year"
+     * column invited and the figure could not support.
+     */
+    expect(s.departments[0]!.costPerHeadYtd).toBe(135);
+    expect(s.departments[0]!.costPerHeadFullYear).toBe(1620);
+    expect(s.departments[0]!.fullYear).toBe(16_200);
   });
 });
 

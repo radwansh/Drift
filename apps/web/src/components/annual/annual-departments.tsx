@@ -26,17 +26,17 @@ type SortKey =
   | "department"
   | "avgHeadcount"
   | "actual"
-  | "forecast"
+  | "fullYear"
   | "shareOfTotal"
-  | "costPerHead";
+  | "costPerHeadFullYear";
 
 const COLUMNS: { key: SortKey; label: string; numeric: boolean }[] = [
   { key: "department", label: "Department", numeric: false },
   { key: "avgHeadcount", label: "Avg headcount", numeric: true },
   { key: "actual", label: "To date", numeric: true },
-  { key: "forecast", label: "Full year", numeric: true },
+  { key: "fullYear", label: "Full year", numeric: true },
   { key: "shareOfTotal", label: "Share", numeric: true },
-  { key: "costPerHead", label: "Cost per head", numeric: true },
+  { key: "costPerHeadFullYear", label: "Cost per head", numeric: true },
 ];
 
 /**
@@ -75,9 +75,9 @@ export function AnnualDepartments({ summary }: AnnualDepartmentsProps) {
       (acc, d) => ({
         avgHeadcount: acc.avgHeadcount + d.avgHeadcount,
         actual: acc.actual + d.actual,
-        forecast: acc.forecast + d.forecast,
+        fullYear: acc.fullYear + d.fullYear,
       }),
-      { avgHeadcount: 0, actual: 0, forecast: 0 },
+      { avgHeadcount: 0, actual: 0, fullYear: 0 },
     );
   }, [summary]);
 
@@ -162,10 +162,23 @@ export function AnnualDepartments({ summary }: AnnualDepartmentsProps) {
                 </TableCell>
                 <TableCell className="cv-num">{d.avgHeadcount.toFixed(1)}</TableCell>
                 <TableCell className="cv-num">{formatMoney(d.actual, currency)}</TableCell>
-                <TableCell className="cv-num">{formatMoney(d.forecast, currency)}</TableCell>
+                <TableCell className="cv-num">{formatMoney(d.fullYear, currency)}</TableCell>
                 <TableCell className="cv-num">{formatPct(d.shareOfTotal)}</TableCell>
                 <TableCell className="cv-num">
-                  {d.costPerHead !== 0 ? formatMoney(d.costPerHead, currency) : "—"}
+                  {/* **Full year over average heads** (review PR 8.4). It was
+                      cost to date over heads, in a row beside a column headed
+                      "Full year": Warehouse 2026 read 56,446.93 for 22 periods
+                      against 2025's full-year 66,271.46, which looks like a
+                      14.8% fall in what a warehouse employee costs. It is flat.
+                      The year-to-date figure is the title, so the part-year
+                      number is still reachable without being the headline. */}
+                  {d.costPerHeadFullYear !== 0 ? (
+                    <span title={`${formatMoney(d.costPerHeadYtd, currency)} to date`}>
+                      {formatMoney(d.costPerHeadFullYear, currency)}
+                    </span>
+                  ) : (
+                    "—"
+                  )}
                 </TableCell>
               </TableRow>
             ))}
@@ -176,7 +189,7 @@ export function AnnualDepartments({ summary }: AnnualDepartmentsProps) {
                 </TableCell>
                 <TableCell className="cv-num">{formatCount(totals.avgHeadcount)}</TableCell>
                 <TableCell className="cv-num">{formatMoney(totals.actual, currency)}</TableCell>
-                <TableCell className="cv-num">{formatMoney(totals.forecast, currency)}</TableCell>
+                <TableCell className="cv-num">{formatMoney(totals.fullYear, currency)}</TableCell>
                 <TableCell className="cv-num">100.0%</TableCell>
                 <TableCell className="cv-num">—</TableCell>
               </TableRow>

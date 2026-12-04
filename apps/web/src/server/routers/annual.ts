@@ -1418,7 +1418,7 @@ export const annualRouter = router({
         scope: "department" as const,
         department: dept,
         periods: summary.periods,
-        total: dept.forecast,
+        total: dept.fullYear,
       };
     }),
 

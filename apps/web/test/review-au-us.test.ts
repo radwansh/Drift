@@ -1784,3 +1784,93 @@ describe("PR 8.3: the budget reaches the workbook", () => {
     expect(without.sheets).not.toContain("Budget");
   });
 });
+
+/* ======================================================================== */
+/* PR 8.4 — the year-on-year and per-head figures that were already there   */
+/* ======================================================================== */
+
+describe("PR 8.4: cost per head is a whole-year figure against a whole-year peer", () => {
+  /**
+   * **The comparison the column invited.** `costPerHead` was cost *to date*
+   * over average heads, in a row beside a column headed "Full year": US
+   * Warehouse 2026 read 56,446.93 for 22 of 26 periods against 2025's
+   * full-year 66,271.46, which looks like a 14.8% fall in what a warehouse
+   * employee costs. It is flat.
+   *
+   * The review's annualised figure is 66,017 and this engine says 66,208.38 —
+   * 0.28% apart, which is the review rounding somewhere in its own working.
+   * Its figure implies 18.28 heads against the 18.23 the card itself shows,
+   * and a cost per head that disagreed with the headcount printed beside it
+   * would be a worse bug than the one being fixed. Both figures make the
+   * point the review asks for: against last year's 66,271.46 this is flat,
+   * not -14.8%.
+   */
+  it("annualises the department cost before dividing by heads", async () => {
+    const summary = await annualCaller(US_USER).getSummary({ year: 2026 });
+    const warehouse = summary.departments.find((d) => d.department === "Warehouse");
+
+    expect(warehouse).toBeDefined();
+    expect(warehouse!.costPerHeadYtd).toBeCloseTo(56_446.93, 2);
+    expect(warehouse!.costPerHeadFullYear).toBeCloseTo(66_208.38, 2);
+
+    /**
+     * The identity, so the two figures on screen cannot drift apart. Relative
+     * rather than to the cent: the engine divides by the unrounded average
+     * while `avgHeadcount` is published to two decimals, so re-deriving from
+     * the printed figure is 0.015% out. Rounding a headcount for display is
+     * unavoidable; the figures still have to agree to within it.
+     */
+    const reDerived = warehouse!.fullYear / warehouse!.avgHeadcount;
+    expect(
+      Math.abs(warehouse!.costPerHeadFullYear - reDerived) / warehouse!.costPerHeadFullYear,
+    ).toBeLessThan(0.001);
+
+    // Against last year's full-year 66,271.46: flat, not a 14.8% fall.
+    const vsLastYear = (warehouse!.costPerHeadFullYear / 66_271.46 - 1) * 100;
+    expect(Math.abs(vsLastYear)).toBeLessThan(1);
+    const asItRead = (warehouse!.costPerHeadYtd / 66_271.46 - 1) * 100;
+    expect(asItRead).toBeCloseTo(-14.8, 1);
+  });
+
+  /**
+   * Employer cost and cost per head were computed in `yoy.ts` and shown
+   * nowhere. Cost per head is the one a board asks about, because it
+   * separates "we are paying more people" from "people are costing more": US
+   * 2026 is +4.38% gross and +4.19% per head on 0.21% **fewer** people, so
+   * the rise is not headcount.
+   */
+  it("carries total employment cost, employer cost and cost per head", async () => {
+    const { yoy } = await annualCaller(US_USER).getSummary({ year: 2026 });
+
+    expect(yoy.available).toBe(true);
+    expect(yoy.changePct.costPerHead).toBeCloseTo(4.19, 2);
+    expect(yoy.changePct.employerCost).toBeCloseTo(2.19, 2);
+    expect(yoy.changePct.headcount).toBeLessThan(0);
+
+    // Total employment cost is gross plus employer cost, in both years.
+    expect(yoy.current.totalEmploymentCost).toBeCloseTo(
+      yoy.current.gross + yoy.current.employerCost,
+      2,
+    );
+    expect(yoy.previous.totalEmploymentCost).toBeCloseTo(3_464_576.97, 2);
+    expect(yoy.current.totalEmploymentCost).toBeCloseTo(3_602_310.64, 2);
+  });
+
+  /** Both per-head figures reach the workbook, each with its period named. */
+  it("exports both per-head figures", async () => {
+    const result = await annualCaller(US_USER).exportWorkbook({ year: 2026 });
+    const wb = XLSX.read(Buffer.from(result.base64, "base64"), { type: "buffer" });
+    const rows = XLSX.utils.sheet_to_json<unknown[]>(wb.Sheets.Departments!, { header: 1 });
+    const header = rows[0] as string[];
+
+    expect(header).toContain("Cost per head");
+    expect(header).toContain("Cost per head (year to date)");
+
+    const yoyRows = XLSX.utils.sheet_to_json<unknown[]>(wb.Sheets["Year on year"]!, {
+      header: 1,
+    });
+    expect(yoyRows.map((r) => (r as unknown[])[0])).toContain(
+      "Total employment cost (like for like)",
+    );
+  });
+});

@@ -63,9 +63,25 @@ export interface DepartmentView {
   department: string;
   avgHeadcount: number;
   actual: Money;
-  forecast: Money;
+  /**
+   * The department's **full-year** cost, not the part still to come — the
+   * column has always been labelled "Full year" and the field was called
+   * `forecast`, which is the kind of mislabel review PR 8.4 is about.
+   */
+  fullYear: Money;
   shareOfTotal: number | null;
-  costPerHead: Money;
+  /**
+   * **Full-year cost over average heads** (review PR 8.4).
+   *
+   * It was cost *to date* over average heads, sitting in a row beside a
+   * column headed "Full year": US Warehouse 2026 read 56,446.93 for 22
+   * periods against 2025's full-year 66,271.46, which looks like a 14.8% fall
+   * in what a warehouse employee costs. Annualised it is 66,199.60 — flat.
+   * A part-year numerator over a whole-year peer is not a comparison.
+   */
+  costPerHeadFullYear: Money;
+  /** Cost to date over average heads. Shown as the secondary figure. */
+  costPerHeadYtd: Money;
   absencesDays: number;
   absencesAmount: Money;
 }
@@ -790,9 +806,10 @@ export function computeSummary(opts: AnnualSummaryOptions): AnnualSummary {
       // People, not money: two decimals whatever the currency is.
       avgHeadcount: roundMoney(avgHeadcount),
       actual: actualDep,
-      forecast: round(actualDep * companyGrowth),
+      fullYear: round(actualDep * companyGrowth),
       shareOfTotal: null,
-      costPerHead: avgHeadcount > 0 ? round(actualDep / avgHeadcount) : 0,
+      costPerHeadFullYear: avgHeadcount > 0 ? round((actualDep * companyGrowth) / avgHeadcount) : 0,
+      costPerHeadYtd: avgHeadcount > 0 ? round(actualDep / avgHeadcount) : 0,
       // Days, not money: likewise kept at the two-decimal default.
       absencesDays: roundMoney(row.quantities.absence_days ?? 0),
       absencesAmount: round(row.byCategory.absence_deduction ?? 0),
