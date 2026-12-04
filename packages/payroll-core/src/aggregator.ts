@@ -150,6 +150,7 @@ export function aggregateResults(
   const departmentBreakdown = computeDepartmentBreakdown(results, round);
   const topMovers = computeTopMovers(results, round);
   const anomalies = collectAnomalies(results);
+  const companyNotes = computeCompanyNotes(results, round, smallestUnit(decimals));
 
   const avgAbsolute = netDeltas.length > 0 ? totalDeltaSum / netDeltas.length : 0;
 
@@ -192,6 +193,7 @@ export function aggregateResults(
     departmentBreakdown,
     topMovers,
     anomalies,
+    companyNotes,
   };
 }
 
@@ -403,4 +405,56 @@ function computeTopMovers(results: ComparisonOutput[], round: Round) {
     })
     .sort((a, b) => Math.abs(b.changeAmount) - Math.abs(a.changeAmount))
     .slice(0, 10);
+}
+
+/**
+ * **One note for a thing that happened to everybody.**
+ *
+ * An annual bonus, a pay rise, an enterprise-agreement increase: when the
+ * same component moves the same way for more than half the people compared,
+ * that is one event, not forty-four findings. The US year paid a bonus to 43
+ * of 43 in March 2025 and 44 of 44 in March 2026, and each produced a
+ * warning per person — a list nobody reads to the end.
+ *
+ * Only the **majority** case. A component that moved for a third of the
+ * company is not a company-wide event, and rolling it up would hide the
+ * third it did happen to.
+ */
+export function computeCompanyNotes(results: ComparisonOutput[], round: Round, quantum: number) {
+  /** Only employees present on both sides can have moved. */
+  const compared = results.filter((r) => r.previousNet !== null && r.currentNet !== null);
+  if (compared.length === 0) return [];
+
+  type Tally = { up: number; down: number; total: number };
+  const byComponent = new Map<string, Tally>();
+
+  for (const r of compared) {
+    for (const d of r.componentDeltas) {
+      if (d.absoluteDiff === null || Math.abs(d.absoluteDiff) < quantum) continue;
+      const tally = byComponent.get(d.component) ?? { up: 0, down: 0, total: 0 };
+      if (d.absoluteDiff > 0) tally.up += 1;
+      else tally.down += 1;
+      tally.total += d.absoluteDiff;
+      byComponent.set(d.component, tally);
+    }
+  }
+
+  const majority = compared.length / 2;
+  const notes: AggregatedSummary["companyNotes"] = [];
+
+  for (const [component, tally] of byComponent) {
+    const movedUp = tally.up > majority;
+    const movedDown = tally.down > majority;
+    if (!movedUp && !movedDown) continue;
+
+    notes.push({
+      component,
+      direction: movedUp ? "up" : "down",
+      employeeCount: movedUp ? tally.up : tally.down,
+      comparedCount: compared.length,
+      totalChange: round(tally.total),
+    });
+  }
+
+  return notes.sort((a, b) => Math.abs(b.totalChange) - Math.abs(a.totalChange));
 }

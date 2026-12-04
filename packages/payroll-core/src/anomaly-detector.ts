@@ -91,7 +91,38 @@ export interface AnomalyOptions {
    * what a company that has answered nothing gets.
    */
   categoryOf?: (componentKey: string) => Category;
+  /**
+   * **This employee's variable pay in earlier periods**, newest first — the
+   * `bonus_commission` total of each, from however many the caller has.
+   *
+   * Only `checkNetChange` reads it, and only to decide whether a commission
+   * is *ordinary*. A US sales team is paid commission monthly on a
+   * fortnightly payroll, so their net swings every other period by design:
+   * **320 of the 345 net-change warnings** that year were at least 80%
+   * explained by bonus and commission, and a flag that fires every fortnight
+   * is one a payroll manager stops reading.
+   *
+   * Omitted, a movement explained by variable pay is still downgraded — the
+   * history only ever *escalates* it back, when this period's figure is more
+   * than twice the largest the caller supplied. So a caller with no history
+   * is quieter than one with it, never noisier, and that is the safe
+   * direction for an option a pure test will not pass.
+   */
+  variablePayHistory?: readonly number[];
 }
+
+/**
+ * Past this share of the movement, variable pay is the explanation rather
+ * than a contributor, and the flag becomes a note that says so.
+ */
+const VARIABLE_PAY_SHARE = 0.8;
+
+/**
+ * Above this multiple of the largest earlier figure, a commission stops being
+ * ordinary — a salesperson's best month in a year is worth a look even though
+ * commission is variable by nature.
+ */
+const VARIABLE_PAY_SPIKE = 2;
 
 export function detectAnomalies(
   current: EmployeeRecord | null,
@@ -115,7 +146,7 @@ export function detectAnomalies(
     return flags;
   }
 
-  checkNetChange(flags, comparisonOutput, tol, quantum);
+  checkNetChange(flags, comparisonOutput, tol, quantum, categoryOf, opts.variablePayHistory);
   checkBaseRateChange(flags, comparisonOutput, tol, quantum, categoryOf);
   checkNewComponentWithValue(flags, comparisonOutput, quantum);
   checkEmployerContributionMissing(flags, comparisonOutput, quantum, categoryOf);
@@ -187,6 +218,8 @@ function checkNetChange(
   comp: ComparisonOutput,
   tol: AnomalyTolerances,
   quantum: number,
+  categoryOf: (key: string) => Category,
+  variablePayHistory: readonly number[] | undefined,
 ): void {
   const { netDelta, previousNet } = comp;
   if (netDelta === null || previousNet === null || previousNet === 0) return;
@@ -197,6 +230,35 @@ function checkNetChange(
 
   const driver = largestDriver(comp);
   const direction = netDelta > 0 ? "rose" : "fell";
+  const variable = variablePayMovement(comp, categoryOf);
+
+  /**
+   * **Variable pay moving is the payroll working, not an anomaly.**
+   *
+   * Measured against the movement in **gross**, not net: commission is taxed,
+   * so a 1,930.50 commission never shows as 1,930.50 of net and the share
+   * would read above 1. Gross is where the payment actually lands.
+   */
+  const movement = Math.abs(comp.grossDelta ?? netDelta);
+  const explained = movement > 0 && Math.abs(variable.delta) / movement >= VARIABLE_PAY_SHARE;
+
+  /** A best-ever month is still worth a look, however variable the item. */
+  const largestBefore = Math.max(0, ...(variablePayHistory ?? []).map(Math.abs));
+  const spike =
+    largestBefore > 0 && Math.abs(variable.current) > largestBefore * VARIABLE_PAY_SPIKE;
+
+  if (explained && !spike && variable.names.length > 0) {
+    const names = formatList(variable.names);
+    flags.push({
+      type: "net_change_beyond_tolerance",
+      severity: "info",
+      description:
+        `Net ${direction} ${pct.toFixed(1)}%, mostly from ${names} ` +
+        `(${variable.delta > 0 ? "+" : ""}${variable.delta}). ` +
+        "Variable pay moves between periods; this is within the usual pattern.",
+    });
+    return;
+  }
 
   flags.push({
     type: "net_change_beyond_tolerance",
@@ -206,6 +268,37 @@ function checkNetChange(
       : `Net ${direction} ${pct.toFixed(1)}% with no component movement to explain it. ` +
         "Gross or net disagrees with the mapped columns.",
   });
+}
+
+/** The `bonus_commission` side of a pair: what moved, and by how much. */
+function variablePayMovement(
+  comp: ComparisonOutput,
+  categoryOf: (key: string) => Category,
+): { delta: number; current: number; names: string[] } {
+  let delta = 0;
+  const names: string[] = [];
+
+  for (const d of comp.componentDeltas) {
+    if (categoryOf(d.component) !== "bonus_commission") continue;
+    if (d.absoluteDiff === null || d.absoluteDiff === 0) continue;
+    delta += d.absoluteDiff;
+    names.push(d.component);
+  }
+
+  let current = 0;
+  for (const [key, value] of Object.entries(comp.currentComponents)) {
+    if (value === null) continue;
+    if (categoryOf(key) === "bonus_commission") current += value;
+  }
+
+  return { delta, current, names };
+}
+
+/** "Bonus", "Bonus and Commission", "Bonus, Commission and Tips". */
+function formatList(names: readonly string[]): string {
+  const quoted = names.map((n) => `"${n}"`);
+  if (quoted.length <= 1) return quoted[0] ?? "";
+  return `${quoted.slice(0, -1).join(", ")} and ${quoted[quoted.length - 1]}`;
 }
 
 /**

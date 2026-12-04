@@ -5,7 +5,8 @@ import { diffComponents } from "./differ";
 import { calculateDelta } from "./delta-calculator";
 import { classifyMatchedPairs } from "./classifier";
 import { detectAnomalies, type AnomalyTolerances } from "./anomaly-detector";
-import { aggregateResults } from "./aggregator";
+import { aggregateResults, computeCompanyNotes } from "./aggregator";
+import { roundToMinorUnits, smallestUnit } from "./money";
 import { detectLifeEvent, lifeEventNote, type PeriodWindow } from "./life-events";
 import { minorUnits } from "./money";
 
@@ -110,6 +111,15 @@ export interface ComparisonOptions {
    * answered `base_salary` had its base pay computed from leave alone.
    */
   categoryOf?: (componentKey: string) => Category;
+  /**
+   * Each employee's `bonus_commission` total in earlier periods, newest
+   * first, keyed by external id. Only `checkNetChange` reads it, and only to
+   * escalate a commission more than twice the largest before it.
+   *
+   * Omitted, variable pay is still recognised and still downgraded — the
+   * history only ever makes the result noisier, never quieter.
+   */
+  variablePayHistory?: Readonly<Record<string, readonly number[]>>;
 }
 
 type AnomalyFlag = NonNullable<ComparisonOutput["anomalyFlags"]>[number];
@@ -256,6 +266,7 @@ export function runComparison(
       tolerances: opts.tolerances,
       decimals,
       categoryOf: opts.categoryOf,
+      variablePayHistory: opts.variablePayHistory?.[comparisonOutput.employeeExternalId],
     });
 
     const anomalyFlags = applyLifeEvent(detected, event, opts.previousPeriodLabel);
@@ -264,6 +275,45 @@ export function runComparison(
 
     return comparisonOutput;
   });
+
+  /**
+   * **A company-wide movement is one event, so it is one note.**
+   *
+   * When the same component moves the same way for more than half the
+   * people compared — an annual bonus, a pay rise, an enterprise-agreement
+   * increase — the per-person warnings for it become info notes that name
+   * the event. The summary carries the single note.
+   *
+   * This has to run here rather than in the detector, which sees one
+   * employee at a time and cannot know what happened to the other forty-two.
+   * It is also why the annual bonus needed it: the bonus is larger than any
+   * commission in the six periods before it, so the spike guard in
+   * `checkNetChange` escalated it back to a warning for **everyone**.
+   */
+  const notes = computeCompanyNotes(
+    results,
+    (v) => roundToMinorUnits(v, decimals),
+    smallestUnit(decimals),
+  );
+  if (notes.length > 0) {
+    const companyWide = new Set(notes.map((n) => n.component));
+    for (const result of results) {
+      if (!result.anomalyFlags) continue;
+      for (const flag of result.anomalyFlags) {
+        if (flag.type !== "net_change_beyond_tolerance") continue;
+        if (flag.severity !== "warning") continue;
+        const driver = [...companyWide].find((c) => flag.description.includes(`"${c}"`));
+        if (!driver) continue;
+        const note = notes.find((n) => n.component === driver)!;
+        flag.severity = "info";
+        flag.description =
+          `${flag.description} ` +
+          `"${driver}" moved for ${note.employeeCount} of ${note.comparedCount} ` +
+          "employees this period, so this is a company-wide change rather than " +
+          "something about this person.";
+      }
+    }
+  }
 
   const summary = aggregateResults(results, decimals, opts.categoryOf);
 
