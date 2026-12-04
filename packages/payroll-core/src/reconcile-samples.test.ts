@@ -109,7 +109,7 @@ describe("the classifier puts the sample registers' columns on the right side", 
       "Loan Repayment": "other_deduction",
       "Unpaid Leave Deduction": "absence_deduction",
       "Social Security Employer": "social_security_employer",
-      "Health Insurance Employer": "other_employer_cost",
+      "Health Insurance Employer": "benefits_employer",
     });
 
     // Step 3b: employer health insurance is not social security. If it were,

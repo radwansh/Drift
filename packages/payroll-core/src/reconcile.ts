@@ -39,6 +39,7 @@ import {
   isTotalColumn,
   EARNING_CATEGORIES,
   EMPLOYEE_DEDUCTION_CATEGORIES,
+  EMPLOYER_COST_CATEGORIES,
   type Category,
 } from "./annual";
 import { roundToMinorUnits, DEFAULT_MINOR_UNITS } from "./money";
@@ -314,7 +315,13 @@ export function reconcileRegister(input: ReconcileInput): ReconciliationReport {
         // column and was settled above; `Math.abs` here is reading it, not
         // assuming it.
         deductions += Math.abs(value);
-      } else if (category === "social_security_employer" || category === "other_employer_cost") {
+        // Every employer category, not the two that used to be all of them.
+        // Naming them outright meant that the moment review PR 8.2 split the
+        // 401(k) match and the health premium into their own categories, both
+        // fell through to neither branch — out of `employerCosts`, and so out
+        // of the earnings identity's exclusion. An employer cost that is not
+        // recognised as one is counted as pay.
+      } else if ((EMPLOYER_COST_CATEGORIES as readonly string[]).includes(category)) {
         employerCosts += Math.abs(value);
       }
     }

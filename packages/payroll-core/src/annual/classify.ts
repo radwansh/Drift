@@ -687,21 +687,21 @@ function usReading(
   // Both are the employer's tax on wages, with no employee half at all, so the
   // side marker is not consulted: a bare `SUTA` column is still the employer's.
   if (US.futa.test(text)) {
-    return { category: "social_security_employer", rule: "us-futa" };
+    return { category: "payroll_tax_employer", rule: "us-futa" };
   }
   if (US.suta.test(text)) {
-    return { category: "social_security_employer", rule: "us-suta" };
+    return { category: "payroll_tax_employer", rule: "us-suta" };
   }
 
   if (US.retirementPlan.test(text)) {
-    // The match is an employer cost outside gross and is **not** a statutory
-    // contribution, so `other_employer_cost` rather than
-    // `social_security_employer`: counting it on the statutory line would
-    // overstate every social-security reconciliation by the match.
+    // Retirement on both sides, and on neither a statutory line: counting
+    // the match as social security would overstate every social-security
+    // reconciliation by it, and counting it as tax is what made the US year
+    // report 79,010.17 of match inside "Taxes and social security".
     if (employerHalf || US.employerMatch.test(text)) {
-      return { category: "other_employer_cost", rule: "us-401k-match" };
+      return { category: "retirement_employer", rule: "us-401k-match" };
     }
-    return { category: "other_deduction", rule: "us-401k-deferral" };
+    return { category: "retirement_employee", rule: "us-401k-deferral" };
   }
 
   // A spending account, or a benefit named together with the basis it is taken
@@ -712,8 +712,8 @@ function usReading(
     (US.benefitKind.test(text) && /\bpre ?tax\b|\bpost ?tax\b/.test(text));
   if (preTaxBenefit && !guards.namesAnotherLine) {
     return employerHalf
-      ? { category: "other_employer_cost", rule: "us-employer-benefit" }
-      : { category: "other_deduction", rule: "us-pretax-benefit" };
+      ? { category: "benefits_employer", rule: "us-employer-benefit" }
+      : { category: "benefits_employee", rule: "us-pretax-benefit" };
   }
 
   if (US.taxAbbreviation.test(text)) {
@@ -1215,7 +1215,7 @@ export function classifyComponentWithReason(key: string): ClassificationReason {
     // on-cost rate — so anyone reconciling to a social security filing was out
     // by the whole medical premium.
     if (has("insurance")) {
-      return { category: "other_employer_cost", rule: "employer-insurance", matched };
+      return { category: "benefits_employer", rule: "employer-insurance", matched };
     }
     if (has("levy")) {
       return { category: "other_employer_cost", rule: "employer-levy", matched };

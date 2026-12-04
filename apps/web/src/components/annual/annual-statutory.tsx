@@ -77,7 +77,12 @@ export function AnnualStatutory({ summary }: AnnualStatutoryProps) {
   // Employer social security alone, not every employer cost (KPI 6).
   const employerSS = cat.social_security_employer ?? 0;
   const otherEmployerCost = cat.other_employer_cost ?? 0;
-  const statutoryTotal = incomeTax + employeeSS + employerSS;
+  /**
+   * The same field the KPI card reads, rather than a second sum written here.
+   * The two disagreed by 413,490.17 — the whole of the employer-funded
+   * benefits bill — because each added its own.
+   */
+  const statutoryTotal = summary.statutory.taxesAndSocialSecurity;
   const currency = summary.currency;
 
   return (

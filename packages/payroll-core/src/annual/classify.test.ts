@@ -36,7 +36,7 @@ describe("classifyComponent", () => {
     // overstated the statutory line and the employer on-cost rate, so a
     // reconciliation against a social security filing was out by the whole
     // medical premium.
-    expect(classifyComponent("Health Insurance Employer")).toBe("other_employer_cost");
+    expect(classifyComponent("Health Insurance Employer")).toBe("benefits_employer");
 
     // Still statutory when the name carries a social-security signal.
     expect(classifyComponent("Employer Social Insurance")).toBe("social_security_employer");
@@ -210,7 +210,7 @@ describe("classifyComponent - the 46 register headers of step 7", () => {
     ["Social Security EE", "social_security_employee"],
     ["NSSF ER", "social_security_employer"],
     ["Employer Social Security", "social_security_employer"],
-    ["Health Insurance Employer", "other_employer_cost"],
+    ["Health Insurance Employer", "benefits_employer"],
     ["Loan Repayment", "other_deduction"],
     ["Unpaid Leave", "absence_deduction"],
     ["Absence Days", "absence_days"],
@@ -354,7 +354,10 @@ describe("classifyComponent - step 7 guards", () => {
     // column, which puts it in the same key as "Assurance maladie". Insurance
     // wins: cover is not an absence.
     expect(classifyComponent("Assurance maladie")).toBe("other_deduction");
-    expect(classifyComponent("Assurance maladie employeur")).toBe("other_employer_cost");
+    // `benefits_employer` since review PR 8.2: health cover is a benefit the
+    // employer chose to fund, which is the distinction that category exists
+    // to draw. Still an employer cost, still not an absence.
+    expect(classifyComponent("Assurance maladie employeur")).toBe("benefits_employer");
   });
 
   it("keeps a deduction a deduction when it is named after an arrear", () => {
@@ -435,7 +438,7 @@ describe("classifyComponent - the AI column mapper's schema names", () => {
     ["other_deduction", "other_deduction"],
     // The employer side, which the schema did not have.
     ["employer_social_security", "social_security_employer"],
-    ["employer_insurance", "other_employer_cost"],
+    ["employer_insurance", "benefits_employer"],
     ["employer_levy", "other_employer_cost"],
   ];
 

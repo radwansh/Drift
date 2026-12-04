@@ -20,11 +20,24 @@ import { clamp } from "./dates";
 import { average, median, roundMoney, sum } from "./math";
 import { DEFAULT_MINOR_UNITS } from "../money";
 
+/**
+ * Paid every period at a level that moves with the roster, so the forecast
+ * carries the last actual forward rather than a share of gross.
+ *
+ * The four categories review PR 8.2 split out belong here too: a health
+ * premium and a 401(k) match are monthly facts, not a percentage of pay.
+ * Leaving them out made them forecast as nothing — `benefits_employer` came
+ * to 34,460 where the same column as `other_employer_cost` gave 413,520.
+ */
 const RECURRING: readonly Category[] = [
   "base_salary",
   "allowance",
   "other_deduction",
+  "retirement_employee",
+  "benefits_employee",
   "other_employer_cost",
+  "retirement_employer",
+  "benefits_employer",
 ];
 const VARIABLE: readonly Category[] = [
   "bonus_commission",
@@ -32,10 +45,20 @@ const VARIABLE: readonly Category[] = [
   "other_earning",
   "absence_deduction",
 ];
+/**
+ * A rate applied to wages, so the forecast projects it as a share of gross.
+ *
+ * `payroll_tax_employer` sits here rather than with the recurring lines
+ * because that is what FUTA, SUTA and a state payroll tax are. The review
+ * notes separately that FUTA and SUTA stop at a per-employee cap, so a flat
+ * share over-projects them late in a year; that is review PR 3.1 item 3 and
+ * is not fixed here.
+ */
 const STATUTORY: readonly Category[] = [
   "income_tax",
   "social_security_employee",
   "social_security_employer",
+  "payroll_tax_employer",
 ];
 
 /**
@@ -317,7 +340,11 @@ export function buildForecast(opts: ForecastOptions): ForecastResult {
   let prevNetBySlot = new Map<number, number>();
   let prevBalanceBySlot = new Map<number, number>();
   let prevEarningsBalanceBySlot = new Map<number, number>();
-  let availability: PriorYearAvailability = { available: false, elapsedOverlap: 0, remainingOverlap: 0 };
+  let availability: PriorYearAvailability = {
+    available: false,
+    elapsedOverlap: 0,
+    remainingOverlap: 0,
+  };
 
   if (opts.previousYear && opts.previousYear.periods.length > 0) {
     const prevExpected = generateExpectedPeriods(
@@ -326,7 +353,11 @@ export function buildForecast(opts: ForecastOptions): ForecastResult {
       opts.previousYear.periods[0]?.periodStart,
       opts.fiscalStartMonth,
     );
-    for (const { slot, period } of groupBySlot(opts.previousYear.periods, opts.periodType, prevExpected)) {
+    for (const { slot, period } of groupBySlot(
+      opts.previousYear.periods,
+      opts.periodType,
+      prevExpected,
+    )) {
       const row = buildCategoryTotals(period.components, resolve).byCategory;
       prevBySlot.set(slot.index, row);
       prevGrossBySlot.set(slot.index, period.gross);
@@ -372,7 +403,7 @@ export function buildForecast(opts: ForecastOptions): ForecastResult {
   const ytdGross = actual.reduce((acc, p) => acc + p.gross, 0);
   const ytdRate = (cat: Category) => (ytdGross > 0 ? (ytdByCategory[cat] ?? 0) / ytdGross : 0);
   const avgAll = (cat: Category) => (rows.length > 0 ? (ytdByCategory[cat] ?? 0) / rows.length : 0);
-  const lastActual = (cat: Category) => (rows.length > 0 ? rows[rows.length - 1]?.[cat] ?? 0 : 0);
+  const lastActual = (cat: Category) => (rows.length > 0 ? (rows[rows.length - 1]?.[cat] ?? 0) : 0);
 
   // Step 6: a run rate is the level that recurs, so each variable category is
   // split into a floor and the one-offs above it. `VARIABLE` was declared and
@@ -396,8 +427,8 @@ export function buildForecast(opts: ForecastOptions): ForecastResult {
   const windowEarningsBalance =
     earningsBalances.length > 0 ? average(earningsBalances.slice(-3)) : 0;
 
-  const lastGross = actual.length > 0 ? actual[actual.length - 1]?.gross ?? 0 : 0;
-  const lastNet = actual.length > 0 ? actual[actual.length - 1]?.net ?? 0 : 0;
+  const lastGross = actual.length > 0 ? (actual[actual.length - 1]?.gross ?? 0) : 0;
+  const lastNet = actual.length > 0 ? (actual[actual.length - 1]?.net ?? 0) : 0;
   const avgGrossWindow = average(actual.slice(-3).map((p) => p.gross));
   const avgNetWindow = average(actual.slice(-3).map((p) => p.net));
 
@@ -447,7 +478,8 @@ export function buildForecast(opts: ForecastOptions): ForecastResult {
         const prevAvg = average([...prevEarningsBalanceBySlot.values()]);
         earningsBalance = (typeof fromSlot === "number" ? fromSlot : prevAvg) * growth;
       } else earningsBalance = runRateEarningsBalance;
-      gross = EARNING_CATEGORIES.reduce((acc, c) => acc + (categories[c] ?? 0), 0) + earningsBalance;
+      gross =
+        EARNING_CATEGORIES.reduce((acc, c) => acc + (categories[c] ?? 0), 0) + earningsBalance;
     }
 
     gross = round(gross);
@@ -455,16 +487,25 @@ export function buildForecast(opts: ForecastOptions): ForecastResult {
 
     // --- deductions and employer costs ---
     for (const cat of STATUTORY) {
-      categories[cat] =
-        method === "run_rate" ? round(ytdRate(cat) * gross) : round(amountFor(cat));
+      categories[cat] = method === "run_rate" ? round(ytdRate(cat) * gross) : round(amountFor(cat));
     }
-    categories.other_deduction = round(amountFor("other_deduction"));
+    // Every recurring deduction and employer cost, not the two that used to
+    // be the whole of them.
+    for (const cat of ["other_deduction", "retirement_employee", "benefits_employee"] as const) {
+      categories[cat] = round(amountFor(cat));
+    }
     categories.absence_deduction = round(amountFor("absence_deduction"));
-    categories.other_employer_cost = round(amountFor("other_employer_cost"));
+    for (const cat of [
+      "other_employer_cost",
+      "retirement_employer",
+      "benefits_employer",
+    ] as const) {
+      categories[cat] = round(amountFor(cat));
+    }
 
     const employeeDeductions = round(employeeDeductionTotal(categories));
     const employerCosts = round(
-      (categories.social_security_employer ?? 0) + (categories.other_employer_cost ?? 0),
+      EMPLOYER_COST_CATEGORIES.reduce((total, c) => total + (categories[c] ?? 0), 0),
     );
 
     // --- net ---
@@ -491,7 +532,16 @@ export function buildForecast(opts: ForecastOptions): ForecastResult {
       net = round(gross - employeeDeductions - balance);
     }
 
-    return { slot, gross, employeeDeductions, employerCosts, earningsBalance, balance, net, categories };
+    return {
+      slot,
+      gross,
+      employeeDeductions,
+      employerCosts,
+      earningsBalance,
+      balance,
+      net,
+      categories,
+    };
   }
 
   const perPeriod = remaining.map(projectSlot);
@@ -555,7 +605,9 @@ export function buildForecast(opts: ForecastOptions): ForecastResult {
   };
 }
 
-export function sumRows(rows: readonly Partial<Record<Category, number>>[]): Partial<Record<Category, number>> {
+export function sumRows(
+  rows: readonly Partial<Record<Category, number>>[],
+): Partial<Record<Category, number>> {
   const out: Partial<Record<Category, number>> = {};
   for (const row of rows) {
     for (const [k, v] of Object.entries(row)) {

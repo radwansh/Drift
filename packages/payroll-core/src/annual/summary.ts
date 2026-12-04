@@ -8,7 +8,13 @@ import type {
   PeriodKind,
   PeriodType,
 } from "./types";
-import { EMPLOYEE_DEDUCTION_CATEGORIES, EMPLOYER_COST_CATEGORIES, QUANTITY_CATEGORIES } from "./types";
+import {
+  BENEFITS_AND_RETIREMENT_EMPLOYER_CATEGORIES,
+  EMPLOYEE_DEDUCTION_CATEGORIES,
+  EMPLOYER_COST_CATEGORIES,
+  QUANTITY_CATEGORIES,
+  STATUTORY_EMPLOYER_CATEGORIES,
+} from "./types";
 import { classifyComponent, ambiguityFor } from "./classify";
 import { buildCategoryTotals, sumCategories } from "./categoryTotals";
 import { buildForecast, type HeldHeadcount, type OneOffsExcluded } from "./forecast";
@@ -160,13 +166,36 @@ export interface AnnualSummary {
   oneOffsExcluded: OneOffsExcluded;
   quantities: Partial<Record<"absence_days" | "other_quantity", number>>;
   bridge: { actual: BridgeLine; forecast: BridgeLine; fullYear: BridgeLine };
-  forecastPerPeriod: { label: string; gross: Money; employeeDeductions: Money; employerCosts: Money; net: Money }[];
+  forecastPerPeriod: {
+    label: string;
+    gross: Money;
+    employeeDeductions: Money;
+    employerCosts: Money;
+    net: Money;
+  }[];
   periods: AnnualPeriodRow[];
   headcount: HeadcountFlows;
   avgHeadcountYtd: number;
   avgHeadcountFullYear: number;
-  statutory: { effectiveTaxRate: number | null; employeeSocialSecurityRate: number | null; employerOnCostRate: number | null; employerOnCostTotal: Money };
-  mix: { fixed: Money; variable: Money; variablePayShare: number | null; overtimePctOfBase: number | null };
+  statutory: {
+    effectiveTaxRate: number | null;
+    employeeSocialSecurityRate: number | null;
+    /** Every employer cost over gross, not social security alone. */
+    employerOnCostRate: number | null;
+    employerOnCostTotal: Money;
+    /** Social security + employer payroll taxes: what is compelled. */
+    statutoryEmployerTotal: Money;
+    /** Income tax + employee social security + statutory employer. */
+    taxesAndSocialSecurity: Money;
+    /** The 401(k) match and the health premium: chosen, not compelled. */
+    benefitsAndRetirementEmployer: Money;
+  };
+  mix: {
+    fixed: Money;
+    variable: Money;
+    variablePayShare: number | null;
+    overtimePctOfBase: number | null;
+  };
   yoy: YoYResult;
   departments: DepartmentView[];
 }
@@ -319,12 +348,20 @@ export function computeSummary(opts: AnnualSummaryOptions): AnnualSummary {
 
     if (gapped(actualBalance)) {
       warnings.push(
-        warn.reconciliationGap("unreconciled_deductions", actualBalance, pct(Math.abs(actualBalance), ytdGross)),
+        warn.reconciliationGap(
+          "unreconciled_deductions",
+          actualBalance,
+          pct(Math.abs(actualBalance), ytdGross),
+        ),
       );
     }
     if (gapped(actualEarningsBalance)) {
       warnings.push(
-        warn.reconciliationGap("other_earnings_balance", actualEarningsBalance, pct(Math.abs(actualEarningsBalance), ytdGross)),
+        warn.reconciliationGap(
+          "other_earnings_balance",
+          actualEarningsBalance,
+          pct(Math.abs(actualEarningsBalance), ytdGross),
+        ),
       );
     }
   }
@@ -415,10 +452,16 @@ export function computeSummary(opts: AnnualSummaryOptions): AnnualSummary {
   const est = forecast.estimated;
   const fullYearGross = round(ytdGross + est.gross + forecast.gross);
   const fullYearNet = round(ytdNet + est.net + forecast.net);
-  const fullYearEmployerCosts = round(actualEmployerCosts + est.employerCosts + forecast.employerCosts);
-  const fullYearDeductions = round(actualEmployeeDeductions + est.employeeDeductions + forecast.employeeDeductions);
+  const fullYearEmployerCosts = round(
+    actualEmployerCosts + est.employerCosts + forecast.employerCosts,
+  );
+  const fullYearDeductions = round(
+    actualEmployeeDeductions + est.employeeDeductions + forecast.employeeDeductions,
+  );
   const fullYearBalance = round(actualBalance + est.balance + forecast.balance);
-  const fullYearEarningsBalance = round(actualEarningsBalance + est.earningsBalance + forecast.earningsBalance);
+  const fullYearEarningsBalance = round(
+    actualEarningsBalance + est.earningsBalance + forecast.earningsBalance,
+  );
 
   // Forecast covers both the estimated past gaps and the future, so the
   // components table's "Full year" column reconciles with the bridge.
@@ -454,16 +497,54 @@ export function computeSummary(opts: AnnualSummaryOptions): AnnualSummary {
   const unmatchedKeys = uncategorisedKeys.filter((k) => !ambiguousByKey.has(k));
   if (unmatchedKeys.length > 0) warnings.push(warn.uncategorised(unmatchedKeys));
 
+  /**
+   * **The employer-cost figures, defined once so two screens cannot disagree.**
+   *
+   * They did. `employerOnCostTotal` was every employer cost while
+   * `employerOnCostRate` was employer *social security* over gross, so the US
+   * year reported an on-cost rate of 7.4% against costs that were 22.13% of
+   * gross. Worse, the KPI card added `employerOnCostTotal` to income tax and
+   * employee social security and called the sum "Taxes and social security":
+   * 334,480.00 of health insurance and 79,010.17 of 401(k) match counted as
+   * tax, so the card read 1,327,381.42 beside a Statutory panel on the same
+   * page reading 893,580.69.
+   *
+   * Four figures, each named for what it is. The card and the panel both read
+   * from here rather than each adding its own.
+   */
+  const sumYtd = (categories: readonly Category[]) =>
+    categories.reduce((total, c) => total + (ytdCategories[c] ?? 0), 0);
+
+  /** What a government compels: social security plus employer payroll taxes. */
+  const statutoryEmployerTotal = sumYtd(STATUTORY_EMPLOYER_CATEGORIES);
+  /** What the employer chose to give: the match and the health premium. */
+  const benefitsAndRetirementEmployer = sumYtd(BENEFITS_AND_RETIREMENT_EMPLOYER_CATEGORIES);
+
   const statutory = {
     effectiveTaxRate: pct(ytdCategories.income_tax ?? 0, ytdGross),
     employeeSocialSecurityRate: pct(ytdCategories.social_security_employee ?? 0, ytdGross),
-    employerOnCostRate: pct(ytdCategories.social_security_employer ?? 0, ytdGross),
+    /** Every employer cost over gross — the same numerator as the total. */
+    employerOnCostRate: pct(actualEmployerCosts, ytdGross),
     employerOnCostTotal: round(actualEmployerCosts),
+    statutoryEmployerTotal: round(statutoryEmployerTotal),
+    /** Income tax + employee social security + **statutory** employer only. */
+    taxesAndSocialSecurity: round(
+      (ytdCategories.income_tax ?? 0) +
+        (ytdCategories.social_security_employee ?? 0) +
+        statutoryEmployerTotal,
+    ),
+    benefitsAndRetirementEmployer: round(benefitsAndRetirementEmployer),
   };
 
-  const fixedMoney = round((ytdCategories.base_salary ?? 0) + (ytdCategories.allowance ?? 0) + (ytdCategories.other_earning ?? 0));
+  const fixedMoney = round(
+    (ytdCategories.base_salary ?? 0) +
+      (ytdCategories.allowance ?? 0) +
+      (ytdCategories.other_earning ?? 0),
+  );
   const variableMoneyValue = (c: Category) => ytdCategories[c] ?? 0;
-  const variableMoney = round(variableMoneyValue("bonus_commission") + variableMoneyValue("overtime"));
+  const variableMoney = round(
+    variableMoneyValue("bonus_commission") + variableMoneyValue("overtime"),
+  );
   const mix = {
     fixed: fixedMoney,
     variable: variableMoney,
@@ -473,7 +554,7 @@ export function computeSummary(opts: AnnualSummaryOptions): AnnualSummary {
 
   const employerCostForPeriod = (p: AnnualPeriodInput): number => {
     const row = buildCategoryTotals(p.components, resolve).byCategory;
-    return (row.social_security_employer ?? 0) + (row.other_employer_cost ?? 0);
+    return EMPLOYER_COST_CATEGORIES.reduce((total, c) => total + (row[c] ?? 0), 0);
   };
 
   const yoy = computeYoY({
@@ -488,9 +569,17 @@ export function computeSummary(opts: AnnualSummaryOptions): AnnualSummary {
   // ---- departments (step 15, finding C6) ----
   const companyGrowth = ytdGross > 0 ? fullYearGross / ytdGross : 1;
   const departments: DepartmentView[] = (opts.departments ?? []).map((d) => {
-    const components = d.components.map((c) => ({ key: c.key, total: c.total, negRows: c.negRows ?? 0, posRows: c.posRows ?? 0 }));
+    const components = d.components.map((c) => ({
+      key: c.key,
+      total: c.total,
+      negRows: c.negRows ?? 0,
+      posRows: c.posRows ?? 0,
+    }));
     const row = buildCategoryTotals(components, resolve);
-    const employerCosts = EMPLOYER_COST_CATEGORIES.reduce((acc, c) => acc + (row.byCategory[c] ?? 0), 0);
+    const employerCosts = EMPLOYER_COST_CATEGORIES.reduce(
+      (acc, c) => acc + (row.byCategory[c] ?? 0),
+      0,
+    );
     // Cost = gross + employer costs. Employee deductions are already *inside*
     // gross, so adding them (as v1 did) inflated every department by its own
     // withholdings and pushed cost per head above the company average.
@@ -516,9 +605,9 @@ export function computeSummary(opts: AnnualSummaryOptions): AnnualSummary {
   // ---- period series (step 16, finding C7) ----
   const slotLabelByIndex = new Map(expected.map((s) => [s.index, s.label]));
   const rows: AnnualPeriodRow[] = actual.map((p, i) => {
+    const byCategory = periodRows[i]?.byCategory;
     const employerCosts = round(
-      (periodRows[i]?.byCategory.social_security_employer ?? 0) +
-        (periodRows[i]?.byCategory.other_employer_cost ?? 0),
+      EMPLOYER_COST_CATEGORIES.reduce((total, c) => total + (byCategory?.[c] ?? 0), 0),
     );
     return {
       label: slotLabelByIndex.get(actualSlots[i]?.index ?? -1) ?? p.periodEnd,
@@ -592,7 +681,7 @@ export function computeSummary(opts: AnnualSummaryOptions): AnnualSummary {
     expected: expected.length === 0 && actual.length === 0 ? 0 : expected.length,
     uploaded: actual.length,
     percent: expected.length > 0 ? pct(actual.length, expected.length) : null,
-    lastPeriodEnd: actual.length > 0 ? actual[actual.length - 1]?.periodEnd ?? null : null,
+    lastPeriodEnd: actual.length > 0 ? (actual[actual.length - 1]?.periodEnd ?? null) : null,
     missing,
     estimatedLabels: forecast.perEstimated.map((e) => e.slot.label),
   };
@@ -689,7 +778,9 @@ export function computeSummary(opts: AnnualSummaryOptions): AnnualSummary {
 }
 
 function isDedOrEmployer(category: Category): boolean {
-  return EMPLOYEE_DEDUCTION_CATEGORIES.includes(category) || EMPLOYER_COST_CATEGORIES.includes(category);
+  return (
+    EMPLOYEE_DEDUCTION_CATEGORIES.includes(category) || EMPLOYER_COST_CATEGORIES.includes(category)
+  );
 }
 
 function sumDeductions(rows: readonly CategoryTotals[]): number {
@@ -704,9 +795,18 @@ function sumDeductions(rows: readonly CategoryTotals[]): number {
   );
 }
 
+/**
+ * Every employer category, not the two that used to be all of them.
+ *
+ * It named `social_security_employer` and `other_employer_cost` outright, so
+ * the moment review PR 8.2 moved the 401(k) match and the health premium into
+ * categories of their own, the actual total employment cost silently fell by
+ * the whole of both — on the register, not in a forecast.
+ */
 function sumEmployerCosts(rows: readonly CategoryTotals[]): number {
   return rows.reduce(
-    (acc, r) => acc + (r.byCategory.social_security_employer ?? 0) + (r.byCategory.other_employer_cost ?? 0),
+    (acc, r) =>
+      acc + EMPLOYER_COST_CATEGORIES.reduce((total, c) => total + (r.byCategory[c] ?? 0), 0),
     0,
   );
 }

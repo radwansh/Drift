@@ -691,6 +691,58 @@ describe("the US year, all 48 registers", () => {
    * The annual view's one US finding, and the reason a period is missing from
    * the fixtures on purpose: 9–22 Aug 2026 was never uploaded.
    */
+  /**
+   * **PR 8.2 — what is a tax, and what is a benefit the employer chose.**
+   *
+   * The "Taxes and social security" KPI added *every* employer cost, so it
+   * read 1,327,381.42 while the Statutory panel on the same page read
+   * 893,580.69. The difference is 334,480.00 of health insurance and
+   * 79,010.17 of 401(k) match — 413,490.17 of benefits counted as tax.
+   *
+   * Every figure below is the review's, and every one reproduced to the
+   * cent on the first run.
+   */
+  it("separates what is compelled from what the employer chose", async () => {
+    const { statutory } = await annualCaller(US_USER).getSummary({ year: 2026 });
+
+    expect(statutory.statutoryEmployerTotal).toBeCloseTo(239_302.05, 2);
+    expect(statutory.benefitsAndRetirementEmployer).toBeCloseTo(413_490.17, 2);
+    expect(statutory.taxesAndSocialSecurity).toBeCloseTo(913_891.25, 2);
+  });
+
+  /**
+   * The rate said 7.4% against costs that were 22.13% of gross, because the
+   * total was every employer cost while the rate was employer social
+   * security alone. Same numerator now.
+   */
+  it("rates every employer cost against gross, not social security alone", async () => {
+    const summary = await annualCaller(US_USER).getSummary({ year: 2026 });
+
+    expect(summary.statutory.employerOnCostRate).toBeCloseTo(22.13, 2);
+    expect(summary.statutory.employerOnCostTotal).toBeCloseTo(652_792.22, 2);
+  });
+
+  /**
+   * The two screens cannot disagree any more, because there is one field
+   * and both read it. Asserted as the identity rather than as two numbers:
+   * a figure can move, but these two must move together.
+   */
+  it("gives the KPI card and the Statutory panel the same number", async () => {
+    const { statutory, categories } = await annualCaller(US_USER).getSummary({ year: 2026 });
+    const cat = categories.byCategory;
+
+    expect(statutory.taxesAndSocialSecurity).toBeCloseTo(
+      (cat.income_tax ?? 0) +
+        (cat.social_security_employee ?? 0) +
+        statutory.statutoryEmployerTotal,
+      2,
+    );
+
+    // And it is strictly less than the old sum, by the benefits bill.
+    const oldWay =
+      (cat.income_tax ?? 0) + (cat.social_security_employee ?? 0) + statutory.employerOnCostTotal;
+    expect(oldWay - statutory.taxesAndSocialSecurity).toBeCloseTo(413_490.17, 2);
+  });
   it("marks the period nobody uploaded as estimated, and warns", async () => {
     const summary = await annualCaller(US_USER).getSummary({ year: 2026 });
 

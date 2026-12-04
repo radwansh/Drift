@@ -314,7 +314,10 @@ describe("step 12: headcount and the recurring forecast", () => {
     "base_salary",
     "allowance",
     "other_deduction",
-    "other_employer_cost",
+    // `Health Insurance Employer`, which review PR 8.2 moved out of
+    // `other_employer_cost` into its own category. Same column, same data,
+    // same measured error — only the name it is filed under changed.
+    "benefits_employer",
   ] as const satisfies readonly Category[];
 
   /** The engine's own recurring rule: the last actual period's total, per slot. */
@@ -446,8 +449,8 @@ describe("step 12: headcount and the recurring forecast", () => {
     expect(measured.base_salary!.trend).toBeCloseTo(3.92, 1);
     expect(measured.allowance!.today).toBeCloseTo(3.28, 1);
     expect(measured.allowance!.trend).toBeCloseTo(4.16, 1);
-    expect(measured.other_employer_cost!.today).toBeCloseTo(2.86, 1);
-    expect(measured.other_employer_cost!.trend).toBeCloseTo(4.84, 1);
+    expect(measured.benefits_employer!.today).toBeCloseTo(2.86, 1);
+    expect(measured.benefits_employer!.trend).toBeCloseTo(4.84, 1);
     expect(measured.other_deduction!.today).toBeCloseTo(4.02, 1);
     expect(measured.other_deduction!.trend).toBeCloseTo(3.13, 1);
 
