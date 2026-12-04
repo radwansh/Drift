@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import { readFileSync, readdirSync } from "node:fs";
 import path from "node:path";
+import * as XLSX from "xlsx";
 import { sql } from "drizzle-orm";
 import { createTestDb, type TestDb } from "./pglite-neon";
 import { ensureUser } from "@/server/ensure-user";
@@ -1604,5 +1605,182 @@ describe("PR 8.1: a one-off is decided per column, not per category", () => {
     // It is an offer, not a substitution: the chosen method is still run rate.
     expect(summary.forecastMethod).toBe("run_rate");
     expect(summary.statutory.taxesAndSocialSecurity).toBeCloseTo(913_891.25, 2);
+  });
+});
+
+/* ======================================================================== */
+/* PR 8.3 — budget phasing, budget-to-date and an honest "used" bar         */
+/* ======================================================================== */
+
+describe("PR 8.3: the budget has a to-date position, on one population", () => {
+  /** The editor role the budget write needs; the US company's owner has it. */
+  async function setUsBudget(
+    amount: number | null,
+    basis: "gross" | "employer_cost" | "net" = "employer_cost",
+    mode: "pay_periods" | "prior_year" | "custom" = "pay_periods",
+    phasing?: { month: number; amount: number }[],
+  ) {
+    await annualCaller(US_USER).setBudget({
+      year: 2026,
+      currency: "USD",
+      amount,
+      basis,
+      mode,
+      ...(phasing ? { phasing } : {}),
+    });
+  }
+
+  /**
+   * **The bug the bar had.** `used` was `bridge.actual` — the uploaded periods
+   * only — over the budget, while `elapsed` counted every row that is not a
+   * forecast, which includes the 22 August slot nobody uploaded and the engine
+   * estimated at 152,681.76. With a budget equal to the year's true cost that
+   * read 85.0% used against 88.5% elapsed: an apparent underspend of one whole
+   * period, in a year that is on plan.
+   */
+  it("measures used and elapsed over the same periods", async () => {
+    await setUsBudget(4_238_187.84);
+    const summary = await annualCaller(US_USER).getSummary({ year: 2026 });
+    const budget = summary.budget;
+
+    expect(budget).not.toBeNull();
+    expect(budget!.used! * 100).toBeCloseTo(88.6, 1);
+    expect(budget!.elapsed * 100).toBeCloseTo(88.5, 1);
+
+    // Within a tenth of a period of each other, where it was a whole period out.
+    expect(Math.abs(budget!.used! - budget!.elapsed) * 26).toBeLessThan(0.1);
+  });
+
+  /**
+   * Budget-to-date is the phasing summed over the **elapsed slots**: 23 of 26,
+   * being the 22 uploaded plus the one estimated. 4,200,000 x 23/26 is
+   * 3,715,384.62, which is the review's figure to the cent.
+   *
+   * **The review's year-to-date figure is 795.79 away from the product's, and
+   * the difference is the review's, not a defect.** It gives "actual including
+   * the 22 Aug estimate" as 3,754,992.40, which is the 3,602,310.64 of
+   * uploaded total employment cost — reproduced here to the cent — plus
+   * **152,681.76**, the figure the same document gives for what that register
+   * actually came to. Clarivo does not have that register: nobody uploaded it,
+   * and the whole point of an estimated slot is that the engine projects it.
+   * The projection is 153,477.55 on a gross of 125,138.76 — and 125,138.76 is
+   * the review's own figure for the estimate, to the cent, so the two agree
+   * about the estimate and differ about whether the year to date may contain a
+   * number the product cannot see.
+   *
+   * So this asserts the product's figure, 3,755,788.19, and records the
+   * estimate's error against the truth: 795.79, or 0.52% of one period, which
+   * is the forecast being good rather than the budget being wrong.
+   */
+  it("sums the phasing to the elapsed slots, and says how far over", async () => {
+    await setUsBudget(4_200_000);
+    const summary = await annualCaller(US_USER).getSummary({ year: 2026 });
+    const budget = summary.budget!;
+
+    expect(budget.toDate).toBeCloseTo(3_715_384.62, 2);
+    expect(summary.bridge.actual.totalEmploymentCost).toBeCloseTo(3_602_310.64, 2);
+    expect(budget.elapsedActual).toBeCloseTo(3_755_788.19, 2);
+    expect(budget.varianceToDate).toBeCloseTo(40_403.57, 2);
+    expect(budget.varianceToDate).toBeCloseTo(budget.elapsedActual - budget.toDate, 2);
+
+    // The estimate, against what that register in fact came to.
+    const TRUE_MISSING_PERIOD = 152_681.76;
+    const estimated = budget.elapsedActual - summary.bridge.actual.totalEmploymentCost;
+    expect(estimated).toBeCloseTo(153_477.55, 2);
+    expect(Math.abs(estimated - TRUE_MISSING_PERIOD) / TRUE_MISSING_PERIOD).toBeLessThan(0.01);
+  });
+
+  /**
+   * The default shape is the number of pay periods in each month, which is
+   * arithmetic rather than a judgement: a month with three pay dates carries
+   * three periods' worth. The twelve figures are reported for the card and the
+   * workbook, and they add up to the annual amount.
+   */
+  it("phases by pay periods, and the months add up to the year", async () => {
+    await setUsBudget(4_200_000);
+    const summary = await annualCaller(US_USER).getSummary({ year: 2026 });
+    const budget = summary.budget!;
+
+    expect(budget.mode).toBe("pay_periods");
+    expect(budget.phasing).toHaveLength(12);
+    const total = budget.phasing.reduce((a, m) => a + m.amount, 0);
+    expect(total).toBeCloseTo(4_200_000, 0);
+
+    // A three-pay-date month is half again as large as a two-pay-date one.
+    const largest = Math.max(...budget.phasing.map((m) => m.amount));
+    const smallest = Math.min(...budget.phasing.map((m) => m.amount));
+    expect(largest / smallest).toBeCloseTo(1.5, 1);
+  });
+
+  /** A stored monthly shape is used, and the mode comes back as it was saved. */
+  it("uses a monthly shape when the company gives one", async () => {
+    const phasing = Array.from({ length: 12 }, (_, i) => ({
+      month: i + 1,
+      // December double-weighted, everything else flat.
+      amount: i === 11 ? 200 : 100,
+    }));
+    await setUsBudget(4_200_000, "employer_cost", "custom", phasing);
+    const summary = await annualCaller(US_USER).getSummary({ year: 2026 });
+    const budget = summary.budget!;
+
+    expect(budget.mode).toBe("custom");
+    const dec = budget.phasing.find((m) => m.month === 12)!.amount;
+    const nov = budget.phasing.find((m) => m.month === 11)!.amount;
+    expect(dec).toBeGreaterThan(nov);
+    // December is back-weighted, so less of the year is spent by November.
+    expect(budget.toDate).toBeLessThan(3_715_384.62);
+  });
+
+  /** Removing the budget removes the whole comparison, rather than zeroing it. */
+  it("reports no budget when none is set", async () => {
+    await setUsBudget(null);
+    const summary = await annualCaller(US_USER).getSummary({ year: 2026 });
+    expect(summary.budget).toBeNull();
+  });
+});
+
+/**
+ * The budget was in neither the workbook nor the written insights: it existed
+ * only inside one React component, so a board pack built from the export could
+ * not say whether the year was on plan.
+ */
+describe("PR 8.3: the budget reaches the workbook", () => {
+  it("adds a Budget sheet, with the phasing that was used", async () => {
+    await annualCaller(US_USER).setBudget({
+      year: 2026,
+      currency: "USD",
+      amount: 4_200_000,
+      basis: "employer_cost",
+      mode: "pay_periods",
+    });
+
+    const result = await annualCaller(US_USER).exportWorkbook({ year: 2026 });
+    expect(result.sheets).toContain("Budget");
+
+    const wb = XLSX.read(Buffer.from(result.base64, "base64"), { type: "buffer" });
+    expect(wb.SheetNames).toContain("Budget");
+
+    const rows = XLSX.utils.sheet_to_json<unknown[]>(wb.Sheets.Budget!, { header: 1 });
+    const flat = rows.map((r) => (r as unknown[])[0]);
+    expect(flat).toContain("Budget to date");
+    expect(flat).toContain("Year to date vs budget");
+    // Twelve months, labelled rather than numbered.
+    expect(flat).toContain("Jan");
+    expect(flat).toContain("Dec");
+
+    const toDate = rows.find((r) => (r as unknown[])[0] === "Budget to date") as
+      | [string, number]
+      | undefined;
+    expect(toDate?.[1]).toBeCloseTo(3_715_384.62, 2);
+
+    await annualCaller(US_USER).setBudget({
+      year: 2026,
+      currency: "USD",
+      amount: null,
+      basis: "employer_cost",
+      mode: "pay_periods",
+    });
+    const without = await annualCaller(US_USER).exportWorkbook({ year: 2026 });
+    expect(without.sheets).not.toContain("Budget");
   });
 });

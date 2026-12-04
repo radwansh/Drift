@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useState } from "react";
 import { PiggyBank } from "lucide-react";
 import { trpc } from "@/lib/trpc";
 import { cn } from "@/lib/utils";
@@ -24,6 +24,49 @@ import {
 import { formatMoney, formatPct, formatSignedPct } from "@/components/annual/annual-utils";
 
 type Basis = "gross" | "employer_cost" | "net";
+type PhasingMode = "pay_periods" | "prior_year" | "custom";
+
+const MONTH_NAMES = [
+  "Jan",
+  "Feb",
+  "Mar",
+  "Apr",
+  "May",
+  "Jun",
+  "Jul",
+  "Aug",
+  "Sep",
+  "Oct",
+  "Nov",
+  "Dec",
+] as const;
+
+/** A month carries a figure only if it is a finite number above zero. */
+function hasFigure(amount: number): boolean {
+  return Number.isFinite(amount) && amount > 0;
+}
+
+/**
+ * How the annual figure is spread across the year (review PR 8.3).
+ *
+ * The dialog never sent phasing and the card never read it, so the only
+ * comparison on screen was a whole-year budget against a whole-year
+ * forecast — which says nothing in March. The default is the honest one: a
+ * month with three pay dates costs more than a month with two, and that is
+ * arithmetic rather than a judgement.
+ */
+const PHASING_LABELS: Record<PhasingMode, string> = {
+  pay_periods: "Evenly across pay periods",
+  prior_year: "Last year's monthly shape",
+  custom: "Month by month",
+};
+
+const PHASING_HINTS: Record<PhasingMode, string> = {
+  pay_periods: "A month with three pay dates carries three periods' worth of the budget.",
+  prior_year:
+    "Shaped like last year's own cost by period. Falls back to pay periods if last year is not uploaded.",
+  custom: "Twelve figures you set. They are scaled to the annual amount above.",
+};
 
 const BASIS_LABELS: Record<Basis, string> = {
   gross: "Gross pay",
@@ -81,6 +124,8 @@ export function BudgetInput({ year, currency, disabled }: BudgetInputProps) {
 
   const [display, setDisplay] = useState("");
   const [basis, setBasis] = useState<Basis>("gross");
+  const [mode, setMode] = useState<PhasingMode>("pay_periods");
+  const [months, setMonths] = useState<string[]>(() => Array.from({ length: 12 }, () => ""));
 
   // Seed from the server only when the dialog opens, so a background refetch
   // cannot overwrite what is being typed (finding C18).
@@ -88,9 +133,26 @@ export function BudgetInput({ year, currency, disabled }: BudgetInputProps) {
     if (!open || query.data === undefined) return;
     setDisplay(query.data.amount === null ? "" : formatWithSeparators(String(query.data.amount)));
     setBasis((query.data.basis as Basis) ?? "gross");
+    setMode((query.data.mode as PhasingMode) ?? "pay_periods");
+    setMonths(() => {
+      const next = Array.from({ length: 12 }, () => "");
+      for (const p of query.data?.phasing ?? []) {
+        if (p.month >= 1 && p.month <= 12) next[p.month - 1] = String(p.amount);
+      }
+      return next;
+    });
     save.reset();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, query.data === undefined]);
+
+  /**
+   * Only the months that carry a figure. An empty month is not zero — it is
+   * "no opinion", and the engine falls it back to a flat pay period rather
+   * than asserting the company pays nobody that month.
+   */
+  const customPhasing = months
+    .map((value, i) => ({ month: i + 1, amount: Number(value) }))
+    .filter((m) => hasFigure(m.amount));
 
   const parsed = parseAmount(display);
   const invalid = parsed !== null && Number.isNaN(parsed);
@@ -156,6 +218,63 @@ export function BudgetInput({ year, currency, disabled }: BudgetInputProps) {
               </Select>
             </div>
 
+            <div className="flex flex-col gap-1.5">
+              <label
+                htmlFor="budget-phasing"
+                className="text-[13px] font-medium leading-[18px] tracking-[0.005em] text-cv-ink"
+              >
+                Spread across the year
+              </label>
+              <Select value={mode} onValueChange={(v) => setMode(v as PhasingMode)}>
+                <SelectTrigger id="budget-phasing">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {(Object.keys(PHASING_LABELS) as PhasingMode[]).map((m) => (
+                    <SelectItem key={m} value={m}>
+                      {PHASING_LABELS[m]}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+              <p className="m-0 text-xs leading-4 text-cv-ink-subtle">{PHASING_HINTS[mode]}</p>
+            </div>
+
+            {mode === "custom" && (
+              <fieldset className="m-0 flex flex-col gap-2 border-0 p-0">
+                <legend className="mb-1 p-0 text-[13px] font-medium leading-[18px] text-cv-ink">
+                  Monthly shape
+                </legend>
+                <div className="grid grid-cols-3 gap-2 sm:grid-cols-4">
+                  {MONTH_NAMES.map((name, i) => (
+                    <label key={name} className="flex flex-col gap-1">
+                      <span className="text-xs leading-4 text-cv-ink-muted">{name}</span>
+                      <input
+                        type="text"
+                        inputMode="decimal"
+                        autoComplete="off"
+                        aria-label={`${name} budget`}
+                        className="w-full rounded-cv-sm border border-cv-border bg-cv-surface px-2 py-1 font-cv-mono text-xs tabular-nums text-cv-ink focus-visible:outline-none focus-visible:shadow-cv-focus-ring"
+                        value={months[i] ?? ""}
+                        onChange={(e) =>
+                          setMonths((prev) => {
+                            const next = [...prev];
+                            next[i] = e.target.value.replace(/[^d.]/g, "");
+                            return next;
+                          })
+                        }
+                      />
+                    </label>
+                  ))}
+                </div>
+                <p className="m-0 text-xs leading-4 text-cv-ink-subtle">
+                  {/* Scaled, not required to add up: a reader typing a shape
+                      should not also have to make it total the annual figure. */}
+                  Relative weights. A month left empty counts as one pay period.
+                </p>
+              </fieldset>
+            )}
+
             {/* A real error state: a failed save was previously silent. */}
             {save.error && (
               <Notice tone="danger" title="Could not save the budget">
@@ -171,7 +290,16 @@ export function BudgetInput({ year, currency, disabled }: BudgetInputProps) {
               Cancel
             </Button>
             <Button
-              onClick={() => save.mutate({ year, currency, amount: parsed, basis })}
+              onClick={() =>
+                save.mutate({
+                  year,
+                  currency,
+                  amount: parsed,
+                  basis,
+                  mode,
+                  phasing: mode === "custom" ? customPhasing : [],
+                })
+              }
               disabled={save.isPending || invalid}
               loading={save.isPending}
             >
@@ -222,104 +350,126 @@ function ProgressBar({ pct, className }: { pct: number | null; className?: strin
 }
 
 export function AnnualBudgetCard({ summary }: { summary: AnnualSummary }) {
-  const budgetQuery = trpc.annual.getBudget.useQuery({
-    year: summary.year,
-    currency: summary.currency,
-  });
-
-  const budget = budgetQuery.data?.amount ?? null;
-  const basis = (budgetQuery.data?.basis as Basis) ?? "gross";
   const currency = summary.currency;
-
-  const forecastOnBasis = useMemo(() => {
-    const fy = summary.bridge.fullYear;
-    if (basis === "net") return fy.net;
-    if (basis === "employer_cost") return fy.totalEmploymentCost;
-    return fy.gross;
-  }, [summary, basis]);
-
-  const actualOnBasis = useMemo(() => {
-    const a = summary.bridge.actual;
-    if (basis === "net") return a.net;
-    if (basis === "employer_cost") return a.totalEmploymentCost;
-    return a.gross;
-  }, [summary, basis]);
-
   /**
-   * Year elapsed from the last slot, not from the count of uploads (finding U6).
+   * **The engine computes this now** (review PR 8.3). It was arithmetic in
+   * this component, and the two halves of the "used vs elapsed" bar were
+   * measured over different populations as a result: `used` divided
+   * `bridge.actual` — the uploaded periods only — by the budget, while
+   * `elapsed` counted every row that is not a forecast, including a past slot
+   * nobody uploaded and the engine estimated. On US 2026 with a budget equal
+   * to the year's true cost that read 85.0% used against 88.5% elapsed, an
+   * apparent underspend of one whole period — the missing 22 August register
+   * at 152,681.76. Both sides now count the estimate: 88.6% against 88.5%.
    *
-   * With June missing and data through September, v1 divided 8 uploads by 12
-   * expected and reported 67% of the year gone; three quarters of it had
-   * actually passed. Every row that is not a forecast lies at or before the last
-   * covered slot, so counting them gives the elapsed position.
+   * It also means the same figures reach the workbook and the written
+   * insights, instead of existing only inside one React component.
    */
-  const elapsedSlots = summary.periods.filter((p) => p.kind !== "forecast").length;
-  const elapsed = summary.coverage.expected > 0 ? elapsedSlots / summary.coverage.expected : 0;
+  const budget = summary.budget;
 
-  const consumed = budget && budget > 0 ? actualOnBasis / budget : null;
-  const variance = forecastOnBasis - (budget ?? 0);
-  const variancePct = budget && budget > 0 ? (variance / budget) * 100 : null;
-  const over = variance > 0;
+  if (!budget) {
+    return (
+      <Panel
+        compact
+        headingId="annual-budget-h"
+        title="Budget vs forecast"
+        description={`${summary.year} \u00b7 ${currency}`}
+      >
+        <p className="m-0 text-sm leading-5 text-cv-ink-muted">
+          No budget set yet. Use the Set annual budget button to compare one against the full-year
+          forecast.
+        </p>
+      </Panel>
+    );
+  }
+
+  const elapsedSlots = Math.round(budget.elapsed * summary.coverage.expected);
+  const overToDate = budget.varianceToDate > 0;
+  const overFullYear = budget.varianceFullYear > 0;
 
   return (
     <Panel
       compact
       headingId="annual-budget-h"
       title="Budget vs forecast"
-      description={`${summary.year} · ${currency} · ${BASIS_LABELS[basis].toLowerCase()}`}
+      description={`${summary.year} \u00b7 ${currency} \u00b7 ${BASIS_LABELS[
+        budget.basis as Basis
+      ].toLowerCase()} \u00b7 ${PHASING_LABELS[budget.mode as PhasingMode].toLowerCase()}`}
     >
-      {budget === null ? (
-        <p className="m-0 text-sm leading-5 text-cv-ink-muted">
-          No budget set yet. Use the Set annual budget button to compare one against the full-year
-          forecast.
-        </p>
-      ) : (
+      <div className="flex flex-col gap-5">
         <div className="grid gap-5 sm:grid-cols-2 xl:grid-cols-4">
           <Metric
             label="Annual budget"
-            value={formatMoney(budget, currency)}
+            value={formatMoney(budget.amount, currency)}
             sub={`${summary.coverage.uploaded} of ${summary.coverage.expected} periods uploaded`}
           />
           <Metric
-            label={`Full-year forecast (${BASIS_LABELS[basis].toLowerCase()})`}
-            value={formatMoney(forecastOnBasis, currency)}
-            sub={
-              summary.coverage.estimatedLabels.length > 0
-                ? `incl. ${summary.coverage.estimatedLabels.length} estimated`
-                : undefined
-            }
+            label="Budget to date"
+            value={formatMoney(budget.toDate, currency)}
+            /* The phasing summed over the slots that have elapsed, which is
+               the question a payroll owner asks nine months in and the card
+               could not answer at all. */
+            sub={`${elapsedSlots} of ${summary.coverage.expected} periods elapsed. Paid ${formatMoney(
+              budget.elapsedActual,
+              currency,
+            )}.`}
           />
           <Metric
-            label="Variance vs budget"
+            label="Year to date vs budget"
+            sub={`${formatSignedPct(budget.varianceToDatePct)} \u00b7 ${
+              overToDate ? "over so far" : "under so far"
+            }`}
+          >
+            <span className="mt-1 block">
+              <Variance
+                value={budget.varianceToDate}
+                size="lg"
+                format={(n) => formatMoney(n, currency)}
+              />
+            </span>
+          </Metric>
+          <Metric
+            label="Full year vs budget"
             /* An arrow, a sign and a colour, through the money formatter: over
                budget is rust because on a payroll bill up is the thing to look
                at, and under budget is cobalt. Neither is a success or an error. */
-            sub={`${formatSignedPct(variancePct)} · ${over ? "over budget" : "under budget"}`}
+            sub={`${formatSignedPct(budget.varianceFullYearPct)} \u00b7 ${
+              overFullYear ? "over budget" : "under budget"
+            }${
+              summary.coverage.estimatedLabels.length > 0
+                ? `, incl. ${summary.coverage.estimatedLabels.length} estimated`
+                : ""
+            }`}
           >
             <span className="mt-1 block">
-              <Variance value={variance} size="lg" format={(n) => formatMoney(n, currency)} />
+              <Variance
+                value={budget.varianceFullYear}
+                size="lg"
+                format={(n) => formatMoney(n, currency)}
+              />
             </span>
           </Metric>
-          <Metric label="Budget used vs year elapsed">
-            <div className="mt-3 flex flex-col gap-2">
-              <div className="flex items-center gap-2">
-                <span className="w-14 shrink-0 text-xs leading-4 text-cv-ink-subtle">Used</span>
-                <ProgressBar pct={consumed !== null ? consumed * 100 : null} />
-                <span className="w-14 shrink-0 text-right font-cv-mono text-xs tabular-nums text-cv-ink-muted">
-                  {consumed === null ? "0%" : formatPct(consumed * 100)}
-                </span>
-              </div>
-              <div className="flex items-center gap-2">
-                <span className="w-14 shrink-0 text-xs leading-4 text-cv-ink-subtle">Elapsed</span>
-                <ProgressBar pct={elapsed * 100} className="bg-cv-ink-subtle" />
-                <span className="w-14 shrink-0 text-right font-cv-mono text-xs tabular-nums text-cv-ink-muted">
-                  {formatPct(elapsed * 100)}
-                </span>
-              </div>
-            </div>
-          </Metric>
         </div>
-      )}
+
+        <Metric label="Budget used vs year elapsed">
+          <div className="mt-3 flex max-w-md flex-col gap-2">
+            <div className="flex items-center gap-2">
+              <span className="w-14 shrink-0 text-xs leading-4 text-cv-ink-subtle">Used</span>
+              <ProgressBar pct={budget.used !== null ? budget.used * 100 : null} />
+              <span className="w-14 shrink-0 text-right font-cv-mono text-xs tabular-nums text-cv-ink-muted">
+                {budget.used === null ? "0%" : formatPct(budget.used * 100)}
+              </span>
+            </div>
+            <div className="flex items-center gap-2">
+              <span className="w-14 shrink-0 text-xs leading-4 text-cv-ink-subtle">Elapsed</span>
+              <ProgressBar pct={budget.elapsed * 100} className="bg-cv-ink-subtle" />
+              <span className="w-14 shrink-0 text-right font-cv-mono text-xs tabular-nums text-cv-ink-muted">
+                {formatPct(budget.elapsed * 100)}
+              </span>
+            </div>
+          </div>
+        </Metric>
+      </div>
     </Panel>
   );
 }

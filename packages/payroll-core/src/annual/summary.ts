@@ -27,9 +27,15 @@ import {
 } from "./forecast";
 import { computeHeadcountFlows, type HeadcountFlows } from "./headcount";
 import { computeYoY, type YoYResult } from "./yoy";
+import {
+  computeBudgetView,
+  type BudgetBasis,
+  type BudgetPhasingMode,
+  type BudgetView,
+} from "./budget";
 import { countSupersededUploads, dedupePeriods, generateExpectedPeriods } from "./periods";
 import { normaliseFiscalStartMonth } from "./fiscal";
-import { splitCoverage } from "./slots";
+import { groupBySlot, splitCoverage } from "./slots";
 import * as warn from "./warnings";
 import type { AnnualWarning } from "./warnings";
 import { average, pct, roundMoney } from "./math";
@@ -110,6 +116,21 @@ export interface AnnualSummaryOptions {
    * through fiscal.ts.
    */
   fiscalStartMonth?: number;
+  /**
+   * The company's budget for the year, if it has set one (review PR 8.3).
+   *
+   * Threaded through the engine rather than computed in the card, because
+   * the budget-to-date position is arithmetic over the slot calendar and
+   * the same figures belong in the workbook and the written insights. The
+   * router loads it inside the batch it already sends, so it costs no round
+   * trip.
+   */
+  budget?: {
+    amount: number;
+    basis: BudgetBasis;
+    phasing?: { month: number; amount: number }[];
+    mode?: BudgetPhasingMode;
+  } | null;
 }
 
 export interface AnnualPeriodRow {
@@ -171,6 +192,11 @@ export interface AnnualSummary {
    * left for the reader to notice.
    */
   oneOffsExcluded: OneOffsExcluded;
+  /**
+   * The budget, phased, with its to-date and full-year positions
+   * (review PR 8.3). `null` when the company has set none.
+   */
+  budget: BudgetView | null;
   /**
    * **The same remaining slots, priced off last year instead** (review PR
    * 8.1 step 4), for the variable lines that move by more than a quarter of
@@ -289,6 +315,7 @@ export function computeSummary(opts: AnnualSummaryOptions): AnnualSummary {
     savedCategories,
     previousYear,
     previousYearLastEmployeeIds,
+    budget: budgetInput,
   } = opts;
   const resolve = resolveFor(savedCategories);
   // Derived once here and threaded down (step 8a-ii): every money figure in
@@ -443,6 +470,34 @@ export function computeSummary(opts: AnnualSummaryOptions): AnnualSummary {
       }
     : undefined;
 
+  /**
+   * Last year's total employment cost by slot index, for a budget phased on
+   * last year's shape (review PR 8.3). Aligned through `groupBySlot` against
+   * last year's own calendar — not by end date, which is what five places got
+   * wrong before `assignSlot` existed — and keyed on the slot index, which is
+   * the one thing the two years share.
+   */
+  const previousYearCostBySlot = previousYear
+    ? (() => {
+        const prevExpected = generateExpectedPeriods(
+          periodType,
+          year - 1,
+          previousYear.periods[0]?.periodStart,
+          fiscalStartMonth,
+        );
+        const out = new Map<number, number>();
+        for (const { slot, period } of groupBySlot(
+          previousYear.periods,
+          periodType,
+          prevExpected,
+        )) {
+          const row = buildCategoryTotals(period.components, resolve);
+          out.set(slot.index, period.gross + sumEmployerCosts([row]));
+        }
+        return out;
+      })()
+    : undefined;
+
   const forecast = buildForecast({
     year,
     periodType,
@@ -564,6 +619,48 @@ export function computeSummary(opts: AnnualSummaryOptions): AnnualSummary {
   const fullYearEarningsBalance = round(
     actualEarningsBalance + est.earningsBalance + forecast.earningsBalance,
   );
+
+  /**
+   * **Uploaded plus estimated** (review PR 8.3): the position at the last
+   * elapsed slot, which is the population the budget's "used" bar is measured
+   * over. It read `bridge.actual` — uploaded only — against an "elapsed" that
+   * counted the estimated slot, so US 2026 showed 85.0% used against 88.5%
+   * elapsed and invited the reader to see an underspend of one whole period.
+   */
+  const elapsedTotals = {
+    gross: round(ytdGross + est.gross),
+    net: round(ytdNet + est.net),
+    totalEmploymentCost: round(ytdGross + est.gross + actualEmployerCosts + est.employerCosts),
+  };
+
+  /**
+   * The budget's to-date position, over the slot calendar (review PR 8.3).
+   *
+   * The elapsed slots are the uploaded ones plus the past gaps the engine
+   * estimated, which is the same population `elapsedTotals` sums — so the
+   * two sides of the used-versus-elapsed bar cannot drift apart again.
+   */
+  const budget = budgetInput
+    ? computeBudgetView({
+        amount: budgetInput.amount,
+        basis: budgetInput.basis,
+        phasing: budgetInput.phasing,
+        mode: budgetInput.mode,
+        expected,
+        elapsedSlotIndexes: [
+          ...actualSlots.map((sl) => sl.index),
+          ...missing.map((sl) => sl.index),
+        ],
+        elapsed: elapsedTotals,
+        fullYear: {
+          gross: fullYearGross,
+          net: fullYearNet,
+          totalEmploymentCost: round(fullYearGross + fullYearEmployerCosts),
+        },
+        priorYearBySlot: previousYearCostBySlot,
+        decimals,
+      })
+    : null;
 
   // Forecast covers both the estimated past gaps and the future, so the
   // components table's "Full year" column reconciles with the bridge.
@@ -831,6 +928,7 @@ export function computeSummary(opts: AnnualSummaryOptions): AnnualSummary {
     categoryForecast: categoryForecast,
     categoryFullYear: categoryFullYear,
     oneOffsExcluded: forecast.oneOffs,
+    budget,
     forecastAlternative,
     quantities: quantityTotals,
     bridge: {

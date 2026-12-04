@@ -27,8 +27,19 @@ import {
   fiscalYearOf,
   resolveFiscalStartMonth,
 } from "@saas/payroll-core";
-import { generateAnnualInsights, DEFAULT_MODEL, isAiAvailable, type AnnualInsightPayload } from "@saas/ai";
-import { memberProcedure, editorProcedure, payDetailProcedure, router, type MemberContext } from "../trpc";
+import {
+  generateAnnualInsights,
+  DEFAULT_MODEL,
+  isAiAvailable,
+  type AnnualInsightPayload,
+} from "@saas/ai";
+import {
+  memberProcedure,
+  editorProcedure,
+  payDetailProcedure,
+  router,
+  type MemberContext,
+} from "../trpc";
 import { mergeCompanySettings } from "../company-settings";
 import {
   parseRows,
@@ -45,6 +56,11 @@ import { limitInsightGeneration } from "../rate-limit";
 const PeriodTypeSchema = z.enum(["monthly", "weekly", "bi_monthly", "bi_weekly"]);
 const ForecastMethodSchema = z.enum(["run_rate", "average", "prior_year"]);
 const BudgetBasisSchema = z.enum(["gross", "employer_cost", "net"]);
+/**
+ * How the annual figure is spread across the year (review PR 8.3). The first
+ * two are derived on read; `custom` is the only one that stores figures.
+ */
+const BudgetPhasingModeSchema = z.enum(["pay_periods", "prior_year", "custom"]);
 // `CategoryEnum` moved to `server/categories.ts`, where it is built from
 // `ALL_CATEGORIES`: step 11b needs the same enum in the periods router, and a
 // second hand-written copy is a second thing to keep in step with the union.
@@ -118,6 +134,40 @@ const EmployeeRowSchema = z.object({
  * worth of ids and nothing else — adding the dates and the gross to it would
  * widen a query whose only consumer is the no-hire-date joiner fallback.
  */
+/**
+ * The budget row from the summary batch (review PR 8.3).
+ *
+ * `phasing` arrives as a json array from the aggregate in the query, so it is
+ * parsed as a shape rather than cast: a `numeric` inside json comes back as a
+ * string, like every other numeric on this driver.
+ */
+const BudgetRowSchema = z.object({
+  amount: Numeric,
+  basis: BudgetBasisSchema,
+  mode: BudgetPhasingModeSchema,
+  phasing: z
+    .array(z.object({ month: IntLike, amount: Numeric }))
+    .nullish()
+    .transform((v) => v ?? []),
+});
+
+/**
+ * `null` when the company has set no budget, which is the usual case: the
+ * engine then computes no budget view and the card says so, rather than
+ * comparing against zero.
+ */
+function budgetFor(rows: unknown[]): {
+  amount: number;
+  basis: z.infer<typeof BudgetBasisSchema>;
+  mode: z.infer<typeof BudgetPhasingModeSchema>;
+  phasing: { month: number; amount: number }[];
+} | null {
+  const parsed = parseRows(BudgetRowSchema, rows, "budget");
+  const row = parsed[0];
+  if (!row) return null;
+  return { amount: row.amount, basis: row.basis, mode: row.mode, phasing: row.phasing };
+}
+
 const RosterRowSchema = z.object({
   id: z.string(),
   employeeExternalId: z.string(),
@@ -201,7 +251,16 @@ function validPeriodsCte(
 // array in a single HTTP request.
 // ---------------------------------------------------------------------------
 
-function yearQueries(ctx: MemberContext, opts: { companyId: string; periodType: string; currency: string; year: number; fiscalStartMonth: number }) {
+function yearQueries(
+  ctx: MemberContext,
+  opts: {
+    companyId: string;
+    periodType: string;
+    currency: string;
+    year: number;
+    fiscalStartMonth: number;
+  },
+) {
   const { companyId, periodType, currency, year, fiscalStartMonth } = opts;
   const cte = validPeriodsCte(companyId, periodType, currency, year, fiscalStartMonth);
 
@@ -286,7 +345,16 @@ function yearQueries(ctx: MemberContext, opts: { companyId: string; periodType: 
   };
 }
 
-function departmentQueries(ctx: MemberContext, opts: { companyId: string; periodType: string; currency: string; year: number; fiscalStartMonth: number }) {
+function departmentQueries(
+  ctx: MemberContext,
+  opts: {
+    companyId: string;
+    periodType: string;
+    currency: string;
+    year: number;
+    fiscalStartMonth: number;
+  },
+) {
   const { companyId, periodType, currency, year, fiscalStartMonth } = opts;
   const cte = validPeriodsCte(companyId, periodType, currency, year, fiscalStartMonth);
 
@@ -404,17 +472,19 @@ function assembleDepartments(
     componentsByDepartment.set(t.department, map);
   }
 
-  return [...new Set([...componentsByDepartment.keys(), ...headcountsByDepartment.keys()])].map((department) => {
-    const componentMap = componentsByDepartment.get(department) ?? new Map<string, number>();
-    const deptHeadcounts = headcountsByDepartment.get(department) ?? new Map<string, number>();
-    return {
-      department,
-      components: [...componentMap.entries()].map(([key, total]) => ({ key, total })),
-      headcounts: periodEnds.map((end) => deptHeadcounts.get(end) ?? 0),
-      gross: grossByDepartment.get(department) ?? 0,
-      net: netByDepartment.get(department) ?? 0,
-    };
-  });
+  return [...new Set([...componentsByDepartment.keys(), ...headcountsByDepartment.keys()])].map(
+    (department) => {
+      const componentMap = componentsByDepartment.get(department) ?? new Map<string, number>();
+      const deptHeadcounts = headcountsByDepartment.get(department) ?? new Map<string, number>();
+      return {
+        department,
+        components: [...componentMap.entries()].map(([key, total]) => ({ key, total })),
+        headcounts: periodEnds.map((end) => deptHeadcounts.get(end) ?? 0),
+        gross: grossByDepartment.get(department) ?? 0,
+        net: netByDepartment.get(department) ?? 0,
+      };
+    },
+  );
 }
 
 interface SummaryContext {
@@ -444,7 +514,13 @@ const SUMMARY_TTL_MS = 30_000;
 const summaryMemo = new Map<string, { at: number; value: SummaryContext }>();
 
 function memoKey(companyId: string, input: SummaryInput): string {
-  return [companyId, input.year, input.periodType ?? "", input.currency ?? "", input.forecastMethod ?? ""].join("|");
+  return [
+    companyId,
+    input.year,
+    input.periodType ?? "",
+    input.currency ?? "",
+    input.forecastMethod ?? "",
+  ].join("|");
 }
 
 /**
@@ -483,7 +559,8 @@ export async function writeFiscalStartMonth(
   companyId: string,
   month: number,
 ): Promise<{ month: number }> {
-  await db.update(companies)
+  await db
+    .update(companies)
     .set({
       settings: mergeCompanySettings({ fiscalStartMonth: month }),
       updatedAt: new Date(),
@@ -495,7 +572,10 @@ export async function writeFiscalStartMonth(
   return { month };
 }
 
-async function loadSummaryContext(ctx: MemberContext, input: SummaryInput): Promise<SummaryContext> {
+async function loadSummaryContext(
+  ctx: MemberContext,
+  input: SummaryInput,
+): Promise<SummaryContext> {
   const key = memoKey(ctx.companyId, input);
   const hit = summaryMemo.get(key);
   if (hit && Date.now() - hit.at < SUMMARY_TTL_MS) return hit.value;
@@ -511,7 +591,10 @@ async function loadSummaryContext(ctx: MemberContext, input: SummaryInput): Prom
   return value;
 }
 
-async function buildSummaryContext(ctx: MemberContext, input: SummaryInput): Promise<SummaryContext> {
+async function buildSummaryContext(
+  ctx: MemberContext,
+  input: SummaryInput,
+): Promise<SummaryContext> {
   const { companyId } = ctx;
 
   // ---- round trip 1: what are we looking at? ----
@@ -536,10 +619,19 @@ async function buildSummaryContext(ctx: MemberContext, input: SummaryInput): Pro
         AND period_end >= ${`${input.year}-01-01`}::date
         AND period_end < ${`${input.year + 2}-01-01`}::date
     `),
-    ctx.db.select({ name: companies.name, currencyCode: companies.currencyCode, settings: companies.settings })
+    ctx.db
+      .select({
+        name: companies.name,
+        currencyCode: companies.currencyCode,
+        settings: companies.settings,
+      })
       .from(companies)
       .where(eq(companies.id, companyId)),
-    ctx.db.select({ componentKey: componentCategories.componentKey, category: componentCategories.category })
+    ctx.db
+      .select({
+        componentKey: componentCategories.componentKey,
+        category: componentCategories.category,
+      })
       .from(componentCategories)
       .where(eq(componentCategories.companyId, companyId)),
   ]);
@@ -573,16 +665,34 @@ async function buildSummaryContext(ctx: MemberContext, input: SummaryInput): Pro
     input.currency ??
     (companyCurrency && allCurrencies.includes(companyCurrency)
       ? companyCurrency
-      : allCurrencies[0] ?? companyCurrency ?? "USD");
+      : (allCurrencies[0] ?? companyCurrency ?? "USD"));
 
   const savedCategories: Record<string, Category> = {};
   for (const s of savedRows) savedCategories[s.componentKey] = s.category as Category;
 
   // ---- round trip 2: everything else, in one batch ----
-  const current = yearQueries(ctx, { companyId, periodType, currency, year: input.year, fiscalStartMonth });
-  const departments = departmentQueries(ctx, { companyId, periodType, currency, year: input.year, fiscalStartMonth });
+  const current = yearQueries(ctx, {
+    companyId,
+    periodType,
+    currency,
+    year: input.year,
+    fiscalStartMonth,
+  });
+  const departments = departmentQueries(ctx, {
+    companyId,
+    periodType,
+    currency,
+    year: input.year,
+    fiscalStartMonth,
+  });
   const prevOpts = { companyId, periodType, currency, year: input.year - 1, fiscalStartMonth };
-  const prevCte = validPeriodsCte(prevOpts.companyId, prevOpts.periodType, prevOpts.currency, prevOpts.year, fiscalStartMonth);
+  const prevCte = validPeriodsCte(
+    prevOpts.companyId,
+    prevOpts.periodType,
+    prevOpts.currency,
+    prevOpts.year,
+    fiscalStartMonth,
+  );
 
   const [
     periodRes,
@@ -595,6 +705,7 @@ async function buildSummaryContext(ctx: MemberContext, input: SummaryInput): Pro
     prevHeadcountRes,
     prevComponentRes,
     prevLastEmployeeRes,
+    budgetRes,
   ] = await ctx.db.batch([
     current.periods,
     current.headcount,
@@ -644,6 +755,33 @@ async function buildSummaryContext(ctx: MemberContext, input: SummaryInput): Pro
       FROM last_period lp
       JOIN snaps r ON r.payroll_period_id = lp.id
     `),
+    /**
+     * The budget and its phasing, in the batch that is already going
+     * (review PR 8.3), so the to-date position costs no round trip. Two
+     * tables in one statement rather than two queries: `annual.getSummary`
+     * is asserted at exactly two batched requests and a new one would fail
+     * that test rather than quietly cost a request.
+     *
+     * Aliased and parsed like every other raw query here — Postgres returns
+     * the column name as written, so `row.camelCase` off a snake_case
+     * column is `undefined` with nothing to catch it.
+     */
+    ctx.db.execute(sql`
+      SELECT b.amount       AS "amount",
+             b.basis        AS "basis",
+             b.phasing_mode AS "mode",
+             COALESCE(
+               (SELECT json_agg(json_build_object('month', ph.month, 'amount', ph.amount)
+                                ORDER BY ph.month)
+                  FROM annual_budget_phasing ph
+                 WHERE ph.budget_id = b.id),
+               '[]'::json
+             )             AS "phasing"
+      FROM annual_budgets b
+      WHERE b.company_id = ${companyId}
+        AND b.year = ${input.year}
+        AND b.currency = ${currency}
+    `),
   ]);
 
   const periods = assemblePeriods(
@@ -682,6 +820,7 @@ async function buildSummaryContext(ctx: MemberContext, input: SummaryInput): Pro
     savedCategories,
     departments: departmentInputs,
     fiscalStartMonth,
+    budget: budgetFor(budgetRes.rows),
   });
 
   return {
@@ -708,7 +847,10 @@ const METHOD_LABELS: Record<ForecastMethod, string> = {
  * was an unsorted slice of an object's keys, so which categories reached the
  * model depended on insertion order.
  */
-export function buildInsightPayload(summary: AnnualSummary, companyName?: string): AnnualInsightPayload {
+export function buildInsightPayload(
+  summary: AnnualSummary,
+  companyName?: string,
+): AnnualInsightPayload {
   const round = (v: number) => Math.round(v * 100) / 100;
   const byCategory = summary.categories.byCategory;
 
@@ -734,7 +876,10 @@ export function buildInsightPayload(summary: AnnualSummary, companyName?: string
       grossToDate: round(summary.bridge.actual.gross),
       netToDate: round(summary.bridge.actual.net),
       employerCostToDate: round(summary.bridge.actual.totalEmploymentCost),
-      headcountLatest: summary.periods.length > 0 ? round(summary.periods[summary.periods.length - 1]!.headcount ?? 0) : 0,
+      headcountLatest:
+        summary.periods.length > 0
+          ? round(summary.periods[summary.periods.length - 1]!.headcount ?? 0)
+          : 0,
       headcountAvgYtd: round(summary.avgHeadcountYtd),
     },
     forecast: {
@@ -829,12 +974,14 @@ export const annualRouter = router({
   // the annual page is a server component that queries the years itself.
 
   getSummary: memberProcedure
-    .input(z.object({
-      year: z.number().int().min(2000).max(2100),
-      periodType: PeriodTypeSchema.optional(),
-      currency: z.string().length(3).optional(),
-      forecastMethod: ForecastMethodSchema.optional(),
-    }))
+    .input(
+      z.object({
+        year: z.number().int().min(2000).max(2100),
+        periodType: PeriodTypeSchema.optional(),
+        currency: z.string().length(3).optional(),
+        forecastMethod: ForecastMethodSchema.optional(),
+      }),
+    )
     .query(async ({ ctx, input }) => {
       const { summary } = await loadSummaryContext(ctx, input);
       return summary;
@@ -847,11 +994,15 @@ export const annualRouter = router({
    * currencies saw inflated totals (38,000 where 28,000 was correct).
    */
   listComponentCategories: memberProcedure
-    .input(z.object({
-      year: z.number().int().min(2000).max(2100).optional(),
-      currency: z.string().length(3).optional(),
-      periodType: PeriodTypeSchema.optional(),
-    }).optional())
+    .input(
+      z
+        .object({
+          year: z.number().int().min(2000).max(2100).optional(),
+          currency: z.string().length(3).optional(),
+          periodType: PeriodTypeSchema.optional(),
+        })
+        .optional(),
+    )
     .query(async ({ ctx, input }) => {
       const { companyId } = ctx;
 
@@ -861,7 +1012,8 @@ export const annualRouter = router({
         WHERE company_id = ${companyId} AND status = 'ready'
       `);
       const latestYear =
-        parseRows(z.object({ year: IntLike.nullable() }), yearRes.rows, "latest year")[0]?.year ?? null;
+        parseRows(z.object({ year: IntLike.nullable() }), yearRes.rows, "latest year")[0]?.year ??
+        null;
 
       const year = input?.year ?? latestYear;
       if (year === null) {
@@ -878,7 +1030,10 @@ export const annualRouter = router({
             AND period_end >= ${`${year}-01-01`}::date
             AND period_end < ${`${year + 2}-01-01`}::date
         `),
-        ctx.db.select().from(componentCategories).where(eq(componentCategories.companyId, companyId)),
+        ctx.db
+          .select()
+          .from(componentCategories)
+          .where(eq(componentCategories.companyId, companyId)),
         // `currencyCode` rides along in the same batch, for the fiscal default
         // below: it costs no round trip and the alternative is a second query.
         ctx.db
@@ -893,7 +1048,8 @@ export const annualRouter = router({
       const setups = parseRows(SetupRowSchema, setupRes.rows, "setup").filter(
         (r) => fiscalYearOf(r.periodEnd, fiscalStartMonth) === year,
       );
-      const periodType = input?.periodType ?? (setups[0]?.periodType as PeriodType | undefined) ?? "monthly";
+      const periodType =
+        input?.periodType ?? (setups[0]?.periodType as PeriodType | undefined) ?? "monthly";
       const currency = input?.currency?.toUpperCase() ?? setups[0]?.currencyCode ?? "USD";
 
       const cte = validPeriodsCte(companyId, periodType, currency, year, fiscalStartMonth);
@@ -915,11 +1071,15 @@ export const annualRouter = router({
       ]);
 
       const saved = new Map(savedRows.map((s) => [s.componentKey, s]));
-      const keys = parseRows(z.object({ key: z.string() }), keysRes.rows, "component key").map((r) => r.key);
+      const keys = parseRows(z.object({ key: z.string() }), keysRes.rows, "component key").map(
+        (r) => r.key,
+      );
       const amounts = new Map(
-        parseRows(z.object({ key: z.string(), total: Numeric }), amountRes.rows, "component amount").map(
-          (r) => [r.key, r.total] as const,
-        ),
+        parseRows(
+          z.object({ key: z.string(), total: Numeric }),
+          amountRes.rows,
+          "component amount",
+        ).map((r) => [r.key, r.total] as const),
       );
 
       return {
@@ -952,29 +1112,40 @@ export const annualRouter = router({
    * components sent 20 sequential requests.
    */
   setComponentCategories: editorProcedure
-    .input(z.object({
-      entries: z.array(z.object({
-        componentKey: z.string().min(1).max(200),
-        category: CategoryEnum,
-      })).min(1).max(500),
-    }))
+    .input(
+      z.object({
+        entries: z
+          .array(
+            z.object({
+              componentKey: z.string().min(1).max(200),
+              category: CategoryEnum,
+            }),
+          )
+          .min(1)
+          .max(500),
+      }),
+    )
     .mutation(async ({ ctx, input }) => {
       const { companyId } = ctx;
 
-      const existing = await ctx.db.select()
+      const existing = await ctx.db
+        .select()
         .from(componentCategories)
         .where(eq(componentCategories.companyId, companyId));
       const before = new Map(existing.map((e) => [e.componentKey, e.category]));
 
       const now = new Date();
-      await ctx.db.insert(componentCategories)
-        .values(input.entries.map((e) => ({
-          companyId,
-          componentKey: e.componentKey,
-          category: e.category,
-          updatedBy: ctx.currentUser.id,
-          updatedAt: now,
-        })))
+      await ctx.db
+        .insert(componentCategories)
+        .values(
+          input.entries.map((e) => ({
+            companyId,
+            componentKey: e.componentKey,
+            category: e.category,
+            updatedBy: ctx.currentUser.id,
+            updatedAt: now,
+          })),
+        )
         .onConflictDoUpdate({
           target: [componentCategories.companyId, componentCategories.componentKey],
           set: {
@@ -1005,11 +1176,14 @@ export const annualRouter = router({
   resetComponentCategory: editorProcedure
     .input(z.object({ componentKey: z.string().min(1).max(200) }))
     .mutation(async ({ ctx, input }) => {
-      const [removed] = await ctx.db.delete(componentCategories)
-        .where(and(
-          eq(componentCategories.companyId, ctx.companyId),
-          eq(componentCategories.componentKey, input.componentKey),
-        ))
+      const [removed] = await ctx.db
+        .delete(componentCategories)
+        .where(
+          and(
+            eq(componentCategories.companyId, ctx.companyId),
+            eq(componentCategories.componentKey, input.componentKey),
+          ),
+        )
         .returning();
 
       if (removed) {
@@ -1028,10 +1202,12 @@ export const annualRouter = router({
     }),
 
   getBudget: memberProcedure
-    .input(z.object({
-      year: z.number().int().min(2000).max(2100),
-      currency: CurrencyCodeSchema,
-    }))
+    .input(
+      z.object({
+        year: z.number().int().min(2000).max(2100),
+        currency: CurrencyCodeSchema,
+      }),
+    )
     .query(async ({ ctx, input }) => {
       const row = await ctx.db.query.annualBudgets.findFirst({
         where: and(
@@ -1040,15 +1216,23 @@ export const annualRouter = router({
           eq(annualBudgets.currency, input.currency),
         ),
       });
-      if (!row) return { amount: null, basis: "gross" as const, phasing: [] };
+      if (!row)
+        return {
+          amount: null,
+          basis: "gross" as const,
+          mode: "pay_periods" as const,
+          phasing: [],
+        };
 
-      const phasing = await ctx.db.select()
+      const phasing = await ctx.db
+        .select()
         .from(annualBudgetPhasing)
         .where(eq(annualBudgetPhasing.budgetId, row.id));
 
       return {
         amount: Number(row.amount),
         basis: row.basis as z.infer<typeof BudgetBasisSchema>,
+        mode: row.phasingMode as z.infer<typeof BudgetPhasingModeSchema>,
         phasing: phasing
           .map((p) => ({ month: p.month, amount: Number(p.amount) }))
           .sort((a, b) => a.month - b.month),
@@ -1061,17 +1245,25 @@ export const annualRouter = router({
    * a basis plus optional monthly phasing.
    */
   setBudget: editorProcedure
-    .input(z.object({
-      year: z.number().int().min(2000).max(2100),
-      currency: CurrencyCodeSchema,
-      // 1e18 stays inside numeric(20,2); an LBP annual payroll is ~1.2e12.
-      amount: z.number().finite().min(0).max(1e18).nullable(),
-      basis: BudgetBasisSchema.default("gross"),
-      phasing: z.array(z.object({
-        month: z.number().int().min(1).max(12),
-        amount: z.number().finite().min(0).max(1e18),
-      })).max(12).optional(),
-    }))
+    .input(
+      z.object({
+        year: z.number().int().min(2000).max(2100),
+        currency: CurrencyCodeSchema,
+        // 1e18 stays inside numeric(20,2); an LBP annual payroll is ~1.2e12.
+        amount: z.number().finite().min(0).max(1e18).nullable(),
+        basis: BudgetBasisSchema.default("gross"),
+        mode: BudgetPhasingModeSchema.default("pay_periods"),
+        phasing: z
+          .array(
+            z.object({
+              month: z.number().int().min(1).max(12),
+              amount: z.number().finite().min(0).max(1e18),
+            }),
+          )
+          .max(12)
+          .optional(),
+      }),
+    )
     .mutation(async ({ ctx, input }) => {
       const { companyId } = ctx;
       const where = and(
@@ -1092,15 +1284,37 @@ export const annualRouter = router({
             newValue: null,
           });
         }
-        return { amount: null, basis: input.basis, phasing: [] };
+        /**
+         * The memo keys on the procedure's inputs, not on the budget, so a
+         * budget change is invisible to `getSummary` for up to thirty
+         * seconds unless it is dropped — the same reason
+         * `writeFiscalStartMonth` clears it. Since review PR 8.3 the summary
+         * carries the budget's own to-date position, so a stale entry now
+         * shows a figure the company has just changed.
+         */
+        summaryMemo.clear();
+        return { amount: null, basis: input.basis, mode: input.mode, phasing: [] };
       }
 
       const amount = input.amount.toFixed(2);
-      const [saved] = await ctx.db.insert(annualBudgets)
-        .values({ companyId, year: input.year, currency: input.currency, amount, basis: input.basis })
+      const [saved] = await ctx.db
+        .insert(annualBudgets)
+        .values({
+          companyId,
+          year: input.year,
+          currency: input.currency,
+          amount,
+          basis: input.basis,
+          phasingMode: input.mode,
+        })
         .onConflictDoUpdate({
           target: [annualBudgets.companyId, annualBudgets.year, annualBudgets.currency],
-          set: { amount, basis: input.basis, updatedAt: new Date() },
+          set: {
+            amount,
+            basis: input.basis,
+            phasingMode: input.mode,
+            updatedAt: new Date(),
+          },
         })
         .returning();
       if (!saved) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR" });
@@ -1125,7 +1339,15 @@ export const annualRouter = router({
         newValue: { amount: input.amount, basis: input.basis },
       });
 
-      return { amount: input.amount, basis: input.basis, phasing: input.phasing ?? [] };
+      // As above: the summary now carries the budget, so the memo must go.
+      summaryMemo.clear();
+
+      return {
+        amount: input.amount,
+        basis: input.basis,
+        mode: input.mode,
+        phasing: input.phasing ?? [],
+      };
     }),
 
   /**
@@ -1138,12 +1360,14 @@ export const annualRouter = router({
    */
   /** Step 42: the workbook, built from the same summary the page renders. */
   exportWorkbook: memberProcedure
-    .input(z.object({
-      year: z.number().int().min(2000).max(2100),
-      periodType: PeriodTypeSchema.optional(),
-      currency: z.string().length(3).optional(),
-      forecastMethod: ForecastMethodSchema.optional(),
-    }))
+    .input(
+      z.object({
+        year: z.number().int().min(2000).max(2100),
+        periodType: PeriodTypeSchema.optional(),
+        currency: z.string().length(3).optional(),
+        forecastMethod: ForecastMethodSchema.optional(),
+      }),
+    )
     .query(async ({ ctx, input }) => {
       const { summary, companyName } = await loadSummaryContext(ctx, input);
       const base64 = buildAnnualWorkbook(summary, {
@@ -1166,13 +1390,15 @@ export const annualRouter = router({
    * just filtered. Employee-level rows are a separate, admin-only procedure.
    */
   drillDown: memberProcedure
-    .input(z.object({
-      year: z.number().int().min(2000).max(2100),
-      periodType: PeriodTypeSchema.optional(),
-      currency: z.string().length(3).optional(),
-      forecastMethod: ForecastMethodSchema.optional(),
-      department: z.string().max(200).optional(),
-    }))
+    .input(
+      z.object({
+        year: z.number().int().min(2000).max(2100),
+        periodType: PeriodTypeSchema.optional(),
+        currency: z.string().length(3).optional(),
+        forecastMethod: ForecastMethodSchema.optional(),
+        department: z.string().max(200).optional(),
+      }),
+    )
     .query(async ({ ctx, input }) => {
       const { summary } = await loadSummaryContext(ctx, input);
 
@@ -1212,13 +1438,15 @@ export const annualRouter = router({
    * drill-down showing a subset of it.
    */
   drillDownEmployees: payDetailProcedure
-    .input(z.object({
-      year: z.number().int().min(2000).max(2100),
-      periodType: PeriodTypeSchema,
-      currency: CurrencyCodeSchema,
-      department: z.string().max(200).optional(),
-      limit: z.number().int().min(1).max(500).default(100),
-    }))
+    .input(
+      z.object({
+        year: z.number().int().min(2000).max(2100),
+        periodType: PeriodTypeSchema,
+        currency: CurrencyCodeSchema,
+        department: z.string().max(200).optional(),
+        limit: z.number().int().min(1).max(500).default(100),
+      }),
+    )
     .query(async ({ ctx, input }) => {
       /**
        * **The fiscal start month, which this query used to omit** (PR 6.5).
@@ -1311,10 +1539,12 @@ export const annualRouter = router({
    * moves money between buckets has to be attributable after the fact.
    */
   auditTrail: memberProcedure
-    .input(z.object({
-      limit: z.number().int().min(1).max(200).default(50),
-      entity: z.enum(["component_category", "annual_budget"]).optional(),
-    }))
+    .input(
+      z.object({
+        limit: z.number().int().min(1).max(200).default(50),
+        entity: z.enum(["component_category", "annual_budget"]).optional(),
+      }),
+    )
     .query(async ({ ctx, input }) => {
       const res = await ctx.db.execute(sql`
         SELECT a.id,
@@ -1381,7 +1611,8 @@ export const annualRouter = router({
   setAiEnabled: editorProcedure
     .input(z.object({ enabled: z.boolean() }))
     .mutation(async ({ ctx, input }) => {
-      await ctx.db.update(companies)
+      await ctx.db
+        .update(companies)
         .set({
           settings: mergeCompanySettings({ aiEnabled: input.enabled }),
           updatedAt: new Date(),
@@ -1391,12 +1622,14 @@ export const annualRouter = router({
     }),
 
   getInsights: memberProcedure
-    .input(z.object({
-      year: z.number().int().min(2000).max(2100),
-      periodType: PeriodTypeSchema.optional(),
-      currency: z.string().length(3).optional(),
-      forecastMethod: ForecastMethodSchema.optional(),
-    }))
+    .input(
+      z.object({
+        year: z.number().int().min(2000).max(2100),
+        periodType: PeriodTypeSchema.optional(),
+        currency: z.string().length(3).optional(),
+        forecastMethod: ForecastMethodSchema.optional(),
+      }),
+    )
     .query(async ({ ctx, input }) => {
       const { summary, companyName } = await loadSummaryContext(ctx, input);
       const aiEnabled = await isAiEnabledForCompany(ctx);
@@ -1446,12 +1679,14 @@ export const annualRouter = router({
    * hour as though it were an answer (finding A2).
    */
   generateInsights: editorProcedure
-    .input(z.object({
-      year: z.number().int().min(2000).max(2100),
-      periodType: PeriodTypeSchema.optional(),
-      currency: z.string().length(3).optional(),
-      forecastMethod: ForecastMethodSchema.optional(),
-    }))
+    .input(
+      z.object({
+        year: z.number().int().min(2000).max(2100),
+        periodType: PeriodTypeSchema.optional(),
+        currency: z.string().length(3).optional(),
+        forecastMethod: ForecastMethodSchema.optional(),
+      }),
+    )
     .mutation(async ({ ctx, input }) => {
       // The company-level switch is checked server-side, not only hidden in the
       // UI (step 41).
@@ -1484,7 +1719,8 @@ export const annualRouter = router({
 
       // Only a real model answer is cached under a model name. A rule-based
       // fallback is cached as such, so the UI can label it honestly.
-      await ctx.db.insert(annualInsightCaches)
+      await ctx.db
+        .insert(annualInsightCaches)
         .values({
           companyId: ctx.companyId,
           year: input.year,
@@ -1496,7 +1732,11 @@ export const annualRouter = router({
           promptVersion: PROMPT_VERSION,
         })
         .onConflictDoUpdate({
-          target: [annualInsightCaches.companyId, annualInsightCaches.forecastMethod, annualInsightCaches.dataHash],
+          target: [
+            annualInsightCaches.companyId,
+            annualInsightCaches.forecastMethod,
+            annualInsightCaches.dataHash,
+          ],
           set: {
             bullets,
             model: source === "ai" ? DEFAULT_MODEL : "",
