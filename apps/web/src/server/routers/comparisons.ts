@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { TRPCError } from "@trpc/server";
-import { eq, and, desc, inArray, sql } from "drizzle-orm";
+import { eq, and, desc, inArray, lt, sql } from "drizzle-orm";
 import {
   comparisonRuns,
   comparisonResults,
@@ -171,6 +171,24 @@ export const comparisonsRouter = router({
       );
       const categoryOf = (key: string): Category => saved.get(key) ?? classifyComponent(key);
 
+      /**
+       * The six uploaded periods before this pair, for the variable-pay
+       * history. `checkNetChange` uses it only to escalate: a commission
+       * more than twice the largest an employee had before stays a warning
+       * rather than becoming a note. Six is the window the review names.
+       */
+      const priorPeriods = await ctx.db
+        .select({ id: payrollPeriods.id })
+        .from(payrollPeriods)
+        .where(
+          and(
+            eq(payrollPeriods.companyId, ctx.companyId),
+            lt(payrollPeriods.periodEnd, previousPeriod.periodEnd),
+          ),
+        )
+        .orderBy(desc(payrollPeriods.periodEnd))
+        .limit(6);
+
       const [currentSnapshots, previousSnapshots] = await Promise.all([
         ctx.db
           .select()
@@ -209,6 +227,55 @@ export const comparisonsRouter = router({
         .returning();
 
       try {
+        /**
+         * Each employee's `bonus_commission` total per earlier period, newest
+         * first. Empty when there is no history — the first few comparisons of
+         * a year — and that is the quiet direction by design.
+         */
+        const variablePayHistory: Record<string, number[]> = {};
+        if (priorPeriods.length > 0) {
+          const priorRows = await ctx.db
+            .select({
+              payrollPeriodId: employeeSnapshots.payrollPeriodId,
+              employeeExternalId: employeeSnapshots.employeeExternalId,
+              components: employeeSnapshots.components,
+            })
+            .from(employeeSnapshots)
+            .where(
+              inArray(
+                employeeSnapshots.payrollPeriodId,
+                priorPeriods.map((r) => r.id),
+              ),
+            );
+
+          /** Period order, so 'newest first' means what it says. */
+          const rank = new Map(priorPeriods.map((r, i) => [r.id, i]));
+          const perPeriod = new Map<string, Map<number, number>>();
+
+          for (const row of priorRows) {
+            const components = (row.components ?? {}) as Record<string, unknown>;
+            let variable = 0;
+            for (const [key, value] of Object.entries(components)) {
+              const amount = Number(value);
+              if (!Number.isFinite(amount)) continue;
+              if (categoryOf(key) === "bonus_commission") variable += amount;
+            }
+            if (variable === 0) continue;
+
+            const slot = rank.get(row.payrollPeriodId);
+            if (slot === undefined) continue;
+            const byPeriod = perPeriod.get(row.employeeExternalId) ?? new Map<number, number>();
+            byPeriod.set(slot, (byPeriod.get(slot) ?? 0) + variable);
+            perPeriod.set(row.employeeExternalId, byPeriod);
+          }
+
+          for (const [externalId, byPeriod] of perPeriod) {
+            variablePayHistory[externalId] = [...byPeriod.entries()]
+              .sort((a, b) => a[0] - b[0])
+              .map(([, total]) => total);
+          }
+        }
+
         const { results, summary } = runComparison(
           toEmployeeRecord(currentSnapshots),
           toEmployeeRecord(previousSnapshots),
@@ -231,6 +298,7 @@ export const comparisonsRouter = router({
             // The company's saved answers reach the detector and the
             // aggregator, so base pay is what this company says it is.
             categoryOf,
+            variablePayHistory,
           },
         );
 

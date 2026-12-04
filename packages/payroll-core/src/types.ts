@@ -158,6 +158,23 @@ export interface AggregatedSummary {
     category: Category;
   }>;
   /**
+   * **One note for a thing that happened to everybody**, instead of one
+   * warning each.
+   *
+   * An annual bonus, a pay rise, an enterprise-agreement increase: when the
+   * same component moves the same way for more than half the people compared,
+   * that is one event. The US year paid a bonus to 43 of 43 in March 2025 and
+   * 44 of 44 in March 2026, and each produced a warning per person.
+   */
+  companyNotes: Array<{
+    component: string;
+    direction: "up" | "down";
+    /** How many of the compared employees moved that way. */
+    employeeCount: number;
+    comparedCount: number;
+    totalChange: number;
+  }>;
+  /**
    * Hours, days and anything else `other_quantity` or `absence_days`.
    *
    * Its own list because these are **not money**: they went into the component

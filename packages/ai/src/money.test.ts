@@ -48,6 +48,7 @@ function makeSummary(overrides: Partial<AggregatedSummary> = {}): AggregatedSumm
       { component: "base_salary", totalChange: 12000, employeeCount: 40, category: "base_salary" },
     ],
     quantityBreakdown: [],
+    companyNotes: [],
     departmentBreakdown: [],
     topMovers: [],
     anomalies: [],

@@ -79,6 +79,27 @@ const checks = new Map<string, CheckResult>();
 /** The period ids, in month order, for the comparisons. */
 const periodIds: string[] = [];
 
+/** Filled by the comparison test below, read by the PR 7.1 assertions. */
+const auRuns: Awaited<ReturnType<ReturnType<typeof comparisonsCaller>["run"]>>[] = [];
+const auFlags: {
+  pair: number;
+  employeeId: string;
+  type: string;
+  severity: string;
+  description: string;
+}[] = [];
+
+/** The same three, for the US year. */
+const usPeriodIds: string[] = [];
+const usFlags: {
+  pair: number;
+  employeeId: string;
+  type: string;
+  severity: string;
+  description: string;
+}[] = [];
+let usSummaries: Awaited<ReturnType<ReturnType<typeof comparisonsCaller>["run"]>>[] = [];
+
 const AU_USER = "clerk_review_au";
 
 function periodsCaller(clerkUserId: string = AU_USER) {
@@ -380,6 +401,21 @@ describe("every consecutive pair compares", () => {
         currentPeriodId: periodIds[i]!,
       });
       expect(run, `pair ${i} did not produce a run`).toBeTruthy();
+
+      // Kept for the PR 7.1 assertions below. `i` is the index of the
+      // current period, so pair 7 is January to February 2027.
+      auRuns.push(run);
+      for (const r of run.results) {
+        for (const f of r.anomalyFlags ?? []) {
+          auFlags.push({
+            pair: i,
+            employeeId: r.employeeExternalId,
+            type: f.type,
+            severity: f.severity,
+            description: f.description,
+          });
+        }
+      }
     }
   });
 });
@@ -552,10 +588,7 @@ describe("the first US register, with no category answers", () => {
  * instead.
  */
 describe("the US year, all 48 registers", () => {
-  const usPeriodIds: string[] = [];
-  /** Every flag from every consecutive pair, with the pair it came from. */
-  const usFlags: { pair: number; employeeId: string; type: string; description: string }[] = [];
-  let usSummaries: Awaited<ReturnType<ReturnType<typeof comparisonsCaller>["run"]>>[] = [];
+  // Declared at module scope, beside the AU stores.
 
   beforeAll(async () => {
     for (const file of US_FILES) {
@@ -592,6 +625,7 @@ describe("the US year, all 48 registers", () => {
             pair: i,
             employeeId: r.employeeExternalId,
             type: f.type,
+            severity: f.severity,
             description: f.description,
           });
         }
@@ -1329,5 +1363,81 @@ describe("PR 3.3: the comparison honours an answer only the company could give",
    */
   it("reports the base movement, because the company said it is base pay", () => {
     expect(flagTypes).toContain("base_rate_change");
+  });
+});
+
+function usSummariesWithNote(component: string) {
+  return usSummaries
+    .flatMap((r) => r.summary.companyNotes)
+    .filter((n) => n.component === component);
+}
+
+/**
+ * **PR 7.1 — variable pay is not an anomaly every period.**
+ *
+ * The US sales team is paid commission monthly on a fortnightly payroll, so
+ * their net swings every other period by design. The review measured **345**
+ * `net_change_beyond_tolerance` warnings across the 47 comparisons, of which
+ * 320 were at least 80% explained by bonus and commission. A payroll manager
+ * stops reading a list that fires every fortnight.
+ */
+describe("PR 7.1: a movement explained by variable pay is a note, not a warning", () => {
+  const usNet = () => usFlags.filter((f) => f.type === "net_change_beyond_tolerance");
+
+  it("cuts the US net-change warnings from 345 to no more than 25", () => {
+    const warnings = usNet().filter((f) => f.severity === "warning");
+    expect(warnings.length).toBeLessThanOrEqual(25);
+  });
+
+  /**
+   * They are not deleted. A reader who wants the whole picture still has
+   * every movement; what changed is which ones demand attention.
+   */
+  it("keeps them as info notes rather than dropping them", () => {
+    expect(usNet().filter((f) => f.severity === "info").length).toBeGreaterThan(200);
+  });
+
+  it("says why, naming the component that moved", () => {
+    const note = usNet().find((f) => f.severity === "info");
+    expect(note?.description).toMatch(/Variable pay moves between periods|company-wide change/);
+  });
+
+  /**
+   * The annual bonus: paid to everybody, so it is one event. It is also
+   * larger than any commission in the six periods before it, which is why
+   * the spike guard escalated it back to a warning for all 43 and why the
+   * company-level roll-up is what finally quiets it.
+   */
+  it("raises one company-level note for the annual bonus, not one per person", () => {
+    const bonusRuns = usSummariesWithNote("Bonus");
+    expect(bonusRuns.length).toBeGreaterThanOrEqual(2);
+
+    for (const note of bonusRuns) {
+      expect(note.employeeCount).toBeGreaterThan(note.comparedCount / 2);
+    }
+  });
+});
+
+/**
+ * **The AU year must not go quiet.** Two of the planted mistakes are net
+ * movements, and neither is variable pay — they must still be warnings.
+ */
+describe("PR 7.1: the real Australian problems are still warnings", () => {
+  /** Mistake 5: a month's salary paid twice, January to February 2027. */
+  it("still warns about the doubled salary", () => {
+    const his = auFlags.filter((f) => f.employeeId === "QH-1004" && f.pair === 7);
+    expect(his.some((f) => f.severity === "warning" || f.severity === "critical")).toBe(true);
+  });
+
+  /** Tyler Whitcombe returning from unpaid workers' compensation. */
+  it("still warns about the return from leave", () => {
+    const his = auFlags.filter((f) => f.employeeId === "QH-1030" && f.pair === 10);
+    expect(his.some((f) => f.severity === "warning" || f.severity === "critical")).toBe(true);
+  });
+
+  /** Nothing in the AU year is variable pay, so nothing is rolled up to info. */
+  it("does not silence a movement that no bonus explains", () => {
+    const auNet = auFlags.filter((f) => f.type === "net_change_beyond_tolerance");
+    expect(auNet.filter((f) => f.severity === "warning").length).toBeGreaterThan(0);
   });
 });
