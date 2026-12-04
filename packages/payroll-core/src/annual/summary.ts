@@ -17,7 +17,14 @@ import {
 } from "./types";
 import { classifyComponent, ambiguityFor } from "./classify";
 import { buildCategoryTotals, sumCategories } from "./categoryTotals";
-import { buildForecast, type HeldHeadcount, type OneOffsExcluded } from "./forecast";
+import {
+  buildForecast,
+  periodToPeriodVariation,
+  VARIABLE,
+  VOLATILE_MIN_VARIATION,
+  type HeldHeadcount,
+  type OneOffsExcluded,
+} from "./forecast";
 import { computeHeadcountFlows, type HeadcountFlows } from "./headcount";
 import { computeYoY, type YoYResult } from "./yoy";
 import { countSupersededUploads, dedupePeriods, generateExpectedPeriods } from "./periods";
@@ -164,6 +171,21 @@ export interface AnnualSummary {
    * left for the reader to notice.
    */
   oneOffsExcluded: OneOffsExcluded;
+  /**
+   * **The same remaining slots, priced off last year instead** (review PR
+   * 8.1 step 4), for the variable lines that move by more than a quarter of
+   * their own level period to period.
+   *
+   * `null` when there is no prior year to align to, when nothing is that
+   * volatile, or when the user has already chosen `prior_year`. Nothing else
+   * in this summary reads it: it is a second figure to print beside the
+   * first, never a substitution.
+   */
+  forecastAlternative: {
+    method: ForecastMethod;
+    categories: Category[];
+    byCategory: Partial<Record<Category, Money>>;
+  } | null;
   quantities: Partial<Record<"absence_days" | "other_quantity", number>>;
   bridge: { actual: BridgeLine; forecast: BridgeLine; fullYear: BridgeLine };
   forecastPerPeriod: {
@@ -199,6 +221,17 @@ export interface AnnualSummary {
   yoy: YoYResult;
   departments: DepartmentView[];
 }
+
+/**
+ * **Hold back more than 2% of the year's gross and say so** (review PR 8.1).
+ *
+ * A share rather than an amount, because payroll-core has no currency and
+ * because the same 80,090.00 bonus is worth naming on a 3.1m payroll and is
+ * noise on a 300m one. 2% is roughly a quarter of a monthly payroll, which is
+ * the point at which a forecast that excludes it stops matching a reader's
+ * own mental run rate.
+ */
+const ONE_OFFS_MATERIAL_SHARE = 0.02;
 
 function resolveFor(saved?: Record<string, Category>) {
   return (key: string): Category => saved?.[key] ?? classifyComponent(key);
@@ -423,6 +456,75 @@ export function computeSummary(opts: AnnualSummaryOptions): AnnualSummary {
     fiscalStartMonth,
     decimals,
   });
+
+  /**
+   * **A second opinion on the lines that move** (review PR 8.1 step 4).
+   *
+   * A run rate projects a level, and a level is the wrong shape for a line
+   * that swings: AU overtime ramps 7,756.74 → 24,930.86 over five months and
+   * collapses to 1,302.36 in January, so whatever single figure the run rate
+   * carries forward is wrong in every remaining month. Last year's own
+   * seasonality, aligned by slot, is a better-shaped answer — and it is a
+   * figure the company can recognise rather than a method it has to trust.
+   *
+   * Offered, not substituted. The method stays the user's: this is the same
+   * engine run with `prior_year` so the table can print its figure beside the
+   * run rate's for the categories that need it, and nothing in the bridge, the
+   * KPIs or the full year moves. Computed only when there is a prior year to
+   * align to and at least one line volatile enough to be worth the comparison,
+   * so the ordinary case pays nothing for it.
+   */
+  const volatileCategories = forecast.methodsAvailable.includes("prior_year")
+    ? VARIABLE.filter(
+        (cat) =>
+          periodToPeriodVariation(
+            actual.map((p) => buildCategoryTotals(p.components, resolve).byCategory[cat] ?? 0),
+          ) > VOLATILE_MIN_VARIATION,
+      )
+    : [];
+
+  const forecastAlternative =
+    volatileCategories.length > 0 && forecast.method !== "prior_year"
+      ? (() => {
+          const alt = buildForecast({
+            year,
+            periodType,
+            method: "prior_year",
+            actual,
+            remaining: forecastAvailable ? remaining : [],
+            missingPast: estimateMissing && actual.length > 0 ? missing : [],
+            elapsedSlotIndexes: actualSlots.map((s) => s.index),
+            previousYear: previousYearForForecast,
+            resolve,
+            fiscalStartMonth,
+            decimals,
+          });
+          const byCategory: Partial<Record<Category, Money>> = {};
+          for (const cat of volatileCategories) {
+            byCategory[cat] = round((alt.estimated.totals[cat] ?? 0) + (alt.totals[cat] ?? 0));
+          }
+          return { method: "prior_year" as const, categories: volatileCategories, byCategory };
+        })()
+      : null;
+
+  /**
+   * Review PR 8.1: say what the forecast is holding back, when it is enough
+   * of the year to matter.
+   *
+   * Raised here for the same reason as the roster warning below: the
+   * measurement is the forecast's (it decided per key what was a one-off),
+   * the threshold is a product judgement, and warnings are this function's
+   * output. Absolute value, so a large negative adjustment held back is
+   * declared the same way a large payment is.
+   */
+  if (ytdGross > 0 && Math.abs(forecast.oneOffs.total) > ytdGross * ONE_OFFS_MATERIAL_SHARE) {
+    warnings.push(
+      warn.oneOffsMaterial(
+        (Math.abs(forecast.oneOffs.total) / ytdGross) * 100,
+        forecast.oneOffs.byKey.map((o) => o.key),
+      ),
+    );
+  }
 
   /**
    * Step 12a: the forecast holds the latest roster, so say so when the roster
@@ -729,6 +831,7 @@ export function computeSummary(opts: AnnualSummaryOptions): AnnualSummary {
     categoryForecast: categoryForecast,
     categoryFullYear: categoryFullYear,
     oneOffsExcluded: forecast.oneOffs,
+    forecastAlternative,
     quantities: quantityTotals,
     bridge: {
       actual: buildBridge(

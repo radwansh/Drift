@@ -1493,3 +1493,116 @@ describe("PR 7.1: the real Australian problems are still warnings", () => {
     expect(auNet.filter((f) => f.severity === "warning").length).toBeGreaterThan(0);
   });
 });
+
+/* ======================================================================== */
+/* PR 8.1 — recurring pay that is not paid every period                     */
+/*                                                                          */
+/* `splitRunRate` tested for spikes per **category** against the median of   */
+/* the other periods. US commission is paid on the first pay date of each    */
+/* month — 11 of the 22 uploaded periods of 2026 — so for every one of those */
+/* eleven the median of the others is 0, and 0 x 3 is a bar any payment      */
+/* clears. Every payment was called a one-off: 184,697.82 excluded, 100% of  */
+/* bonus and commission, where the only real one-off was the March bonus.    */
+/* ======================================================================== */
+
+describe("PR 8.1: a one-off is decided per column, not per category", () => {
+  /**
+   * The review's figure, to the cent: the Bonus column (80,090.00, paid
+   * twice in the year) and Retro Pay (4,261.20) are one-offs; the Commission
+   * column, paid every month, is not.
+   */
+  it("excludes the bonus and the retro pay, and nothing else", async () => {
+    const summary = await annualCaller(US_USER).getSummary({ year: 2026 });
+    const { oneOffsExcluded } = summary;
+
+    expect(oneOffsExcluded.total).toBeCloseTo(84_351.2, 2);
+    expect(oneOffsExcluded.byKey.map((o) => o.key).sort()).toEqual(["Bonus", "Retro Pay"]);
+    expect(oneOffsExcluded.byKey.find((o) => o.key === "Bonus")?.amount).toBeCloseTo(80_090.0, 2);
+    expect(oneOffsExcluded.byKey.find((o) => o.key === "Retro Pay")?.amount).toBeCloseTo(
+      4_261.2,
+      2,
+    );
+
+    // Not 184,697.82, and not any part of the commission.
+    expect(oneOffsExcluded.total).toBeLessThan(100_000);
+  });
+
+  /**
+   * **Placed, not smeared.** The spread reading charges 4,754.90 of commission
+   * to each of the three remaining slots; the company pays about 9,509.80
+   * once, on the first pay date of December. The mean of the eleven payments
+   * is 9,509.80, which is the review's own figure for the band 7,000-10,600.
+   */
+  it("forecasts one commission payment, not a third of one in every period", async () => {
+    const summary = await annualCaller(US_USER).getSummary({ year: 2026 });
+
+    const projected = summary.categoryForecast.bonus_commission ?? 0;
+    expect(projected).toBeGreaterThan(7_000);
+    expect(projected).toBeLessThan(10_600);
+  });
+
+  /**
+   * The exclusion is now disclosed twice: a headline warning above 2% of
+   * year-to-date gross, and the assumption sentence on every cut. US 2026
+   * excludes 2.9%, so both fire, and both name the columns.
+   */
+  it("names the columns it held back", async () => {
+    const summary = await annualCaller(US_USER).getSummary({ year: 2026 });
+
+    const warning = summary.warnings.find((w) => w.code === "ONE_OFFS_MATERIAL");
+    expect(warning, "2.9% of gross is over the 2% threshold").toBeDefined();
+    expect(warning!.items).toContain("Bonus");
+    expect(warning!.items).toContain("Retro Pay");
+    expect(warning!.severity).toBe("info");
+
+    const assumptions = summary.assumptions.join(" ");
+    expect(assumptions).toContain("not projected forward");
+    expect(assumptions).toContain("Bonus");
+  });
+
+  /**
+   * **The AU February cut is the case the thresholds disagree about**, and it
+   * is recorded rather than tuned away. The engine holds back 25,765.71 of
+   * November overtime — the review's figure, reproduced — which is 0.83% of
+   * the 3,434,133.68 paid by February, so the 2% warning correctly does not
+   * fire. The review's acceptance ("overtime is not excluded unless a warning
+   * names it") is met by the assumption sentence, which carries no threshold
+   * and now names the two overtime columns rather than the category.
+   *
+   * Asserted on the full AU year, where there is nothing to forecast and so
+   * nothing to exclude: the invariant that holds at every cut is that an
+   * exclusion is never silent.
+   */
+  it("never excludes anything silently", async () => {
+    const summary = await annualCaller().getSummary({ year: 2026 });
+
+    if (summary.oneOffsExcluded.total === 0) {
+      expect(summary.assumptions.join(" ")).not.toContain("One-offs in");
+      expect(summary.warnings.map((w) => w.code)).not.toContain("ONE_OFFS_MATERIAL");
+      return;
+    }
+    const named = summary.oneOffsExcluded.byKey.map((o) => o.key);
+    expect(named.length).toBeGreaterThan(0);
+    expect(summary.assumptions.join(" ")).toContain(named[0]!);
+  });
+
+  /**
+   * Step 4: a line that swings by more than a quarter of its own level period
+   * to period gets last year's seasonality offered beside the run rate. US
+   * commission and bonus both qualify; the figure is a second opinion and
+   * moves no total, so the bridge is asserted unchanged against the 8.2 run.
+   */
+  it("offers last year beside the run rate for the lines that move", async () => {
+    const summary = await annualCaller(US_USER).getSummary({ year: 2026 });
+
+    expect(
+      summary.forecastAlternative,
+      "2025 is uploaded, so prior year is available",
+    ).not.toBeNull();
+    expect(summary.forecastAlternative!.method).toBe("prior_year");
+    expect(summary.forecastAlternative!.categories).toContain("bonus_commission");
+    // It is an offer, not a substitution: the chosen method is still run rate.
+    expect(summary.forecastMethod).toBe("run_rate");
+    expect(summary.statutory.taxesAndSocialSecurity).toBeCloseTo(913_891.25, 2);
+  });
+});

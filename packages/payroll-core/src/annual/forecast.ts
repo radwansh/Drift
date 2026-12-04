@@ -39,7 +39,7 @@ const RECURRING: readonly Category[] = [
   "retirement_employer",
   "benefits_employer",
 ];
-const VARIABLE: readonly Category[] = [
+export const VARIABLE: readonly Category[] = [
   "bonus_commission",
   "overtime",
   "other_earning",
@@ -103,10 +103,145 @@ export interface RunRateSplit {
  * category that is normally nil, which is what retro pay and severance look
  * like — makes any non-zero period a one-off, which is the intended reading.
  */
+/**
+ * **Paid in at least this share of the periods seen, and it is not a one-off.**
+ *
+ * The leave-one-out spike test below cannot tell an intermittent payment from
+ * an exceptional one, and on a fortnightly payroll that is most of them. A US
+ * sales team is paid commission on the first pay date of each month — 11 of
+ * the year's 22 periods — so for every one of those eleven the median of the
+ * *other* periods is 0 and `0 × 3` is a bar any payment clears. Every single
+ * payment was excluded as a spike: `oneOffsExcluded` came to 184,697.82, which
+ * is **100% of bonus and commission**, where the only real one-off was the
+ * March bonus of 80,090.00.
+ *
+ * What that cost: the four projected periods forecast 500,555.04 of gross
+ * against a true 524,790.04, and a June cut put the full year 97,180.68 (2.8%)
+ * short.
+ *
+ * A quarter is low enough to catch monthly pay on a fortnightly cadence (≈50%)
+ * and quarterly pay on a monthly one (≈33%), and high enough that two payments
+ * in a 26-period year stay a one-off, which is what the review asks for.
+ */
+const INTERMITTENT_MIN_SHARE = 0.25;
+
+/** Paid this many times or fewer in the window, and it is a one-off whatever the share. */
+const ONE_OFF_MAX_PAYMENTS = 2;
+
+/**
+ * How often a line is actually paid, which is a different question from how
+ * large it is.
+ *
+ * `every_period` — paid in all or nearly all of them; the spike test is the
+ * right tool and runs as before.
+ * `intermittent` — paid regularly but not every period. Its payments are the
+ * line working, not exceptions, so none of them is excluded.
+ * `one_off` — paid once or twice in the window. A bonus.
+ */
+export type PaymentPattern = "every_period" | "intermittent" | "one_off";
+
+export function paymentPattern(values: readonly number[]): PaymentPattern {
+  const paid = values.filter((v) => v !== 0).length;
+  if (paid === 0) return "every_period";
+  if (paid <= ONE_OFF_MAX_PAYMENTS && values.length > ONE_OFF_MAX_PAYMENTS) return "one_off";
+  if (paid === values.length) return "every_period";
+  return paid / values.length >= INTERMITTENT_MIN_SHARE ? "intermittent" : "one_off";
+}
+
+/**
+ * An intermittent line's cadence, measured from the slots that paid it
+ * (review PR 8.1 step 2). `undefined` when the line is not intermittent, or
+ * when the caller supplied no slot calendar to place it on.
+ *
+ * `everyNSlots` is the **median** gap, not the mean and not the year's slots
+ * over its payments: US commission is paid on the first pay date of each
+ * month, which is every second fortnight ten times out of eleven and every
+ * third twice, when a month holds three pay dates. The median answers 2; the
+ * mean answers 2.2, which rounds to 2 here but would stretch a schedule with
+ * one skipped payment in it.
+ */
+function intermittentLine(
+  cat: Category,
+  series: readonly number[],
+  slotIndexes: readonly number[] | undefined,
+): { cat: Category; amount: number; everyNSlots: number; paidAt: number[] } | undefined {
+  if (!slotIndexes || series.length < ONE_OFF_MIN_PERIODS) return undefined;
+  if (paymentPattern(series) !== "intermittent") return undefined;
+
+  const paidAt: number[] = [];
+  let total = 0;
+  series.forEach((value, i) => {
+    if (value === 0) return;
+    total += value;
+    const index = slotIndexes[i];
+    if (index !== undefined) paidAt.push(index);
+  });
+  if (paidAt.length === 0) return undefined;
+
+  const gaps: number[] = [];
+  for (let i = 1; i < paidAt.length; i++) gaps.push(paidAt[i]! - paidAt[i - 1]!);
+  const everyNSlots = Math.max(
+    1,
+    Math.round(gaps.length > 0 ? median(gaps) : series.length / paidAt.length),
+  );
+
+  return { cat, amount: total / paidAt.length, everyNSlots, paidAt };
+}
+
+/**
+ * **A line that moves this much deserves a second opinion** (review PR 8.1
+ * step 4). More than a quarter of its own level, period to period.
+ */
+export const VOLATILE_MIN_VARIATION = 0.25;
+
+/**
+ * How much a line moves between consecutive periods, as a share of its own
+ * level: mean absolute change over mean absolute level.
+ *
+ * Not the mean percentage change, which is the obvious reading and unusable
+ * here: AU overtime falls from 24,930.86 to 4,158.78 to 1,302.36, and a
+ * percentage change measured against a near-nil period is unbounded. Against
+ * the line's own level it is 0.57 — more than half its average, period to
+ * period, which is the fact worth acting on.
+ */
+export function periodToPeriodVariation(values: readonly number[]): number {
+  if (values.length < 2) return 0;
+  const level = average(values.map((v) => Math.abs(v)));
+  if (level === 0) return 0;
+  let moved = 0;
+  for (let i = 1; i < values.length; i++) moved += Math.abs(values[i]! - values[i - 1]!);
+  return moved / (values.length - 1) / level;
+}
+
+/** The largest three names and a count, so one sentence stays one sentence. */
+function formatKeyList(names: readonly string[]): string {
+  const shown = names.slice(0, 3);
+  const rest = names.length - shown.length;
+  const list =
+    shown.length > 1 ? `${shown.slice(0, -1).join(", ")} and ${shown[shown.length - 1]}` : shown[0];
+  if (rest === 0) return list ?? "";
+  return `${shown.join(", ")} and ${rest} ${rest === 1 ? "other" : "others"}`;
+}
+
 export function splitRunRate(values: readonly number[]): RunRateSplit {
   if (values.length === 0) return { recurring: 0, excess: [], oneOffTotal: 0 };
   if (values.length < ONE_OFF_MIN_PERIODS) {
     return { recurring: median(values), excess: values.map(() => 0), oneOffTotal: 0 };
+  }
+
+  /**
+   * An intermittent line is spread over the window rather than spiked out of
+   * it: the total is what it has actually paid, and the per-period figure is
+   * that divided by the periods seen. A caller projecting N further periods
+   * therefore charges the same rate it has been charging, which is right in
+   * total whatever the placement.
+   */
+  if (paymentPattern(values) === "intermittent") {
+    return {
+      recurring: sum(values) / values.length,
+      excess: values.map(() => 0),
+      oneOffTotal: 0,
+    };
   }
 
   const isOneOff = values.map((value, i) => {
@@ -173,6 +308,16 @@ export interface ForecastPeriod {
  */
 export interface OneOffsExcluded {
   byCategory: Partial<Record<Category, number>>;
+  /**
+   * The component keys that were held back, largest first.
+   *
+   * Review PR 8.1: the split runs per key, so this is the level the
+   * exclusion was actually decided at. `byCategory` cannot name it — before
+   * 8.1 the only name available was the category, and on US 2026 that
+   * category was `bonus_commission`, holding one real one-off and eleven
+   * monthly commission payments that were not.
+   */
+  byKey: { key: string; amount: Money }[];
   total: Money;
 }
 
@@ -409,9 +554,155 @@ export function buildForecast(opts: ForecastOptions): ForecastResult {
   // split into a floor and the one-offs above it. `VARIABLE` was declared and
   // exported here from the start and never read, which is why nothing
   // distinguished a bonus from rent.
+  /**
+   * **Split per component key, not per category.**
+   *
+   * `bonus_commission` holds both an annual bonus and a monthly commission,
+   * and they are opposite things: one is a genuine one-off, the other is the
+   * sales team being paid. Added together they are one jagged series that the
+   * spike test can only answer with "all of it" or "none of it" — and it
+   * answered all of it, excluding 184,697.82 where 84,351.20 was real.
+   *
+   * Each key is classified on its own and the results are summed, so the
+   * bonus can be a one-off in the same category as a commission that is not.
+   */
   const variableSplits: Partial<Record<Category, RunRateSplit>> = {};
+  const oneOffKeys: { key: string; amount: number }[] = [];
+
+  /**
+   * **A monthly commission is paid monthly, not smeared over the fortnights**
+   * (review PR 8.1 step 2).
+   *
+   * `splitRunRate` spreads an intermittent line across the window — its total
+   * over the periods seen — which is right in total for the window and wrong
+   * in every slot. On US 2026 it charges 4,754.90 of commission to each of the
+   * three remaining slots, where the company in fact pays about 9,509.80 once,
+   * on the first pay date of December. That is not presentation: the year ends
+   * mid-cadence, so the spread projects 14,264.71 where one payment is due.
+   *
+   * Placement needs the slot *calendar*, not one category's series, so it is
+   * resolved here rather than inside `splitRunRate` — which stays a pure
+   * function of a series and keeps its spread for callers that have no
+   * calendar (a direct `buildForecast` with no `elapsedSlotIndexes`).
+   */
+  interface IntermittentLine {
+    cat: Category;
+    /** The mean of the payments actually made — not of the periods seen. */
+    amount: number;
+    /** Median gap, in slots, between the uploads that paid it. */
+    everyNSlots: number;
+    /** Slot indexes of the uploads that paid it. */
+    paidAt: number[];
+  }
+  const intermittent: IntermittentLine[] = [];
+  /**
+   * Placement needs each upload's slot, and the only caller that knows them is
+   * `computeSummary`. Without them an intermittent line keeps the spread.
+   */
+  const actualSlotIndexes =
+    elapsedSlotIndexes.length === actual.length ? elapsedSlotIndexes : undefined;
+
   for (const cat of VARIABLE) {
-    variableSplits[cat] = splitRunRate(rows.map((r) => r[cat] ?? 0));
+    const keys = new Set<string>();
+    for (const period of actual) {
+      for (const c of period.components) {
+        if (resolve(c.key) === cat) keys.add(c.key);
+      }
+    }
+
+    if (keys.size === 0) {
+      variableSplits[cat] = splitRunRate(rows.map((r) => r[cat] ?? 0));
+      continue;
+    }
+
+    let recurring = 0;
+    let oneOffTotal = 0;
+    const excess = rows.map(() => 0);
+
+    for (const key of keys) {
+      const series = actual.map(
+        (period) => period.components.find((c) => c.key === key)?.total ?? 0,
+      );
+      const split = splitRunRate(series);
+
+      const line = intermittentLine(cat, series, actualSlotIndexes);
+      if (line) {
+        // Scheduled instead of levelled: its floor contribution is 0, and the
+        // payments land in the slots the walk below picks.
+        intermittent.push(line);
+        continue;
+      }
+
+      recurring += split.recurring;
+      oneOffTotal += split.oneOffTotal;
+      split.excess.forEach((value, i) => {
+        excess[i] = (excess[i] ?? 0) + value;
+      });
+      if (Math.abs(split.oneOffTotal) > 0) {
+        oneOffKeys.push({ key, amount: split.oneOffTotal });
+      }
+    }
+
+    variableSplits[cat] = { recurring, excess, oneOffTotal };
+  }
+
+  /**
+   * Walk the whole year's slots once, in index order, and place each
+   * intermittent line where its cadence next falls due.
+   *
+   * One walk rather than a formula, because the uploaded slots are the
+   * schedule's own history: a slot that already paid resets the clock, so the
+   * missing 22 August slot of US 2026 is estimated with **no** commission (8
+   * August paid it) while the slot ending 12 December is estimated with one.
+   * A formula off the last paid slot would get December right and August
+   * wrong, and an estimated past slot is a figure in the full year like any
+   * other.
+   */
+  const scheduled: Partial<Record<Category, Map<number, number>>> = {};
+  if (intermittent.length > 0 && actualSlotIndexes) {
+    const actualSet = new Set(actualSlotIndexes);
+    const calendar = [
+      ...actualSlotIndexes,
+      ...missingPast.map((s) => s.index),
+      ...remaining.map((s) => s.index),
+    ].sort((a, b) => a - b);
+    const slotsToFill = calendar.length - actualSlotIndexes.length;
+
+    for (const line of intermittent) {
+      /**
+       * **How many, from the rate; where, from the phase.**
+       *
+       * The gap walk alone drifts over a long horizon, because a cadence in
+       * slots is not a cadence in months: US commission falls every second
+       * fortnight ten times and every third twice, when a month holds three
+       * pay dates. Walking "every 2" from a June cut therefore places seven
+       * payments across July to December where the company makes six, and
+       * projected H2 commission reads 63,666.53 against a true 57,191.93
+       * (+11.3%). Capping the count at the observed rate — six payments in
+       * eleven uploaded of thirteen slots, so six in the thirteen remaining —
+       * puts it at 54,571.31, which is 4.6% under.
+       *
+       * The cap only ever removes the last placements, so the slot the next
+       * payment falls in is still the phase's answer and not an average's.
+       */
+      const expected = Math.round((slotsToFill * line.paidAt.length) / actual.length);
+      const paid = new Set(line.paidAt);
+      // Nothing observed before the first slot, so a gap there is assumed due.
+      let last = Number.NEGATIVE_INFINITY;
+      let placed = 0;
+      const map = (scheduled[line.cat] ??= new Map<number, number>());
+      for (const index of calendar) {
+        if (actualSet.has(index)) {
+          if (paid.has(index)) last = index;
+          continue;
+        }
+        if (placed >= expected) break;
+        if (index - last < line.everyNSlots) continue;
+        map.set(index, (map.get(index) ?? 0) + line.amount);
+        last = index;
+        placed += 1;
+      }
+    }
   }
 
   const windowRows = rows.slice(-3);
@@ -449,8 +740,12 @@ export function buildForecast(opts: ForecastOptions): ForecastResult {
       if (STATUTORY.includes(cat)) return ytdRate(cat);
       if (RECURRING.includes(cat)) return lastActual(cat);
       // A variable category projects its recurring floor, never the smeared
-      // average that carried a one-off into every remaining period (step 6).
-      if (VARIABLE.includes(cat)) return variableSplits[cat]?.recurring ?? avgAll(cat);
+      // average that carried a one-off into every remaining period (step 6) —
+      // plus whatever intermittent payment falls due in this slot (PR 8.1).
+      if (VARIABLE.includes(cat)) {
+        const floor = variableSplits[cat]?.recurring ?? avgAll(cat);
+        return floor + (scheduled[cat]?.get(slot.index) ?? 0);
+      }
       return avgAll(cat);
     };
 
@@ -553,7 +848,7 @@ export function buildForecast(opts: ForecastOptions): ForecastResult {
   // and a slot-aligned prior-year bonus belongs in the month it was paid.
   // Reporting an exclusion that was not applied would be a wrong number of its
   // own, so the line stays empty for them, and empty when nothing was projected.
-  const oneOffs: OneOffsExcluded = { byCategory: {}, total: 0 };
+  const oneOffs: OneOffsExcluded = { byCategory: {}, byKey: [], total: 0 };
   if (method === "run_rate" && perPeriod.length + perEstimated.length > 0) {
     for (const cat of VARIABLE) {
       const excluded = round(variableSplits[cat]?.oneOffTotal ?? 0);
@@ -561,17 +856,40 @@ export function buildForecast(opts: ForecastOptions): ForecastResult {
       oneOffs.byCategory[cat] = excluded;
       oneOffs.total = round(oneOffs.total + excluded);
     }
+    oneOffs.byKey = oneOffKeys
+      .map((o) => ({ key: o.key, amount: round(o.amount) }))
+      .filter((o) => o.amount !== 0)
+      .sort((a, b) => Math.abs(b.amount) - Math.abs(a.amount));
   }
   if (oneOffs.total !== 0) {
-    // No figure in the prose: payroll-core has no currency, and an unlabelled
-    // amount on screen is the bug step 8 is about. The amount travels in
-    // `oneOffs` for the UI to format.
-    const names = Object.keys(oneOffs.byCategory)
-      .map((c) => CATEGORY_LABELS[c as Category].toLowerCase())
-      .join(", ");
+    /**
+     * **Name the columns, not the categories** (review PR 8.1).
+     *
+     * This read "One-offs in overtime, other earnings …", which tells a
+     * payroll admin nothing they can check: the AU February cut holds back
+     * 25,765.71 of November overtime and the sentence named the *category* the
+     * two overtime columns sit in. It now names the columns — "Overtime
+     * (1.5x), Overtime (2.0x) and 2 others" — which is the level the split
+     * actually decides at and the level the register is written at.
+     *
+     * This sentence is the floor of the disclosure and carries no threshold:
+     * `ONE_OFFS_MATERIAL` is the headline and fires above 2% of gross, so on
+     * the AU cut, where the exclusion is 0.83%, this is what names it. An
+     * exclusion is never silent, whatever its size.
+     *
+     * No figure in the prose: payroll-core has no currency, and an unlabelled
+     * amount on screen is the bug step 8 is about. The amounts travel in
+     * `oneOffs.byKey` for the UI to format.
+     */
+    const names = oneOffs.byKey.length > 0 ? oneOffs.byKey.map((o) => o.key) : namedCategories();
     assumptions.push(
-      `One-offs in ${names} are counted in the period they were paid and are not projected forward.`,
+      `One-offs in ${formatKeyList(names)} are counted in the period they were paid ` +
+        `and are not projected forward.`,
     );
+  }
+
+  function namedCategories(): string[] {
+    return Object.keys(oneOffs.byCategory).map((c) => CATEGORY_LABELS[c as Category].toLowerCase());
   }
 
   /**
