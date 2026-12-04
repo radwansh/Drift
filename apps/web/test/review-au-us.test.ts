@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import path from "node:path";
 import { sql } from "drizzle-orm";
 import { createTestDb, type TestDb } from "./pglite-neon";
@@ -8,7 +8,7 @@ import { payrollPeriodsRouter } from "@/server/routers/payroll-periods";
 import { annualRouter } from "@/server/routers/annual";
 import { comparisonsRouter } from "@/server/routers/comparisons";
 import { employeeFileRouter } from "@/server/routers/employee-file";
-import { suggestColumnRole } from "@saas/payroll-core";
+import { classifyComponent, suggestColumnRole } from "@saas/payroll-core";
 
 /**
  * **A whole payroll year through the routers, the way a customer would.**
@@ -170,6 +170,11 @@ function controlTotals(file: string) {
 
 const US_SAMPLES = path.resolve(import.meta.dirname, "../../../samples/us-biweekly-2025-2026");
 const US_USER = "clerk_review_us";
+
+/** Every US register, in date order — the file name carries the period. */
+const US_FILES: string[] = readdirSync(US_SAMPLES)
+  .filter((f) => f.endsWith(".csv"))
+  .sort();
 
 /**
  * The US files are loaded on demand rather than in the shared `beforeAll`:
@@ -535,13 +540,136 @@ describe("the first US register, with no category answers", () => {
 });
 
 /**
- * The missing period, which is the one US finding the annual view already
- * reports. It needs the whole year ingested, so it arrives with PR 3.
+ * **The whole US year, now that it goes in.**
  *
- * PR 1 acceptance: the slot for 9–22 Aug 2026 is `estimated` and a
- * `MISSING_PERIODS` warning is present.
+ * PR 3.1 taught the classifier the US headings, so all 48 registers land with
+ * no category answers at all — which is what this ingests. PR 3.3 is the other
+ * half: the comparison now asks the *company's* answers what a component is,
+ * rather than the built-in vocabulary alone.
+ *
+ * The review measured this year at **581 `base_rate_change` warnings, 479 of
+ * them "Base pay fell 100.0%"**. The assertions below are what it should be
+ * instead.
  */
-describe.todo("the US year, once PR 3 supplies the categories to land all 48 files");
+describe("the US year, all 48 registers", () => {
+  const usPeriodIds: string[] = [];
+  /** Every flag from every consecutive pair, with the pair it came from. */
+  const usFlags: { pair: number; employeeId: string; type: string; description: string }[] = [];
+  let usSummaries: Awaited<ReturnType<ReturnType<typeof comparisonsCaller>["run"]>>[] = [];
+
+  beforeAll(async () => {
+    for (const file of US_FILES) {
+      loadUs(file);
+      const [, start, , end] = /payroll_(\d{4}-\d{2}-\d{2})(_to_)(\d{4}-\d{2}-\d{2})\.csv/.exec(
+        file,
+      )!;
+      const common = {
+        rows: usRows(file),
+        mappings: usMappingsFor(file),
+        currencyCode: "USD",
+        periodStart: start!,
+        periodEnd: end!,
+        ...usControlTotals(file),
+      };
+      const landed = await periodsCaller(US_USER).ingest({
+        ...common,
+        periodType: "bi_weekly" as const,
+        filename: file,
+      });
+      usPeriodIds.push(landed.periodId);
+    }
+
+    usSummaries = [];
+    for (let i = 1; i < usPeriodIds.length; i += 1) {
+      const run = await comparisonsCaller(US_USER).run({
+        previousPeriodId: usPeriodIds[i - 1]!,
+        currentPeriodId: usPeriodIds[i]!,
+      });
+      usSummaries.push(run);
+      for (const r of run.results) {
+        for (const f of r.anomalyFlags ?? []) {
+          usFlags.push({
+            pair: i,
+            employeeId: r.employeeExternalId,
+            type: f.type,
+            description: f.description,
+          });
+        }
+      }
+    }
+  }, 600_000);
+
+  it("lands all 48 with no category answers", () => {
+    expect(usPeriodIds).toHaveLength(48);
+    expect(usSummaries).toHaveLength(47);
+  });
+
+  /**
+   * **PR 3.3's acceptance.** 581 before, of which 479 said "fell 100.0%".
+   */
+  it("raises at most six base-pay warnings across the 47 comparisons", () => {
+    const base = usFlags.filter((f) => f.type === "base_rate_change");
+    // Exactly the figure the review predicted when it recomputed with
+    // "Regular Earnings" counted as base pay. Exact, not <=, so a change
+    // either way has to be looked at.
+    expect(base).toHaveLength(6);
+  });
+
+  it("never says a base pay fell 100%", () => {
+    const hundred = usFlags.filter((f) => f.description.includes("100.0%"));
+    expect(hundred).toEqual([]);
+  });
+
+  /**
+   * PO-0101 is the salaried CEO. He is paid the same every period, so a base
+   * movement for him is the bug and nothing else — 158 of the 479 were for
+   * salaried staff like him.
+   */
+  it("raises no base-pay warning for the salaried CEO in any period", () => {
+    const his = usFlags.filter((f) => f.employeeId === "PO-0101" && f.type === "base_rate_change");
+    expect(his).toEqual([]);
+  });
+
+  /**
+   * **PR 3.4's acceptance.** `Regular Hours` and `Overtime Hours` are
+   * `other_quantity`, so they belong to `quantityBreakdown` and must be
+   * nowhere near a chart with a currency axis.
+   */
+  it("keeps every hours column out of the money breakdown", () => {
+    for (const [i, run] of usSummaries.entries()) {
+      const money = run.summary.componentBreakdown.map((c) => c.component);
+      expect(
+        money.filter((c) => c.endsWith("Hours")),
+        `pair ${i + 1}`,
+      ).toEqual([]);
+    }
+  });
+
+  it("puts the hours in the quantity breakdown instead", () => {
+    const quantities = new Set(
+      usSummaries.flatMap((r) => r.summary.quantityBreakdown.map((q) => q.component)),
+    );
+    expect(quantities.has("Regular Hours")).toBe(true);
+    expect(quantities.has("Overtime Hours")).toBe(true);
+  });
+
+  /**
+   * The annual view's one US finding, and the reason a period is missing from
+   * the fixtures on purpose: 9–22 Aug 2026 was never uploaded.
+   */
+  it("marks the period nobody uploaded as estimated, and warns", async () => {
+    const summary = await annualCaller(US_USER).getSummary({ year: 2026 });
+
+    /**
+     * By count, not by date. A bi-weekly slot's label is `BW17` today, with
+     * no dates in it — naming it "9 Aug – 22 Aug 2026" is review PR 10, and
+     * this assertion gets more specific when that lands.
+     */
+    const estimated = summary.periods.filter((p) => p.kind === "estimated");
+    expect(estimated, "exactly one slot was never uploaded").toHaveLength(1);
+    expect(summary.warnings.map((w) => w.code)).toContain("MISSING_PERIODS");
+  });
+});
 
 /* ======================================================================== */
 /* PR 6 — headcount, joiners and leavers from employment dates              */
@@ -986,8 +1114,10 @@ describe("PR 6.4: leaving and first full period, said as life events", () => {
 
     for (const person of leaving) {
       const severities = (person.anomalyFlags ?? []).map((f) => f.severity);
-      expect(severities, `${person.employeeName}: ${JSON.stringify(person.anomalyFlags)}`)
-        .not.toContain("warning");
+      expect(
+        severities,
+        `${person.employeeName}: ${JSON.stringify(person.anomalyFlags)}`,
+      ).not.toContain("warning");
       expect(severities, person.employeeName).not.toContain("critical");
     }
 
@@ -1109,5 +1239,95 @@ describe("PR 6.4: leaving and first full period, said as life events", () => {
       range: "ytd",
     });
     expect(file.flags.some((f) => f.type === "id_reused_by_another_person")).toBe(true);
+  });
+});
+
+/**
+ * **PR 3.3 proper: an answer the vocabulary cannot give.**
+ *
+ * The US year above does not exercise this, and saying so matters. It uploads
+ * with **no category answers**, so `component_categories` is empty and there is
+ * nothing for the comparison to honour — its 581 → 6 improvement came from PR
+ * 3.1 teaching the classifier the US headings, not from this change. Measured:
+ * disabling the `categoryOf` pass-through leaves that year at 6 either way.
+ *
+ * What 3.3 fixes is the case the vocabulary will never cover, whatever is added
+ * to `classify.ts` — a company's own pay item, answered once in the wizard. The
+ * upload gate and the annual engine have always honoured that answer. The
+ * comparison did not.
+ */
+describe("PR 3.3: the comparison honours an answer only the company could give", () => {
+  const USER = "clerk_saved_categories";
+  const HEADING = "Wellness Stipend";
+
+  /** Two periods where the whole of someone's pay is the unknown heading. */
+  const sheet = (amount: number) => {
+    const row = {
+      "Employee ID": "E1",
+      "Employee Name": "Dana Okafor",
+      Department: "Operations",
+      [HEADING]: String(amount),
+      "Gross Pay": String(amount),
+      "Net Pay": String(amount),
+    };
+    return {
+      rows: [row],
+      mappings: [
+        { ...BASE, sourceColumn: "Employee ID", isEmployeeId: true },
+        { ...BASE, sourceColumn: "Employee Name", isEmployeeName: true },
+        { ...BASE, sourceColumn: "Department", isDepartment: true },
+        { ...BASE, sourceColumn: "Gross Pay", isGrossSalary: true },
+        { ...BASE, sourceColumn: "Net Pay", isNetSalary: true },
+        { ...BASE, sourceColumn: HEADING, mappedComponent: HEADING },
+      ],
+      currencyCode: "USD",
+    };
+  };
+
+  let flagTypes: string[] = [];
+
+  beforeAll(async () => {
+    const user = await ensureUser(ctx.db, USER, { email: "saved-cat@example.test" });
+
+    // The vocabulary genuinely does not know it — the premise of the test.
+    expect(classifyComponent(HEADING)).toBe("uncategorised");
+
+    // The answer a payroll admin gives in the wizard, stored the way
+    // `saveResolvedCategories` stores it.
+    await ctx.db.execute(sql`
+      INSERT INTO component_categories (company_id, component_key, category)
+      VALUES (${user.companyId}, ${HEADING}, 'base_salary')
+    `);
+
+    const first = await periodsCaller(USER).ingest({
+      ...sheet(4000),
+      periodType: "monthly" as const,
+      periodStart: "2026-01-01",
+      periodEnd: "2026-01-31",
+      filename: "jan.csv",
+    });
+    const second = await periodsCaller(USER).ingest({
+      ...sheet(6000),
+      periodType: "monthly" as const,
+      periodStart: "2026-02-01",
+      periodEnd: "2026-02-28",
+      filename: "feb.csv",
+    });
+
+    const run = await comparisonsCaller(USER).run({
+      previousPeriodId: first.periodId,
+      currentPeriodId: second.periodId,
+    });
+    flagTypes = (run.results[0]?.anomalyFlags ?? []).map((f) => f.type);
+  }, 120_000);
+
+  /**
+   * A 50% rise in the one thing this employee is paid. Without the saved
+   * answer the detector sees no base pay on either side and reports no base
+   * movement at all — the silence that let 479 "fell 100.0%" warnings be the
+   * *other* half of the same bug.
+   */
+  it("reports the base movement, because the company said it is base pay", () => {
+    expect(flagTypes).toContain("base_rate_change");
   });
 });

@@ -7,6 +7,7 @@ import {
   type ReconciliationReport,
 } from "../reconcile";
 import { detectAnomalies, DEFAULT_TOLERANCES, type AnomalyTolerances } from "../anomaly-detector";
+import { resolveEmployeeCategory } from "./file";
 import { diffComponents } from "../differ";
 import { calculateDelta } from "../delta-calculator";
 import { paidSlots, gapLabelsBetween } from "./slots";
@@ -244,7 +245,16 @@ export function buildEmployeeFlags(opts: BuildEmployeeFlagsOptions): EmployeeFla
       recordOf(current, externalId),
       recordOf(previous, externalId),
       comparisonOf(current, previous, externalId, decimals),
-      { tolerances, decimals },
+      /**
+       * The company's saved answers, the same ones `reconcileEmployeeRange`
+       * above already reads. They were loaded here and handed to the
+       * reconciliation but not to the detector, so the Employee File's flags
+       * decided what base pay was from the built-in vocabulary while its
+       * tie-outs used the company's own answers — the same split that made a
+       * US register report "Base pay fell 100.0%" every period somebody took
+       * no leave.
+       */
+      { tolerances, decimals, categoryOf: resolveEmployeeCategory(savedCategories) },
     );
 
     for (const flag of detected) {

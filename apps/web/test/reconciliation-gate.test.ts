@@ -412,9 +412,19 @@ describe("the check status on the periods list", () => {
     const list = await caller("clerk_badge_cost").list({ page: 1, pageSize: 20 });
 
     expect(Object.keys(list.checks)).toHaveLength(3);
-    // user lookup, then the page and its count in parallel, then one aggregate
-    // query for every period on the page — not one per period.
-    expect(ctx.roundTrips()).toBeLessThanOrEqual(4);
+    /**
+     * The user lookup, then **one** `db.batch` carrying the page, its count
+     * and the company's saved component answers, then one aggregate query for
+     * every period on the page — not one per period.
+     *
+     * Three, not four: the page and the count used to be a `Promise.all`,
+     * which is two HTTP requests on neon-http where a batch is one. Reading
+     * the saved answers for the badge was added inside that batch and so costs
+     * nothing. Exact rather than `<=`, which is the convention
+     * `annual-router.test.ts` and `employee-file-router.test.ts` set — a
+     * `<=` assertion passes just as happily when a shim stops counting.
+     */
+    expect(ctx.roundTrips()).toBe(3);
   });
 });
 

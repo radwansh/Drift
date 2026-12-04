@@ -1,6 +1,7 @@
 import type { EmployeeRecord, ComparisonOutput } from "./types";
 import { smallestUnit, DEFAULT_MINOR_UNITS } from "./money";
 import { classifyComponent } from "./annual/classify";
+import type { Category } from "./annual/types";
 
 /**
  * Per-employee exceptions a payroll manager would act on.
@@ -72,6 +73,24 @@ export interface AnomalyOptions {
   tolerances?: Partial<AnomalyTolerances>;
   /** Currency minor units, for "is this a real movement at all" (step 8a). */
   decimals?: number;
+  /**
+   * **The company's own answer for what a component is**, from
+   * `component_categories`, falling back to the built-in vocabulary.
+   *
+   * Without it this detector asked `classifyComponent` directly, so the
+   * answers a payroll admin gave in the upload wizard — the ones the gate and
+   * the annual engine both honour — never reached the comparison. On a US
+   * register where "Regular Earnings" had been answered `base_salary`, base
+   * pay was computed from Holiday Pay and PTO Pay alone, so **every period in
+   * which somebody took no leave, their base "fell 100%"**: 581
+   * `base_rate_change` warnings across 47 comparisons, 479 of them "fell
+   * 100.0%", 158 of those for salaried staff who by definition did not change
+   * pay. With the saved answers honoured the same year raises 6.
+   *
+   * Omitted, it is `classifyComponent`, which is what the pure tests use and
+   * what a company that has answered nothing gets.
+   */
+  categoryOf?: (componentKey: string) => Category;
 }
 
 export function detectAnomalies(
@@ -84,6 +103,8 @@ export function detectAnomalies(
   const tol = { ...DEFAULT_TOLERANCES, ...opts.tolerances };
   const decimals = opts.decimals ?? DEFAULT_MINOR_UNITS;
   const quantum = smallestUnit(decimals);
+  // The company's saved answers, else the built-in vocabulary.
+  const categoryOf = opts.categoryOf ?? classifyComponent;
 
   // Impossible values are checked on the current period alone, so they are
   // caught for a joiner too — a new employee with net above gross is the same
@@ -95,9 +116,9 @@ export function detectAnomalies(
   }
 
   checkNetChange(flags, comparisonOutput, tol, quantum);
-  checkBaseRateChange(flags, comparisonOutput, tol, quantum);
+  checkBaseRateChange(flags, comparisonOutput, tol, quantum, categoryOf);
   checkNewComponentWithValue(flags, comparisonOutput, quantum);
-  checkEmployerContributionMissing(flags, comparisonOutput, quantum);
+  checkEmployerContributionMissing(flags, comparisonOutput, quantum, categoryOf);
 
   return flags;
 }
@@ -197,9 +218,10 @@ function checkBaseRateChange(
   comp: ComparisonOutput,
   tol: AnomalyTolerances,
   quantum: number,
+  categoryOf: (key: string) => Category,
 ): void {
-  const previousBase = sumBase(comp.previousComponents);
-  const currentBase = sumBase(comp.currentComponents);
+  const previousBase = sumBase(comp.previousComponents, categoryOf);
+  const currentBase = sumBase(comp.currentComponents, categoryOf);
   if (previousBase === 0) return;
 
   const delta = currentBase - previousBase;
@@ -272,12 +294,13 @@ function checkEmployerContributionMissing(
   flags: AnomalyFlag[],
   comp: ComparisonOutput,
   quantum: number,
+  categoryOf: (key: string) => Category,
 ): void {
   let employeeContribution = 0;
   let employerSeen = false;
 
   for (const [key, value] of Object.entries(comp.currentComponents)) {
-    const category = classifyComponent(key);
+    const category = categoryOf(key);
     if (category === "social_security_employee" && value !== null) {
       employeeContribution += Math.abs(value);
     }
@@ -306,11 +329,14 @@ function largestDriver(comp: ComparisonOutput) {
 }
 
 /** Total of every component the vocabulary reads as base salary. */
-function sumBase(components: Record<string, number | null>): number {
+function sumBase(
+  components: Record<string, number | null>,
+  categoryOf: (key: string) => Category,
+): number {
   let total = 0;
   for (const [key, value] of Object.entries(components)) {
     if (value === null) continue;
-    if (classifyComponent(key) === "base_salary") total += value;
+    if (categoryOf(key) === "base_salary") total += value;
   }
   return total;
 }

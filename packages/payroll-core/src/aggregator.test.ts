@@ -281,3 +281,95 @@ describe("aggregateResults", () => {
     expect(result.anomalies[0]!.type).toBe("test");
   });
 });
+
+/**
+ * The money breakdown feeds a chart with a currency axis, so a column of hours
+ * on it is not a rounding question — it is a wrong picture. `Ordinary Hours`
+ * led the Australian one; the US year put `Regular Hours` and `Overtime Hours`
+ * in beside the pay.
+ */
+describe("the money breakdown is money only", () => {
+  const delta = (component: string, absoluteDiff: number) => ({
+    component,
+    previousValue: 0,
+    currentValue: absoluteDiff,
+    absoluteDiff,
+    percentageDiff: null,
+  });
+
+  const withDeltas = () => [
+    makeComparison({
+      componentDeltas: [
+        delta("Regular Earnings", 1200),
+        delta("Regular Hours", 8),
+        delta("Overtime Hours", 2.5),
+        delta("Annual Leave", 400),
+      ],
+    }),
+  ];
+
+  it("keeps quantities out of it, and puts them in their own list", () => {
+    const summary = aggregateResults(withDeltas(), 2);
+
+    const money = summary.componentBreakdown.map((c) => c.component);
+    expect(money).toContain("Regular Earnings");
+    expect(money).toContain("Annual Leave");
+    expect(money.filter((c) => c.endsWith("Hours"))).toEqual([]);
+
+    const quantities = summary.quantityBreakdown.map((q) => q.component).sort();
+    expect(quantities).toEqual(["Overtime Hours", "Regular Hours"]);
+  });
+
+  it("carries the category, so a chart can group the sides", () => {
+    const summary = aggregateResults(withDeltas(), 2);
+    const earnings = summary.componentBreakdown.find((c) => c.component === "Regular Earnings");
+
+    expect(earnings?.category).toBe("base_salary");
+  });
+
+  /**
+   * A company that answered a heading itself gets its answer honoured here
+   * too — the whole point of threading the resolver through.
+   */
+  it("honours the company's own answer about what is a quantity", () => {
+    const rows = [makeComparison({ componentDeltas: [delta("Shift Units", 12)] })];
+    const summary = aggregateResults(rows, 2, () => "other_quantity");
+
+    expect(summary.componentBreakdown).toEqual([]);
+    expect(summary.quantityBreakdown.map((q) => q.component)).toEqual(["Shift Units"]);
+  });
+
+  /**
+   * It counted anybody whose delta was not null, **a change of zero
+   * included**, so every component reported the whole compared population:
+   * "Bonus, 43 employees" in a period where nobody's bonus moved.
+   */
+  it("counts an employee only when the figure actually moved", () => {
+    const rows = [
+      makeComparison({ employeeExternalId: "1", componentDeltas: [delta("Bonus", 0)] }),
+      makeComparison({ employeeExternalId: "2", componentDeltas: [delta("Bonus", 0)] }),
+      makeComparison({ employeeExternalId: "3", componentDeltas: [delta("Bonus", 250)] }),
+    ];
+    const summary = aggregateResults(rows, 2);
+    const bonus = summary.componentBreakdown.find((c) => c.component === "Bonus");
+
+    expect(bonus?.employeeCount).toBe(1);
+  });
+
+  /** Below the currency's smallest unit is rounding, not a movement. */
+  it("ignores a movement smaller than the currency's smallest unit", () => {
+    const rows = [makeComparison({ componentDeltas: [delta("Bonus", 0.004)] })];
+    const summary = aggregateResults(rows, 2);
+
+    expect(summary.componentBreakdown.find((c) => c.component === "Bonus")?.employeeCount).toBe(0);
+  });
+
+  /** An ignored column is on neither list: it is not pay and not a quantity. */
+  it("drops an ignored column entirely", () => {
+    const rows = [makeComparison({ componentDeltas: [delta("Pay Frequency", 1)] })];
+    const summary = aggregateResults(rows, 2, () => "ignore");
+
+    expect(summary.componentBreakdown).toEqual([]);
+    expect(summary.quantityBreakdown).toEqual([]);
+  });
+});

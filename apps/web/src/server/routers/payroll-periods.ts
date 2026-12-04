@@ -1,7 +1,14 @@
 import { z } from "zod";
 import { TRPCError } from "@trpc/server";
 import { eq, and, desc, like, sql } from "drizzle-orm";
-import { annualAuditLog, companies, componentCategories, payrollPeriods, uploadSessions, users } from "@saas/db";
+import {
+  annualAuditLog,
+  companies,
+  componentCategories,
+  payrollPeriods,
+  uploadSessions,
+  users,
+} from "@saas/db";
 import { ColumnRole } from "@saas/types";
 import {
   classifyComponent,
@@ -73,7 +80,8 @@ const ComponentTotalRowSchema = z.object({
  * screen.
  */
 function describeIngestFailure(cause: unknown): string {
-  const code = typeof cause === "object" && cause !== null ? (cause as { code?: unknown }).code : undefined;
+  const code =
+    typeof cause === "object" && cause !== null ? (cause as { code?: unknown }).code : undefined;
   const message = cause instanceof Error ? cause.message : String(cause);
 
   // 42P01 undefined_table. The deploy is ahead of its database: the code
@@ -87,13 +95,15 @@ function describeIngestFailure(cause: unknown): string {
 
 export const payrollPeriodsRouter = router({
   list: protectedProcedure
-    .input(z.object({
-      periodType: PeriodType.optional(),
-      status: PeriodStatus.optional(),
-      search: z.string().optional(),
-      page: z.number().int().positive().default(1),
-      pageSize: z.number().int().min(1).max(100).default(20),
-    }))
+    .input(
+      z.object({
+        periodType: PeriodType.optional(),
+        status: PeriodStatus.optional(),
+        search: z.string().optional(),
+        page: z.number().int().positive().default(1),
+        pageSize: z.number().int().min(1).max(100).default(20),
+      }),
+    )
     .query(async ({ ctx, input }) => {
       const currentUser = await ctx.db.query.users.findFirst({
         where: eq(users.clerkUserId, ctx.userId),
@@ -107,15 +117,33 @@ export const payrollPeriodsRouter = router({
 
       const offset = (input.page - 1) * input.pageSize;
 
-      const [data, total] = await Promise.all([
-        ctx.db.select().from(payrollPeriods)
+      /**
+       * One request, not three. `db.batch` on neon-http sends the array as a
+       * single HTTP call, where `Promise.all` sends one each — so adding the
+       * company's saved answers here costs **nothing**, and the page and its
+       * count stop costing two.
+       */
+      const [data, total, savedRows] = await ctx.db.batch([
+        ctx.db
+          .select()
+          .from(payrollPeriods)
           .where(and(...filters))
           .orderBy(desc(payrollPeriods.createdAt))
           .limit(input.pageSize)
           .offset(offset),
-        ctx.db.select({ count: sql<number>`count(*)` }).from(payrollPeriods)
+        ctx.db
+          .select({ count: sql<number>`count(*)` })
+          .from(payrollPeriods)
           .where(and(...filters)),
+        ctx.db
+          .select({
+            componentKey: componentCategories.componentKey,
+            category: componentCategories.category,
+          })
+          .from(componentCategories)
+          .where(eq(componentCategories.companyId, currentUser.companyId)),
       ]);
+      const categoryOf = savedCategoryResolver(savedRows);
 
       return {
         data,
@@ -124,7 +152,7 @@ export const payrollPeriodsRouter = router({
         pageSize: input.pageSize,
         // Step 4: the check status per period, so history is visible without
         // re-uploading. Display only — the gate is the wizard.
-        checks: await periodChecks(ctx.db, data),
+        checks: await periodChecks(ctx.db, data, categoryOf),
       };
     }),
 
@@ -196,22 +224,24 @@ export const payrollPeriodsRouter = router({
    * input in the URL, and a twenty-thousand-row sheet does not go in a URL.
    */
   checkData: editorProcedure
-    .input(z.object({
-      rows: z.array(z.record(z.string(), z.unknown())).min(1).max(20000),
-      mappings: z.array(IngestMapping).min(1),
-      currencyCode: z.string().length(3).default("USD"),
-      controlTotalGross: z.number().finite().nullish(),
-      controlTotalNet: z.number().finite().nullish(),
-      /**
-       * The period being uploaded, for the Payday Super check: it needs the
-       * dates to know the financial year, whether the period is after Payday
-       * Super commenced on 1 July 2026, and whether somebody was hired inside
-       * it. Optional, because the check is a report and the panel it feeds
-       * must not start failing for a caller that does not send them.
-       */
-      periodStart: z.string().date().nullish(),
-      periodEnd: z.string().date().nullish(),
-    }))
+    .input(
+      z.object({
+        rows: z.array(z.record(z.string(), z.unknown())).min(1).max(20000),
+        mappings: z.array(IngestMapping).min(1),
+        currencyCode: z.string().length(3).default("USD"),
+        controlTotalGross: z.number().finite().nullish(),
+        controlTotalNet: z.number().finite().nullish(),
+        /**
+         * The period being uploaded, for the Payday Super check: it needs the
+         * dates to know the financial year, whether the period is after Payday
+         * Super commenced on 1 July 2026, and whether somebody was hired inside
+         * it. Optional, because the check is a report and the panel it feeds
+         * must not start failing for a caller that does not send them.
+         */
+        periodStart: z.string().date().nullish(),
+        periodEnd: z.string().date().nullish(),
+      }),
+    )
     .mutation(async ({ ctx, input }) => {
       // The **company's** currency, not the period's: section 1.2 of
       // `docs/AU_PAYROLL_SPEC.md`. `input.currencyCode` is what the admin
@@ -269,24 +299,26 @@ export const payrollPeriodsRouter = router({
    * another tenant.
    */
   ingest: editorProcedure
-    .input(z.object({
-      rows: z.array(z.record(z.string(), z.unknown())).min(1).max(20000),
-      mappings: z.array(IngestMapping).min(1),
-      periodType: PeriodType,
-      periodStart: ISO_DATE,
-      periodEnd: ISO_DATE,
-      currencyCode: z.string().length(3).default("USD"),
-      filename: z.string().min(1).max(500),
-      uploadSessionId: z.string().uuid().optional(),
-      /**
-       * Step 4: the totals printed on the export the admin uploaded, for the
-       * reconciliation to tick the computed figures against. Optional, because
-       * an upload that supplies none is still valid — the check reports "not
-       * supplied" rather than treating absence as agreement.
-       */
-      controlTotalGross: z.number().finite().nullish(),
-      controlTotalNet: z.number().finite().nullish(),
-    }))
+    .input(
+      z.object({
+        rows: z.array(z.record(z.string(), z.unknown())).min(1).max(20000),
+        mappings: z.array(IngestMapping).min(1),
+        periodType: PeriodType,
+        periodStart: ISO_DATE,
+        periodEnd: ISO_DATE,
+        currencyCode: z.string().length(3).default("USD"),
+        filename: z.string().min(1).max(500),
+        uploadSessionId: z.string().uuid().optional(),
+        /**
+         * Step 4: the totals printed on the export the admin uploaded, for the
+         * reconciliation to tick the computed figures against. Optional, because
+         * an upload that supplies none is still valid — the check reports "not
+         * supplied" rather than treating absence as agreement.
+         */
+        controlTotalGross: z.number().finite().nullish(),
+        controlTotalNet: z.number().finite().nullish(),
+      }),
+    )
     .mutation(async ({ ctx, input }) => {
       if (input.periodEnd < input.periodStart) {
         throw new TRPCError({
@@ -380,11 +412,9 @@ export const payrollPeriodsRouter = router({
   delete: editorProcedure
     .input(z.object({ id: z.string().uuid() }))
     .mutation(async ({ ctx, input }) => {
-      const [deleted] = await ctx.db.delete(payrollPeriods)
-        .where(and(
-          eq(payrollPeriods.id, input.id),
-          eq(payrollPeriods.companyId, ctx.companyId),
-        ))
+      const [deleted] = await ctx.db
+        .delete(payrollPeriods)
+        .where(and(eq(payrollPeriods.id, input.id), eq(payrollPeriods.companyId, ctx.companyId)))
         .returning();
       if (!deleted) throw new TRPCError({ code: "NOT_FOUND", message: "Payroll period not found" });
       return deleted;
@@ -396,17 +426,20 @@ export const payrollPeriodsRouter = router({
    * caller's own company.
    */
   deleteAll: editorProcedure.mutation(async ({ ctx }) => {
-    const deleted = await ctx.db.delete(payrollPeriods)
+    const deleted = await ctx.db
+      .delete(payrollPeriods)
       .where(eq(payrollPeriods.companyId, ctx.companyId))
       .returning({ id: payrollPeriods.id });
     return { deleted: deleted.length };
   }),
 
   getUploadUrl: protectedProcedure
-    .input(z.object({
-      filename: z.string().min(1),
-      contentType: z.string().default("application/octet-stream"),
-    }))
+    .input(
+      z.object({
+        filename: z.string().min(1),
+        contentType: z.string().default("application/octet-stream"),
+      }),
+    )
     .query(async ({ ctx, input }) => {
       const currentUser = await ctx.db.query.users.findFirst({
         where: eq(users.clerkUserId, ctx.userId),
@@ -415,12 +448,15 @@ export const payrollPeriodsRouter = router({
 
       const fileKey = `${currentUser.companyId}/${Date.now()}-${input.filename}`;
 
-      const [session] = await ctx.db.insert(uploadSessions).values({
-        companyId: currentUser.companyId,
-        filename: input.filename,
-        fileKey,
-        status: "processing",
-      }).returning();
+      const [session] = await ctx.db
+        .insert(uploadSessions)
+        .values({
+          companyId: currentUser.companyId,
+          filename: input.filename,
+          fileKey,
+          status: "processing",
+        })
+        .returning();
 
       return { uploadSessionId: session.id, fileKey };
     }),
@@ -450,9 +486,40 @@ export interface PeriodCheck {
  * path to keep numerically identical for no gain — "not checked" is the honest
  * answer and the one the panel already knows how to show.
  */
+/**
+ * The company's saved component answers as a resolver.
+ *
+ * The same `saved ?? classifyComponent` order `annual/summary.ts`,
+ * `employee/file.ts`, the comparison and the workbook all use. A row whose
+ * category does not parse is dropped rather than trusted, which leaves the
+ * column unanswered — the safe direction, and what `answeredComponents` above
+ * already does.
+ */
+function savedCategoryResolver(
+  rows: readonly { componentKey: string; category: string }[],
+): (componentKey: string) => Category {
+  const saved = new Map<string, Category>();
+  for (const row of rows) {
+    const parsed = CategoryEnum.safeParse(row.category);
+    if (parsed.success) saved.set(row.componentKey, parsed.data);
+  }
+  return (key: string) => saved.get(key) ?? classifyComponent(key);
+}
+
 async function periodChecks(
   db: ProtectedContext["db"],
   periods: readonly { id: string; totalGross: string; totalNet: string; currencyCode: string }[],
+  /**
+   * The company's own answers, else the built-in vocabulary.
+   *
+   * This badge read `classifyComponent` alone, so it ignored every answer
+   * the admin gave in the wizard. On a US register that meant **none** of
+   * the 48 periods showed "Reconciled" although every one had passed the
+   * upload gate: the gate honours the answers and this did not. The period
+   * ending 14 Nov 2026 reported USD 10,694.69 unexplained — Employee
+   * Medicare, the 401(k), medical and dental, all of them answered.
+   */
+  categoryOf: (componentKey: string) => Category,
 ): Promise<Record<string, PeriodCheck>> {
   const checks: Record<string, PeriodCheck> = {};
   if (periods.length === 0) return checks;
@@ -465,7 +532,10 @@ async function periodChecks(
            component_key     AS "componentKey",
            sum(total)::text  AS "total"
     FROM period_component_totals
-    WHERE payroll_period_id IN (${sql.join(ids.map((id) => sql`${id}`), sql`, `)})
+    WHERE payroll_period_id IN (${sql.join(
+      ids.map((id) => sql`${id}`),
+      sql`, `,
+    )})
     GROUP BY payroll_period_id, component_key
   `);
 
@@ -474,7 +544,7 @@ async function periodChecks(
   const byPeriod = new Map<string, { earnings: number; deductions: number }>();
   for (const row of rows) {
     const sides = byPeriod.get(row.payrollPeriodId) ?? { earnings: 0, deductions: 0 };
-    const category = classifyComponent(row.componentKey);
+    const category = categoryOf(row.componentKey);
     if (isTotalColumn(row.componentKey)) {
       // A total column mapped as a component is on neither side.
     } else if ((EARNING_CATEGORIES as readonly string[]).includes(category)) {

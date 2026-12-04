@@ -1,4 +1,5 @@
 import type { EmployeeRecord, ComparisonOutput, AggregatedSummary } from "./types";
+import type { Category } from "./annual/types";
 import { matchEmployees, type DuplicateEmployeeId } from "./matcher";
 import { diffComponents } from "./differ";
 import { calculateDelta } from "./delta-calculator";
@@ -100,6 +101,15 @@ export interface ComparisonOptions {
   previousPeriod?: PeriodWindow;
   /** A label for the previous period, for the "first full period" note. */
   previousPeriodLabel?: string;
+  /**
+   * The company's saved answer for what a component is, from
+   * `component_categories`, falling back to the built-in vocabulary.
+   *
+   * The upload gate and the annual engine have always honoured these answers;
+   * the comparison did not, so a US register whose "Regular Earnings" was
+   * answered `base_salary` had its base pay computed from leave alone.
+   */
+  categoryOf?: (componentKey: string) => Category;
 }
 
 type AnomalyFlag = NonNullable<ComparisonOutput["anomalyFlags"]>[number];
@@ -180,7 +190,6 @@ const MOVEMENT_FLAGS = new Set([
  *   register are exactly the thing it exists to catch.
  */
 
-
 export function runComparison(
   currentEmployees: EmployeeRecord[],
   previousEmployees: EmployeeRecord[],
@@ -243,12 +252,11 @@ export function runComparison(
       anomalyFlags: null,
     };
 
-    const detected = detectAnomalies(
-      pair.current,
-      pair.previous,
-      comparisonOutput,
-      { tolerances: opts.tolerances, decimals },
-    );
+    const detected = detectAnomalies(pair.current, pair.previous, comparisonOutput, {
+      tolerances: opts.tolerances,
+      decimals,
+      categoryOf: opts.categoryOf,
+    });
 
     const anomalyFlags = applyLifeEvent(detected, event, opts.previousPeriodLabel);
 
@@ -257,7 +265,7 @@ export function runComparison(
     return comparisonOutput;
   });
 
-  const summary = aggregateResults(results, decimals);
+  const summary = aggregateResults(results, decimals, opts.categoryOf);
 
   return { results, summary };
 }
