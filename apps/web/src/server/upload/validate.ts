@@ -1,6 +1,7 @@
 import {
   reconcileRegister,
   runPaydaySuperCheck,
+  runUsStatutoryCheck,
   checkControlTotals,
   describeBreach,
   openQuestionsFor,
@@ -24,6 +25,8 @@ import {
   type ReconciliationReport,
   type ControlTotals,
   type ControlTotalCheck,
+  type UsStatutoryReport,
+  type UsYearToDate,
 } from "@saas/payroll-core";
 import { formatMoney } from "@/components/annual/annual-utils";
 
@@ -129,6 +132,21 @@ interface ValidationResult {
    * Empty when no FLSA column is mapped, which is every non-US register.
    */
   exemptOvertime: ExemptOvertimeRow[];
+  /**
+   * The US statutory checks (review PR 5.3): the Social Security wage base
+   * both sides, the 402(g) deferral limit and Additional Medicare.
+   *
+   * `null` when the caller did not supply the company and the period, exactly
+   * as `paydaySuper` is — and for the same reason: guessing a jurisdiction is
+   * the one thing the spec says not to do quietly.
+   *
+   * **Never an error.** Every figure in it says what the uploaded registers
+   * show, not that anybody under-withheld (US spec 8), so it cannot block an
+   * upload. A finding that PO-0101's Social Security is 3,979.60 past the 2026
+   * maximum is the employer's own figure, and refusing their file over it
+   * would be refusing it over a conclusion Clarivo is not entitled to draw.
+   */
+  usStatutory: UsStatutoryReport | null;
 }
 
 export interface ExemptOvertimeRow extends ExemptOvertimeFinding {
@@ -188,6 +206,27 @@ export interface ValidateOptions {
    * US register is where it was found. Absent, the check does not run.
    */
   period?: { start: string; end: string };
+  /**
+   * The company, the period and the year-to-date figures the US statutory
+   * checks need (review PR 5.3).
+   *
+   * Separate from `paydaySuper` rather than folded into one "jurisdiction"
+   * option, because the two need different things: the Payday Super check is a
+   * single-period question, and every US limit is annual, so this one carries
+   * what the periods already uploaded add up to. `server/us-statutory.ts`
+   * reads those in the one query the review asks for; the figures are passed in
+   * because `validateRows` is pure and sync and they live in Postgres.
+   *
+   * `priorYearToDate` absent means Clarivo holds no earlier period of the year,
+   * which is a fact about the data rather than a reason to skip the check —
+   * `uploadedPeriods` is what makes the resulting total an "at least".
+   */
+  usStatutory?: {
+    company: JurisdictionCompany;
+    period: { start: string; end: string };
+    priorYearToDate?: Readonly<Record<string, UsYearToDate>>;
+    uploadedPeriods?: readonly { start: string; end: string }[];
+  };
 }
 
 export function validateRows(
@@ -651,6 +690,53 @@ export function validateRows(
     }
   }
 
+  /**
+   * The US statutory checks, when the caller said which company and which
+   * period. Gated inside `runUsStatutoryCheck` on two signals — the company,
+   * then a US statutory column on the register — so this call is a no-op for
+   * every company that is not American, and for an American register that
+   * carries only totals.
+   *
+   * Everything it says is a **warning**, for the same reason the Payday Super
+   * findings are. The critical ones are critical about the *figure*, not about
+   * the employer: "Social Security withheld this year in the uploaded periods
+   * is above the 2026 maximum" is money the employer can reclaim, and the
+   * sooner they see it the better — but the file is still theirs to upload.
+   */
+  const usStatutoryOptions = options.usStatutory;
+  const usStatutory =
+    registerRows && usStatutoryOptions
+      ? runUsStatutoryCheck({
+          company: usStatutoryOptions.company,
+          period: usStatutoryOptions.period,
+          rows: registerRows,
+          answeredCategories: options.answeredCategories,
+          priorYearToDate: usStatutoryOptions.priorYearToDate,
+          uploadedPeriods: usStatutoryOptions.uploadedPeriods,
+          // The same formatter every screen uses, so the admin reads
+          // "USD 11,439.00" here and on the dashboard (review PR 7.2).
+          formatMoney: (amount) => formatMoney(amount, options.currencyCode ?? "USD"),
+        })
+      : null;
+
+  if (usStatutory) {
+    for (const warning of usStatutory.warnings) {
+      warnings.push({ message: warning.message, severity: "warning" });
+    }
+    if (usStatutory.status === "ran" && usStatutory.findings.length > 0) {
+      warnings.push({
+        message: `${usStatutory.message} ${usStatutory.basis}`,
+        severity: "warning",
+      });
+      for (const finding of usStatutory.findings) {
+        warnings.push({
+          message: `${finding.employeeId}: ${finding.message}`,
+          severity: "warning",
+        });
+      }
+    }
+  }
+
   return {
     valid: errors.length === 0,
     totalRows: rows.length,
@@ -668,11 +754,20 @@ export function validateRows(
     paydaySuper,
     paidAfterTermination,
     exemptOvertime,
+    usStatutory,
   };
 }
 
-/** The mappings that write a pay component, as both filters below need them. */
-function isComponentMapping(m: Mapping): boolean {
+/**
+ * The mappings that write a pay component, as both filters below need them.
+ *
+ * Exported for `payrollPeriods.checkData`, which has to know a register's
+ * component keys **before** calling this function, to decide whether spending
+ * a query on the US year-to-date figures can buy anything (review PR 5.3). A
+ * second copy of this predicate there would be a second answer to "is this
+ * column money?", able to disagree with the one the gate uses.
+ */
+export function isComponentMapping(m: Mapping): boolean {
   return (
     !m.isEmployeeId &&
     !m.isEmployeeName &&

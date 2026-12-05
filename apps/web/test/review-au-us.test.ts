@@ -101,6 +101,16 @@ const auFlags: {
 
 /** The same three, for the US year. */
 const usPeriodIds: string[] = [];
+/**
+ * What each US register's `checkData` said, keyed by file (review PR 5.3).
+ *
+ * Filled in the same loop that ingests, and **before** each ingest — which
+ * is the order the wizard runs in and the order the check needs: every US
+ * statutory limit is annual, so the year-to-date figures it reads are the
+ * periods already landed. Running all 48 after the fact would hand every
+ * period the whole year's totals and report PO-0101 in January.
+ */
+const usChecks = new Map<string, CheckResult>();
 const usFlags: {
   pair: number;
   employeeId: string;
@@ -614,6 +624,8 @@ describe("the US year, all 48 registers", () => {
         periodEnd: end!,
         ...usControlTotals(file),
       };
+      usChecks.set(file, await periodsCaller(US_USER).checkData(common));
+
       const landed = await periodsCaller(US_USER).ingest({
         ...common,
         periodType: "bi_weekly" as const,
@@ -2718,5 +2730,184 @@ describe("PR 5.7: the Australian base-pay rule says what it can", () => {
   it("computes no hourly rate from an Australian register", () => {
     const rates = auFlags.filter((f) => f.description.includes("Hourly rate"));
     expect(rates).toEqual([]);
+  });
+});
+
+/**
+ * **Review PR 5.3: the US statutory checks.**
+ *
+ * U1, and the review's own summary of it: Social Security keeps being
+ * withheld and matched for the CEO, PO-0101, after he passes the 2026 wage
+ * base — and he passes it in the fortnight **nobody uploaded**. Clarivo had no
+ * US statutory checks at all, so 3,979.60 of over-withholding each side sat on
+ * the registers with nothing in the product looking at it.
+ *
+ * These assertions read `usChecks`, which is what `checkData` said about each
+ * register **before** it landed. That is the wizard's own order and the only
+ * one the checks mean anything in: year-to-date means the periods uploaded so
+ * far, not the whole year.
+ */
+describe("PR 5.3: the Social Security wage base, and the year nobody finished", () => {
+  type UsReport = NonNullable<CheckResult["usStatutory"]>;
+  type Finding = UsReport["findings"][number];
+
+  const reportFor = (file: string): UsReport => usChecks.get(file)!.usStatutory!;
+
+  /** Every finding of a code, in upload order, with the file that raised it. */
+  const found = (code: Finding["code"]) =>
+    US_FILES.flatMap((file) =>
+      reportFor(file)
+        .findings.filter((f) => f.code === code)
+        .map((f) => ({ file, ...f })),
+    );
+
+  const yearOf = (year: string) =>
+    US_FILES.filter((file) => reportFor(file).taxYear === year);
+
+  it("runs on all 48 registers, and says which country and which year", () => {
+    expect(US_FILES.filter((f) => reportFor(f).status === "ran")).toHaveLength(48);
+
+    // Review item 6: the panel carries a basis line, as the Payday Super
+    // report does, and item 4: it says the year was decided by period end.
+    const first = reportFor(US_FILES[0]!);
+    expect(first.basis).toBe("Based on this company being set to the United States.");
+    expect(first.yearNote).toContain("placed by its end date");
+    expect(first.yearNote).toContain("the pay date is what decides");
+  });
+
+  /**
+   * **The review's acceptance, to the period.** The first register over the
+   * base is the one ending 5 Sep 2026 — the fortnight *after* the missing one
+   * — and every register after it is over too, because a year-to-date total
+   * does not come back down.
+   */
+  it("flags PO-0101 in every uploaded 2026 period from the one ending 5 Sep", () => {
+    const his = found("social_security_over_maximum");
+
+    expect(his.map((f) => f.file)).toEqual([
+      "payroll_2026-08-23_to_2026-09-05.csv",
+      "payroll_2026-09-06_to_2026-09-19.csv",
+      "payroll_2026-09-20_to_2026-10-03.csv",
+      "payroll_2026-10-04_to_2026-10-17.csv",
+      "payroll_2026-10-18_to_2026-10-31.csv",
+      "payroll_2026-11-01_to_2026-11-14.csv",
+    ]);
+    expect([...new Set(his.map((f) => f.employeeId))]).toEqual(["PO-0101"]);
+    expect([...new Set(his.map((f) => f.severity))]).toEqual(["critical"]);
+  });
+
+  /**
+   * **USD 3,979.60, counted once.** `over` is the share of the excess this
+   * period added, so the six periods sum to the real figure visible in the
+   * uploaded registers (15,418.60 less the 11,439.00 maximum). The cumulative
+   * `overYearToDate` would sum to 13,835.40, which is the same money counted
+   * six times, and it is the figure a per-period total gets wrong.
+   */
+  it("puts USD 3,979.60 on the year, counting each period's share once", () => {
+    const his = found("social_security_over_maximum");
+    const over = his.reduce((sum, f) => sum + f.over, 0);
+
+    expect(Math.round(over * 100) / 100).toBe(3979.6);
+    expect(his[0]?.over).toBeCloseTo(632.2, 2);
+    expect(his[his.length - 1]?.overYearToDate).toBeCloseTo(3979.6, 2);
+  });
+
+  /**
+   * **The missing fortnight, named.** Every year-to-date figure Clarivo can
+   * compute from an incomplete year is a floor, so the sentence says "at
+   * least" — and it says *which* period is absent, because 9–22 Aug is where
+   * the base was actually crossed and that is the fact a payroll manager needs
+   * to go and look at.
+   */
+  it("names 9–22 Aug 2026 as the fortnight nobody uploaded", () => {
+    const first = found("social_security_over_maximum")[0]!;
+
+    expect(first.message).toBe(
+      `Social Security withheld this year in the uploaded periods is ${formatMoney(12_071.2, "USD")}, ` +
+        `above the 2026 maximum of ${formatMoney(11_439, "USD")} — at least ${formatMoney(632.2, "USD")} over. ` +
+        "The period 9–22 Aug 2026 is not uploaded and is the likely crossing point.",
+    );
+    expect(first.incomplete).toBe(true);
+    expect(reportFor(first.file).gaps).toEqual([
+      { start: "2026-08-09", end: "2026-08-22" },
+    ]);
+
+    // And it reaches the panel, as a warning rather than an error: the figures
+    // are the employer's own and the file is theirs to upload.
+    const check = usChecks.get(first.file)!;
+    expect(check.errors).toEqual([]);
+    expect(check.warnings.some((w) => w.message.includes(`PO-0101: ${first.message}`))).toBe(
+      true,
+    );
+  });
+
+  /**
+   * **The employer's half is checked on its own** (review item 2), rather than
+   * assumed to match the employee's. On these registers the two do match,
+   * which is exactly why assuming it would never have been caught — and the
+   * money at stake is both halves, because the employer reclaims both.
+   */
+  it("checks the employer's own column, for the same 3,979.60", () => {
+    const employer = found("employer_social_security_over_maximum");
+
+    expect(employer).toHaveLength(6);
+    expect(Math.round(employer.reduce((sum, f) => sum + f.over, 0) * 100) / 100).toBe(3979.6);
+    expect(employer[0]?.message).toContain("Employer Social Security for this employee");
+    expect(employer[0]?.message).toContain("stops at the same wage base");
+
+    // Both halves on the one period, so `totals.over` is the period's money.
+    const report = reportFor("payroll_2026-11-01_to_2026-11-14.csv");
+    expect(report.totals.critical).toBe(2);
+    expect(report.totals.over).toBeCloseTo(1338.96, 2);
+  });
+
+  /**
+   * **Nobody is flagged in 2025, and PO-0101 is the reason the tolerance
+   * exists.** His 2025 Social Security totals 10,918.21 against a 10,918.20
+   * maximum: one cent, across 26 periods of per-period rounding. Half a cent a
+   * period is 0.13, so the cent is inside it — and a check without that
+   * tolerance would open the year with a critical finding about a cent.
+   */
+  it("flags nobody in the 2025 tax year, including PO-0101's cent", () => {
+    const files = yearOf("2025");
+    expect(files).toHaveLength(26);
+    for (const file of files) expect(reportFor(file).findings).toEqual([]);
+  });
+
+  /**
+   * **No 401(k) flag and no Additional Medicare flag in either year**, which is
+   * the rest of the review's acceptance. PO-0101's deferrals peak at 22,488.28
+   * in 2025 and 20,292.64 in 2026, inside both limits; and the generator
+   * withholds the 0.9% correctly once he passes 200,000, which shows up as his
+   * Medicare column standing above the employer's.
+   */
+  it("raises no deferral and no Additional Medicare finding anywhere", () => {
+    expect(found("elective_deferral_over_limit")).toEqual([]);
+    expect(found("additional_medicare_not_withheld")).toEqual([]);
+  });
+
+  /**
+   * **No cross-over, both directions** — the review's last acceptance line.
+   * The two checks gate on the company first, so an Australian year produces
+   * no US output and an American one produces no Payday Super output, with no
+   * register-shaped coincidence able to turn either on.
+   */
+  it("produces no Payday Super output for the US year", () => {
+    for (const file of US_FILES) {
+      expect(usChecks.get(file)!.paydaySuper?.status).toBe("not_australian");
+      expect(usChecks.get(file)!.paydaySuper?.employees).toEqual([]);
+    }
+  });
+
+  it("produces no US statutory output for the Australian year", () => {
+    for (const month of AU_MONTHS) {
+      const report = checks.get(month.file)!.usStatutory;
+      expect(report?.status).toBe("not_american");
+      expect(report?.findings).toEqual([]);
+      // And no warning either: the AU register carries no OASDI, Medicare or
+      // 401(k) column, so there is nothing a wrong jurisdiction would hide.
+      expect(report?.warnings).toEqual([]);
+      expect(report?.basis).toBe("Based on this company being set to Australia, not the United States.");
+    }
   });
 });

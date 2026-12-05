@@ -16,6 +16,8 @@ import {
   roundToMinorUnits,
   EARNING_CATEGORIES,
   EMPLOYEE_DEDUCTION_CATEGORIES,
+  isUsCompany,
+  usStatutoryKeysOf,
   type Category,
 } from "@saas/payroll-core";
 import {
@@ -30,7 +32,8 @@ import { parseRows } from "../parse-rows";
 import { explainsSchemaDrift } from "../schema-drift";
 import { CategoryEnum } from "../categories";
 import { companyJurisdiction } from "../company-jurisdiction";
-import { validateRows } from "../upload/validate";
+import { readUsYearToDate } from "../us-statutory";
+import { isComponentMapping, validateRows } from "../upload/validate";
 import { processUpload } from "../upload/processor";
 
 const PeriodType = z.enum(["monthly", "weekly", "bi_monthly", "bi_weekly"]);
@@ -251,6 +254,39 @@ export const payrollPeriodsRouter = router({
       // never saw the country onboarding had stored and every basis line read
       // "Clarivo has no country setting yet". Same statement, same cost.
       const jurisdiction = await companyJurisdiction(ctx.db, ctx.companyId);
+      const answered = await answeredCategories(ctx.db, ctx.companyId, input.mappings);
+
+      /**
+       * **Review PR 5.3: the year-to-date figures the US statutory checks
+       * need**, in one query and only when they can be used.
+       *
+       * Three conditions, each of which makes the query pointless rather than
+       * merely wasteful: the caller has to have sent the period's dates (the
+       * limits are annual and the year comes from the period end); the company
+       * has to read as American (gate 1); and the register has to carry a
+       * column a US statutory rule claimed (gate 2, decided inside
+       * `readUsYearToDate` off the same key lists it sums). Outside those,
+       * `checkData` costs exactly what it did before.
+       *
+       * **The check itself still runs**, with no prior figures. That is the
+       * difference that matters: a register carrying OASDI columns on a
+       * company Clarivo does not read as American is the loud half of a
+       * wrong-jurisdiction match, and skipping the call to save a query it
+       * would not have spent anyway is how that warning goes silent.
+       */
+      const usKeys = usStatutoryKeysOf(
+        input.mappings.filter(isComponentMapping).map((m) => m.mappedComponent),
+        answered,
+      );
+      const usYearToDate =
+        input.periodStart && input.periodEnd && isUsCompany(jurisdiction)
+          ? await readUsYearToDate(ctx.db, {
+              companyId: ctx.companyId,
+              currencyCode: input.currencyCode,
+              period: { start: input.periodStart, end: input.periodEnd },
+              keys: usKeys,
+            })
+          : null;
 
       const validation = validateRows(input.rows, input.mappings, {
         currencyCode: input.currencyCode,
@@ -258,7 +294,7 @@ export const payrollPeriodsRouter = router({
           gross: input.controlTotalGross,
           net: input.controlTotalNet,
         },
-        answeredCategories: await answeredCategories(ctx.db, ctx.companyId, input.mappings),
+        answeredCategories: answered,
         // Review PR 5.2: the window every date-against-period check needs.
         // Not gated on jurisdiction — being paid after a termination date is
         // not an Australian question, and a US register is where it was found.
@@ -271,6 +307,18 @@ export const payrollPeriodsRouter = router({
             ? {
                 company: jurisdiction ?? { country: null, currencyCode: null },
                 period: { start: input.periodStart, end: input.periodEnd },
+              }
+            : undefined,
+        // Review PR 5.3. The dates are the only requirement: the two gates
+        // live inside `runUsStatutoryCheck`, and the prior figures are absent
+        // exactly where there was no query worth spending.
+        usStatutory:
+          input.periodStart && input.periodEnd
+            ? {
+                company: jurisdiction ?? { country: null, currencyCode: null },
+                period: { start: input.periodStart, end: input.periodEnd },
+                priorYearToDate: usYearToDate?.priorYearToDate,
+                uploadedPeriods: usYearToDate?.uploadedPeriods,
               }
             : undefined,
       });
@@ -292,6 +340,9 @@ export const payrollPeriodsRouter = router({
         // Review PR 5.2: raised before the period lands, never blocking it.
         paidAfterTermination: validation.paidAfterTermination,
         exemptOvertime: validation.exemptOvertime,
+        // Review PR 5.3: shown on the panel the way the Payday Super report is,
+        // with its own basis line and the note about which year it measured.
+        usStatutory: validation.usStatutory,
       };
     }),
 
