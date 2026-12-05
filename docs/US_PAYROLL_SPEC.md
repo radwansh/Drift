@@ -29,10 +29,13 @@ were not opened by hand, so a figure quoted here is as good as that tool's
 reading of the page and no better.
 
 `IRS Notice 2025-67` is cited by `samples/us-biweekly-2025-2026/README.md` for
-the 2026 retirement limits. **The notice itself was not reached here**; the
-$24,500 deferral limit was confirmed from the IRS's own retirement-topics and
-COLA pages instead, which is a weaker citation for the same number and is marked
-as such below.
+the 2026 retirement limits, and **it has now been read**: the notice PDF was
+fetched from `https://www.irs.gov/pub/irs-drop/n-25-67.pdf` and its own text
+extracted from the file, so every retirement figure below is quoted from the
+primary document rather than from a page that repeats it. Section 3.1 is that
+reading, limit by limit. The figures in section 2 are still the search tool's
+reading of the SSA and IRS pages named — re-checked on 5 December 2026 against
+the same pages, which still give $184,500 and $11,439.00 for 2026.
 
 Statutory rates change every year. Nothing here is stated from memory, and
 nothing here is hard-coded into the product — the classifier places columns and
@@ -108,10 +111,9 @@ net pay, and `reconcile.ts`'s identity 2 balances either way.
 
 - **401(k), 403(b), 457(b), Roth 401(k), SIMPLE and SEP IRAs, the TSP.** The
   employee's elective deferral. The 2026 limit is **$24,500**, up from $23,500
-  in 2025 **(IRS, "Retirement topics — 401(k) and profit-sharing plan
-  contribution limits" and the COLA-increases table; `Notice 2025-67` is the
-  primary source and was not reached here)**. A Roth deferral is post-tax and a
-  traditional one is pre-tax; both are `other_deduction`.
+  in 2025 **(IRS Notice 2025-67, the section 402(g)(1) limitation; read from the
+  notice, see 3.1)**. A Roth deferral is post-tax and a traditional one is
+  pre-tax; both are `other_deduction`.
 - **The employer match** is an employer cost outside gross, and it is
   `other_employer_cost` and **not** `social_security_employer`: it is not a
   statutory contribution, and putting it on the statutory line would overstate
@@ -124,6 +126,47 @@ net pay, and `reconcile.ts`'s identity 2 balances either way.
   reason.
 - **Employer-paid health insurance** is `other_employer_cost`. It never passes
   through gross.
+
+### 3.1 The 2026 retirement limits, from Notice 2025-67 itself
+
+Every figure in this table is the notice's own sentence, read from the notice
+PDF named in section 0. Each is "increased from … to …" in the notice unless the
+table says it is unchanged, and each cites the Code section the notice cites —
+which is the citation `packages/payroll-core/src/us/rates.ts` should carry when
+it is built, rather than a secondary page.
+
+| Limit | Code section | 2025 | 2026 |
+|---|---|---|---|
+| Elective deferral — 401(k), 403(b), SARSEP, the TSP | 402(g)(1) | $23,500 | **$24,500** |
+| Deferral under a governmental or tax-exempt 457(b) plan — **its own limit**, not added to the one above | 457(e)(15) | $23,500 | **$24,500** |
+| Catch-up, age 50 and over | 414(v)(2)(B)(i) | $7,500 | **$8,000** |
+| Catch-up, ages 60 to 63 | 414(v)(2)(E)(i) | $11,250 | **$11,250**, unchanged |
+| SIMPLE salary-reduction contributions | 408(p)(2)(E)(i)(III) | $16,500 | **$17,000** |
+| SIMPLE catch-up, age 50 and over | 414(v)(2)(B)(ii) | $3,500 | **$4,000** |
+| SIMPLE catch-up, ages 60 to 63 | 414(v)(2)(E)(ii) | $5,250 | **$5,250**, unchanged |
+| Annual additions, defined contribution | 415(c)(1)(A) | $70,000 | **$72,000** |
+| Roth catch-up wage threshold | 414(v)(7)(A) | $145,000 | **$150,000** |
+
+**The Roth catch-up threshold is a prior-year figure, and the notice labels it by
+the year of the wages rather than the year of the contribution.** Notice 2025-67
+raises "the Roth catch-up wage threshold **for 2025**, which under section
+414(v)(7)(A) is used to determine whether an individual's catch-up contributions
+to an applicable employer plan … **for 2026** must be designated as Roth
+contributions", from $145,000 to $150,000. So a 2026 catch-up must be Roth when
+the participant's **2025** wages with that employer were above $150,000 — not
+when their 2026 wages are, and not against the $155,000 that Notice 2026-66 sets
+for 2026 wages and therefore for 2027 catch-ups **(IRS, Notice 2026-66, read
+through a search tool)**. Choosing the wrong one of those two numbers is the
+mistake this paragraph exists to prevent.
+
+Which wages, the notice does not say; the final regulations do. **FICA wages for
+the preceding calendar year from the participant's own common-law employer —
+Form W-2 box 3 — and not aggregated across unrelated employers (T.D. 10033,
+Internal Revenue Bulletin 2025-40, 29 September 2025) (IRS, read through a
+search tool, not opened).** That is a year-end figure from a different document,
+so it is one of the things section 8 means: Clarivo cannot decide from a
+register whether a particular employee's catch-up had to be Roth, and a message
+about the deferral limit may state the rule and must not assert the breach.
 
 ---
 
@@ -378,8 +421,18 @@ breach. Clarivo states what the register shows.
   and "COLA increases for dollar limitations on benefits and contributions" —
   https://www.irs.gov/retirement-plans/plan-participant-employee/retirement-topics-401k-and-profit-sharing-plan-contribution-limits
   **(same)**
-- IRS Notice 2025-67, cited by the fixtures for the 2026 retirement limits —
-  **not reached in this session**
+- IRS Notice 2025-67, *2026 Amounts Relating to Retirement Plans and IRAs, as
+  Adjusted for Changes in Cost-of-Living* —
+  https://www.irs.gov/pub/irs-drop/n-25-67.pdf **(the PDF was fetched and its
+  own text read; the source for every figure in 3.1)**
+- IRS, final regulations on SECURE 2.0 section 603 catch-up contributions,
+  T.D. 10033 — Internal Revenue Bulletin 2025-40, https://www.irs.gov/irb/2025-40_IRB
+  **(read through a search tool, not opened)**
+- IRS, "Questions and answers for the Additional Medicare Tax" —
+  https://www.irs.gov/businesses/small-businesses-self-employed/questions-and-answers-for-the-additional-medicare-tax
+  **(same)**
+- SSA, "Social Security Announces 2.8 Percent Benefit Increase for 2026" —
+  https://www.ssa.gov/news/en/press/releases/2025-10-24.html **(same)**
 - `samples/us-biweekly-2025-2026/README.md` — the fixtures' own answer key,
   which carries the same figures and the six planted problems
 - `docs/AU_PAYROLL_SPEC.md` — the precedent this document follows
