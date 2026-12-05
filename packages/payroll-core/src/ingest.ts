@@ -26,9 +26,17 @@
  * the CHECK in migration 0010 and the `employee_snapshots` column names, and a
  * second copy would drift from them silently.
  */
-import { SNAPSHOT_FIELDS, isSnapshotField, type SnapshotField } from "@saas/types";
+import {
+  SNAPSHOT_FIELDS,
+  isSnapshotField,
+  type SnapshotField,
+  PERIOD_FIELDS,
+  isPeriodField,
+  type PeriodField,
+} from "@saas/types";
 
 export { SNAPSHOT_FIELDS, isSnapshotField, type SnapshotField };
+export { PERIOD_FIELDS, isPeriodField, type PeriodField };
 
 /** What a column's two-part dates turned out to mean. */
 export type DateOrder = "iso" | "dmy" | "mdy";
@@ -307,6 +315,11 @@ export function readDimensionValue(cell: unknown): string | null {
 /** What a header looks like it records. `null` when it looks like pay. */
 export type SuggestedRole =
   | { kind: "snapshotField"; field: SnapshotField }
+  /**
+   * Review PR 5.8: a fact about the **period**, not about the person on the
+   * row. Today the pay date alone.
+   */
+  | { kind: "periodField"; field: PeriodField }
   | { kind: "dimension"; name: string };
 
 interface RoleRule {
@@ -400,6 +413,29 @@ const ROLE_RULES: readonly RoleRule[] = [
   { words: ["date", "embauche"], role: { kind: "snapshotField", field: "hire_date" } },
   { words: ["date", "entree"], role: { kind: "snapshotField", field: "hire_date" } },
   { words: ["seniority", "date"], role: { kind: "snapshotField", field: "hire_date" } },
+
+  /**
+   * **Review PR 5.8: the pay date.** `docs/AU_PAYROLL_SPEC.md` section 4.2
+   * starts the Payday Super clock on the day the employee is paid, so the
+   * column has to be recognised rather than left for an admin to find in a
+   * list of forty headings.
+   *
+   * After the hire and termination rules on purpose, and not before them: a
+   * `Pay Period End Date` carries both `pay`+`date` and `end`+`date`, and
+   * whichever rule is declared first claims it. The existing reading is the
+   * one every register already got, so the new rules are declared where they
+   * cannot change it.
+   *
+   * No `MONEY_WORDS` veto, although `pay`, `payment` and `paid` are all on
+   * that list: the veto is for the broad **single-word** rules, and each of
+   * these pairs a money word with `date` or `day`. A money column is not
+   * called `Pay Date`.
+   */
+  { words: ["pay", "date"], role: { kind: "periodField", field: "pay_date" } },
+  { words: ["payment", "date"], role: { kind: "periodField", field: "pay_date" } },
+  { words: ["paid", "date"], role: { kind: "periodField", field: "pay_date" } },
+  { words: ["pay", "day"], role: { kind: "periodField", field: "pay_date" } },
+  { words: ["date", "paiement"], role: { kind: "periodField", field: "pay_date" } },
 
   { words: ["fte"], role: { kind: "snapshotField", field: "fte" } },
   { words: ["full", "time", "equivalent"], role: { kind: "snapshotField", field: "fte" } },

@@ -13,6 +13,7 @@ import {
   classifyComponent,
   minorUnits,
   isSnapshotField,
+  isPeriodField,
   CATEGORY_LABELS,
   type Category,
   type ColumnValueReading,
@@ -41,6 +42,8 @@ interface Mapping {
   /** Step 9: a column recorded as a date, an FTE or a dimension is not money. */
   snapshotField?: string | null;
   dimensionName?: string | null;
+  /** Review PR 5.8: a column holding the period's pay date is not money. */
+  periodField?: string | null;
 }
 
 interface ValidationError {
@@ -775,6 +778,7 @@ export function isComponentMapping(m: Mapping): boolean {
     !m.isGrossSalary &&
     !m.isNetSalary &&
     !isSnapshotField(m.snapshotField) &&
+    !isPeriodField(m.periodField) &&
     !(m.dimensionName && m.dimensionName.trim().length > 0) &&
     m.mappedComponent !== "" &&
     m.mappedComponent !== "ignore"

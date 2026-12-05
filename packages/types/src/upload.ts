@@ -28,9 +28,33 @@ export function isSnapshotField(value: unknown): value is SnapshotField {
  * exclusive in the database; the writer drops the dimension when a field is
  * set rather than letting the insert fail.
  */
+/**
+ * **Period fields** (review PR 5.8, migration 0015): what a column says about
+ * the whole period rather than about one person.
+ *
+ * `pay_date` is the QE day — `docs/AU_PAYROLL_SPEC.md` section 4.2 starts the
+ * Payday Super clock on the day the employee is **paid**, which is neither the
+ * period end nor the run's processing date. Most Australian exports carry it on
+ * every row, which is why it arrives as a column at all.
+ *
+ * Deliberately not a member of `SNAPSHOT_FIELDS`: those strings are the column
+ * names on `employee_snapshots` and are enforced as such by 0010's CHECK. A
+ * closed set of one is still a set — the alternative is another boolean beside
+ * the five 0010 declined to keep growing.
+ */
+export const PERIOD_FIELDS = ["pay_date"] as const;
+
+export type PeriodField = (typeof PERIOD_FIELDS)[number];
+
+export function isPeriodField(value: unknown): value is PeriodField {
+  return typeof value === "string" && (PERIOD_FIELDS as readonly string[]).includes(value);
+}
+
 export const ColumnRole = {
   snapshotField: z.enum(SNAPSHOT_FIELDS).nullish(),
   dimensionName: z.string().trim().min(1).max(100).nullish(),
+  /** Review PR 5.8. Mutually exclusive with both of the above. */
+  periodField: z.enum(PERIOD_FIELDS).nullish(),
 };
 
 export const ColumnMapping = z.object({

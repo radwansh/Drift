@@ -11,9 +11,13 @@ import {
   readFteColumn,
   readDimensionValue,
   isSnapshotField,
+  isPeriodField,
+  type PeriodField,
   type SnapshotField,
   type ColumnProblem,
+  type PaydaySuperReport,
 } from "@saas/payroll-core";
+import { writePaydaySuperResults } from "../payday-super";
 
 interface Mapping {
   sourceColumn: string;
@@ -29,6 +33,12 @@ interface Mapping {
    */
   snapshotField?: string | null;
   dimensionName?: string | null;
+  /**
+   * Review PR 5.8: the column holds the **period's** pay date rather than
+   * anything about the person on the row. Optional for the same reason as the
+   * two above.
+   */
+  periodField?: string | null;
 }
 
 /** What a column's values could not be read as. Surfaced, never swallowed. */
@@ -57,6 +67,29 @@ interface ProcessInput {
   controlTotalGross?: number | null;
   controlTotalNet?: number | null;
   /**
+   * **Review PR 5.8: the pay date the admin typed**, or null.
+   *
+   * A mapped pay-date column on the register wins over it. Mapping that
+   * column is itself a deliberate answer given in step 3, and the register is
+   * the evidence; the typed date is partly a proposal the wizard filled in
+   * from the company's usual lag, which nobody may have looked at.
+   */
+  payDate?: string | null;
+  /**
+   * **Review PR 5.8: the Payday Super check's result**, from the same
+   * `validateRows` call that gated this import.
+   *
+   * Stored here rather than by the router, so the write lands inside the
+   * guarded block below — before the period is marked `ready`, the way the
+   * per-period aggregates do. A period is never visible without its super
+   * rows, and a failure rolls the whole import back.
+   *
+   * Null when the caller ran no check, which is not the same as a check that
+   * ran and found nothing: the former stores no row at all, and the panel
+   * reports the period as unchecked rather than clean.
+   */
+  paydaySuper?: PaydaySuperReport | null;
+  /**
    * The client to write through. Defaults to the module client via
    * `requireDb()`; a caller inside tRPC passes `ctx.db` so the write is
    * testable against the PGlite harness without `DATABASE_URL` being set.
@@ -76,6 +109,18 @@ interface ProcessResult {
    * column they mapped is not in the data.
    */
   columnIssues: ColumnIssue[];
+  /**
+   * Review PR 5.8: the pay date that was stored, or null for "not known".
+   */
+  payDate: string | null;
+  /** Where it came from: a mapped column, the wizard's field, or nowhere. */
+  payDateSource: "column" | "entered" | null;
+  /**
+   * How many different dates the mapped column held. More than one is a
+   * split pay run, where the earliest was stored — said out loud rather than
+   * resolved silently.
+   */
+  payDateDistinct: number;
 }
 
 export async function processUpload(input: ProcessInput): Promise<ProcessResult> {
@@ -91,11 +136,15 @@ export async function processUpload(input: ProcessInput): Promise<ProcessResult>
   // which for a hire date means a date string summed as money.
   const fieldMappings = new Map<SnapshotField, Mapping>();
   const dimensionMappings: { name: string; mapping: Mapping }[] = [];
+  const periodFieldMappings = new Map<PeriodField, Mapping>();
   for (const m of input.mappings) {
     if (isSnapshotField(m.snapshotField)) {
       // First mapping wins, so two columns claiming one field cannot make the
       // result depend on row order.
       if (!fieldMappings.has(m.snapshotField)) fieldMappings.set(m.snapshotField, m);
+    } else if (isPeriodField(m.periodField)) {
+      // Review PR 5.8. First mapping wins, as above.
+      if (!periodFieldMappings.has(m.periodField)) periodFieldMappings.set(m.periodField, m);
     } else if (m.dimensionName && m.dimensionName.trim().length > 0) {
       dimensionMappings.push({ name: m.dimensionName.trim(), mapping: m });
     }
@@ -109,6 +158,7 @@ export async function processUpload(input: ProcessInput): Promise<ProcessResult>
       !m.isGrossSalary &&
       !m.isNetSalary &&
       !isSnapshotField(m.snapshotField) &&
+      !isPeriodField(m.periodField) &&
       !(m.dimensionName && m.dimensionName.trim().length > 0),
   );
 
@@ -139,6 +189,35 @@ export async function processUpload(input: ProcessInput): Promise<ProcessResult>
 
   const hireDates = datesFor("hire_date");
   const terminationDates = datesFor("termination_date");
+
+  /**
+   * **Review PR 5.8: the period's pay date, from the register.**
+   *
+   * Read with the same column reader the hire and termination dates use, so
+   * an ambiguous column is reported rather than guessed at — a pay date read
+   * month-first instead of day-first is a due date a fortnight out.
+   *
+   * One date for the period, from a column that holds one per row. Where the
+   * rows disagree — a split pay run — the **earliest** is stored and the count
+   * is returned, so the wizard can say so. Earliest because it is the
+   * earliest the window can close: an employer who meets that date meets
+   * every later one, which is the conservative direction for a figure about
+   * an obligation. `payroll_periods` holds one date, so there is no shape
+   * here for per-employee pay dates, and inventing one is not a change this
+   * review asks for.
+   */
+  const payDateFromColumn = (() => {
+    const mapping = periodFieldMappings.get("pay_date");
+    if (!mapping) return { date: null as string | null, distinct: 0 };
+    const reading = readDateColumn(column(mapping));
+    collect(mapping, "pay_date", reading.problems);
+    const dates = [...new Set(reading.values.filter((v): v is string => v !== null))].sort();
+    return { date: dates[0] ?? null, distinct: dates.length };
+  })();
+
+  const payDate = payDateFromColumn.date ?? input.payDate ?? null;
+  const payDateSource: "column" | "entered" | null =
+    payDateFromColumn.date !== null ? "column" : input.payDate ? "entered" : null;
 
   /**
    * `employee_snapshots_dates_ordered` rejects a termination before a hire, and
@@ -218,6 +297,9 @@ export async function processUpload(input: ProcessInput): Promise<ProcessResult>
     periodType: input.periodType,
     periodStart: input.periodStart,
     periodEnd: input.periodEnd,
+    // Review PR 5.8. Null stays null: no pay date means no due date, which
+    // is what the panel says rather than counting from the wrong day.
+    payDate,
     sourceFilename: input.filename,
     currencyCode: input.currencyCode,
     status: "processing",
@@ -259,6 +341,20 @@ export async function processUpload(input: ProcessInput): Promise<ProcessResult>
     // visible without its aggregates.
     await rebuildPeriodComponentTotals(db, period.id);
 
+    /**
+     * Review PR 5.8: the Payday Super result, in the same place and for the
+     * same reason as the aggregates above — before `ready`, so a period is
+     * never visible without it, and inside the guard, so a failure here
+     * rolls the period back rather than leaving it half written.
+     */
+    if (input.paydaySuper) {
+      await writePaydaySuperResults(db, {
+        companyId: input.companyId,
+        payrollPeriodId: period.id,
+        report: input.paydaySuper,
+      });
+    }
+
     await db.update(payrollPeriods)
       .set({ status: "ready" })
       .where(eq(payrollPeriods.id, period.id));
@@ -288,5 +384,10 @@ export async function processUpload(input: ProcessInput): Promise<ProcessResult>
     totalGross,
     totalNet,
     columnIssues,
+    // Review PR 5.8: what was stored, where it came from, and how many
+    // different dates the column held.
+    payDate,
+    payDateSource,
+    payDateDistinct: payDateFromColumn.distinct,
   };
 }

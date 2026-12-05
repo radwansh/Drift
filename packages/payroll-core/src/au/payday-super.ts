@@ -149,8 +149,20 @@ export interface PaydaySuperReport {
     qualifyingEarnings: number;
     expected: number;
     actual: number;
-    /** The sum of the positive shortfalls only. */
+    /** The sum of the positive shortfalls on `below` employees only. */
     shortfall: number;
+    /**
+     * The same sum over the `uncertain` ones (review PR 5.8).
+     *
+     * Kept apart from `shortfall` because it is a different claim: these are
+     * the employees whose answer flips on a column the register cannot settle,
+     * and `shortfall` is measured on the **high** basis, the one where every
+     * uncertain component counts — `docs/AU_PAYROLL_SPEC.md` section 5.5's
+     * default. So the pair reads "certain X, plus up to Y if leave loading
+     * counts", which is what the compliance panel says and is the only
+     * wording that does not resolve a question the ATO has not finalised.
+     */
+    uncertainShortfall: number;
     below: number;
     uncertain: number;
     atOrAbove: number;
@@ -264,6 +276,7 @@ export function runPaydaySuperCheck(input: PaydaySuperInput): PaydaySuperReport 
       expected: 0,
       actual: 0,
       shortfall: 0,
+      uncertainShortfall: 0,
       below: 0,
       uncertain: 0,
       atOrAbove: 0,
@@ -527,6 +540,7 @@ export function runPaydaySuperCheck(input: PaydaySuperInput): PaydaySuperReport 
     expected: round(sum(counted.map((e) => e.expected))),
     actual: round(sum(counted.map((e) => e.actual))),
     shortfall: round(sum(below.map((e) => e.shortfall))),
+    uncertainShortfall: round(sum(uncertain.map((e) => Math.max(0, e.shortfall)))),
     below: below.length,
     uncertain: uncertain.length,
     atOrAbove: employees.filter((e) => e.outcome === "at_or_above").length,

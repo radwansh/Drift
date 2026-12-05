@@ -525,6 +525,7 @@ describe("tolerance and totals (spec 7.5)", () => {
       expected: 960,
       actual: 880,
       shortfall: 80,
+      uncertainShortfall: 0,
       below: 1,
       uncertain: 0,
       atOrAbove: 1,

@@ -57,6 +57,13 @@ import { listStatus } from "@/components/employee-file/employee-columns";
 const SAMPLES = path.resolve(import.meta.dirname, "../../../samples/au-construction-fy2027");
 
 /** July 2026 to June 2027, in order. The fiscal year starts in July. */
+/**
+ * Review PR 5.8: the day July's register was paid. Three days after the
+ * period end, which is an ordinary Australian monthly arrangement — and a
+ * Monday, so the seventh business day is a clean count.
+ */
+const AU_JULY_PAY_DATE = "2026-08-03";
+
 const AU_MONTHS = [
   { file: "payroll_2026_07_july.csv", start: "2026-07-01", end: "2026-07-31" },
   { file: "payroll_2026_08_august.csv", start: "2026-08-01", end: "2026-08-31" },
@@ -316,6 +323,16 @@ beforeAll(async () => {
       ...common,
       periodType: "monthly" as const,
       filename: path.basename(month.file),
+      /**
+       * **Review PR 5.8: July alone carries a pay date.**
+       *
+       * These registers have no pay-date column, so the wizard's field is the
+       * only route — and an admin who filled it in once and then stopped is
+       * the realistic case, not a theoretical one. It gives both states in one
+       * year: one period with a due date, eleven that read "not known" rather
+       * than counting from the period end.
+       */
+      payDate: month.file === AU_MONTHS[0]?.file ? AU_JULY_PAY_DATE : null,
     });
     periodIds.push(landed.periodId);
   }
@@ -2994,5 +3011,153 @@ describe("PR 5.4: the employer 401(k) match that stopped", () => {
       range: "full_year",
     });
     expect(file.flags.filter((f) => f.type === "employer_match_stopped")).toEqual([]);
+  });
+});
+
+/**
+ * **Review PR 5.8: the Payday Super results are kept, and the pay date is
+ * recorded.**
+ *
+ * Only the wizard's `checkData` ran the check and nothing stored it, so the
+ * moment the modal closed the year's findings existed nowhere: no panel could
+ * read them, and re-opening the page showed nothing. And with no pay date
+ * there was no due date either — the spec's section 4.2 starts the clock on
+ * the day the employee is **paid**.
+ */
+describe("PR 5.8: the stored super position, and the pay date", () => {
+  const panel = () => annualCaller().getSuperCompliance({ year: 2026 });
+
+  /**
+   * The money, which is what the owner reads. The answer key puts the three
+   * super mistakes at AUD 11,312.46 together; the check calls 10,584.31
+   * outright and leaves 728.15 resting on whether leave loading counts towards
+   * qualifying earnings, which the ATO's draft guidance has not finalised.
+   *
+   * The two are kept apart all the way through — two columns on the check row,
+   * two totals here — because they are different claims. `exposure` is the sum,
+   * for the tile that asks "how much is at stake".
+   */
+  it("reports 10,584.31 certain plus up to 728.15, together 11,312.46", async () => {
+    const report = await panel();
+
+    expect(report.totals.shortfall).toBeCloseTo(10_584.31, 2);
+    expect(report.totals.uncertainShortfall).toBeCloseTo(728.15, 2);
+    expect(report.totals.exposure).toBeCloseTo(11_312.46, 2);
+  });
+
+  /**
+   * **It survives the page reload**, which is the whole point: these figures
+   * come from `payday_super_checks`, written at ingest, not from re-running the
+   * check on rows the browser happens to still hold.
+   */
+  it("still shows QH-1008's 57.50 in July, read back from the database", async () => {
+    const report = await panel();
+    const july = report.periods.find((p) => p.periodEnd === "2026-07-31");
+
+    expect(july?.status).toBe("ran");
+    expect(july?.financialYear).toBe("2026-27");
+    expect(july?.chargePercentage).toBe(12);
+
+    const his = report.findings.filter(
+      (f) => f.payrollPeriodId === july?.payrollPeriodId && f.employeeExternalId === "QH-1008",
+    );
+    expect(his).toHaveLength(1);
+    expect(his[0]?.shortfall).toBeCloseTo(57.5, 2);
+    expect(his[0]?.outcome).toBe("below");
+  });
+
+  /** Twelve periods checked, and every one of them actually ran. */
+  it("has a stored check for all twelve months and none unchecked", async () => {
+    const report = await panel();
+
+    expect(report.totals.periods).toBe(12);
+    expect(report.totals.ran).toBe(12);
+    expect(report.uncheckedPeriods).toBe(0);
+    expect(report.periods.map((p) => p.periodEnd)).toEqual(AU_MONTHS.map((m) => m.end));
+  });
+
+  /**
+   * **The per-month counts are the same ones `checkData` reported**, from the
+   * stored rows rather than the live check. If these two ever disagreed, one of
+   * them would be measuring a different register from the one that landed.
+   */
+  it("agrees with what the wizard showed, month by month", async () => {
+    const report = await panel();
+
+    expect(report.periods.map((p) => p.below)).toEqual([1, 2, 2, 2, 2, 2, 8, 31, 31, 27, 31, 31]);
+    expect(report.periods[6]?.uncertain).toBe(21);
+  });
+
+  /**
+   * **The due date, and the three things it refuses to say.** Counting Monday
+   * to Friday from Monday 3 August: 4, 5, 6, 7, 10, 11, 12 August. It is the
+   * **earliest** the window can close, because a whole-of-State public holiday
+   * moves it later and Clarivo has no holiday calendar — so the sentence says
+   * so, says "received by the fund", and never says anything was late.
+   */
+  it("counts seven business days from the pay date, and qualifies it", async () => {
+    const report = await panel();
+    const july = report.periods.find((p) => p.periodEnd === "2026-07-31");
+
+    expect(july?.payDate).toBe("2026-08-03");
+    expect(july?.due?.dueDate).toBe("2026-08-12");
+    expect(july?.due?.extendedDueDate).toBe("2026-08-31");
+    expect(july?.due?.message).toContain("at the earliest");
+    expect(july?.due?.message).toContain("received by the fund");
+    expect(july?.due?.message).not.toMatch(/paid late|overdue|breach/i);
+  });
+
+  /**
+   * **And no due date where no pay date was given**, which is eleven of the
+   * twelve here and every period uploaded before migration 0015. A date
+   * counted from the period end would be a confident wrong deadline.
+   */
+  it("reports no due date for the months with no pay date", async () => {
+    const report = await panel();
+
+    expect(report.periodsWithoutPayDate).toBe(11);
+    for (const period of report.periods) {
+      if (period.periodEnd === "2026-07-31") continue;
+      expect(period.payDate, `${period.periodEnd} has a pay date`).toBeNull();
+      expect(period.due, `${period.periodEnd} has a due date`).toBeNull();
+    }
+  });
+
+  /**
+   * **Every employee row the panel can open**, and only the three outcomes
+   * worth storing. An `at_or_above` row is the absence of a finding: it is
+   * counted on the check row, and a row a fortnight per employee to record
+   * that nothing happened would be the largest table in the product.
+   */
+  it("stores the below, uncertain and not-checkable rows and nothing else", async () => {
+    const report = await panel();
+
+    const outcomes = new Set(report.findings.map((f) => f.outcome));
+    expect([...outcomes].sort()).toEqual(["below", "uncertain"]);
+    expect(report.findings.filter((f) => f.outcome === "below")).toHaveLength(
+      report.periods.reduce((t, p) => t + p.below, 0),
+    );
+    expect(report.findings.filter((f) => f.outcome === "uncertain")).toHaveLength(21 + 1);
+
+    // The columns the answer rests on travel with it: "uncertain" without them
+    // is a figure nobody can act on.
+    const uncertain = report.findings.find((f) => f.outcome === "uncertain");
+    expect(uncertain?.uncertainKeys.length ?? 0).toBeGreaterThan(0);
+  });
+
+  /**
+   * **Nothing stored for a company the check does not run for.** The US year
+   * has 48 registers, no super column and no Australian anything, so its
+   * twelve checks record `no_super_column` and not one finding — which is not
+   * the same as a clean position, and reads differently on the panel.
+   */
+  it("stores the US year's checks as not run, with no findings", async () => {
+    const report = await annualCaller(US_USER).getSuperCompliance({ year: 2026 });
+
+    expect(report.findings).toEqual([]);
+    expect(report.totals.shortfall).toBe(0);
+    expect(report.totals.ran).toBe(0);
+    expect(report.totals.periods).toBeGreaterThan(0);
+    expect(new Set(report.periods.map((p) => p.status))).toEqual(new Set(["not_australian"]));
   });
 });

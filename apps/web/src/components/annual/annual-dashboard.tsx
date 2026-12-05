@@ -17,6 +17,9 @@ import { AnnualKpiCards } from "@/components/annual/annual-kpi-cards";
 import { AnnualPeriodsChart } from "@/components/annual/annual-periods-chart";
 import { AnnualBridge } from "@/components/annual/annual-bridge";
 import { AnnualStatutory } from "@/components/annual/annual-statutory";
+// Review PR 5.8: the stored Payday Super position. Renders nothing for a
+// company whose periods the check does not run for.
+import { AnnualSuper } from "@/components/annual/annual-super";
 import { AnnualHeadcountChart } from "@/components/annual/annual-headcount-chart";
 import { AnnualCategories } from "@/components/annual/annual-categories";
 import { AnnualAbsences } from "@/components/annual/annual-absences";
@@ -287,6 +290,14 @@ export function AnnualDashboard({
             <AnnualBridge summary={summary} />
             <AnnualStatutory summary={summary} />
           </div>
+
+          {/*
+            Review PR 5.8. Below the statutory panel, because it is the same
+            subject read a different way: that one is what the year cost in tax
+            and social security, this is where one of those figures is short of
+            what the register's own qualifying earnings imply.
+          */}
+          <AnnualSuper year={year} currency={summary.currency} />
 
           <AnnualYoY summary={summary} />
 
