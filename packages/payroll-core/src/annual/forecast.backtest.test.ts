@@ -46,29 +46,65 @@ const COLUMNS = [
 /** [gross, net, headcount, ...one total per column, in COLUMNS order]. */
 const MONTHS_2025: readonly (readonly number[])[] = [
   // jan
-  [1366252.57, 1064564.09, 132, 1023763.18, 184277.38, 41800.0, 19800.0, 0.0, 54926.22, 6964.81, 34720.98, 99.0, 61.5, 215302.63, 75413.14, 9133.25, 1839.46, 117732.74, 34460.0],
+  [
+    1366252.57, 1064564.09, 132, 1023763.18, 184277.38, 41800.0, 19800.0, 0.0, 54926.22, 6964.81,
+    34720.98, 99.0, 61.5, 215302.63, 75413.14, 9133.25, 1839.46, 117732.74, 34460.0,
+  ],
   // feb
-  [1393179.78, 1085545.56, 136, 1051195.36, 189215.17, 43000.0, 20400.0, 0.0, 51400.32, 5236.9, 32732.03, 97.5, 62.5, 218318.16, 77470.56, 9133.25, 2712.25, 120887.43, 35420.0],
+  [
+    1393179.78, 1085545.56, 136, 1051195.36, 189215.17, 43000.0, 20400.0, 0.0, 51400.32, 5236.9,
+    32732.03, 97.5, 62.5, 218318.16, 77470.56, 9133.25, 2712.25, 120887.43, 35420.0,
+  ],
   // mar
-  [2110082.88, 1637088.78, 141, 1090830.13, 196349.43, 44700.0, 21150.0, 588886.06, 83614.21, 57739.36, 26813.69, 908.5, 34.0, 381001.19, 80443.16, 9753.87, 1795.88, 125445.43, 36800.0],
+  [
+    2110082.88, 1637088.78, 141, 1090830.13, 196349.43, 44700.0, 21150.0, 588886.06, 83614.21,
+    57739.36, 26813.69, 908.5, 34.0, 381001.19, 80443.16, 9753.87, 1795.88, 125445.43, 36800.0,
+  ],
   // apr
-  [1586867.14, 1237662.83, 147, 1129272.27, 203269.02, 46400.0, 22050.0, 0.0, 109447.83, 64942.33, 11485.69, 871.0, 34.0, 254119.83, 83326.33, 10177.32, 1580.83, 129866.29, 38180.0],
+  [
+    1586867.14, 1237662.83, 147, 1129272.27, 203269.02, 46400.0, 22050.0, 0.0, 109447.83, 64942.33,
+    11485.69, 871.0, 34.0, 254119.83, 83326.33, 10177.32, 1580.83, 129866.29, 38180.0,
+  ],
   // may
-  [1585830.23, 1234361.08, 152, 1175411.79, 211574.12, 48000.0, 22800.0, 0.0, 112349.77, 5639.63, 10054.92, 80.5, 35.0, 250758.2, 86558.31, 10515.21, 3637.43, 135172.34, 39540.0],
+  [
+    1585830.23, 1234361.08, 152, 1175411.79, 211574.12, 48000.0, 22800.0, 0.0, 112349.77, 5639.63,
+    10054.92, 80.5, 35.0, 250758.2, 86558.31, 10515.21, 3637.43, 135172.34, 39540.0,
+  ],
   // jun
-  [1621842.66, 1266042.55, 158, 1206299.69, 217133.93, 49400.0, 23700.0, 0.0, 105392.06, 5660.9, 14256.08, 105.5, 28.0, 255591.59, 88667.59, 10515.21, 1025.72, 138724.44, 40760.0],
+  [
+    1621842.66, 1266042.55, 158, 1206299.69, 217133.93, 49400.0, 23700.0, 0.0, 105392.06, 5660.9,
+    14256.08, 105.5, 28.0, 255591.59, 88667.59, 10515.21, 1025.72, 138724.44, 40760.0,
+  ],
   // jul
-  [1658951.23, 1282779.49, 157, 1245972.61, 224275.11, 49100.0, 23550.0, 0.0, 106668.92, 7770.6, 1613.99, 95.5, 860.5, 264385.74, 90800.95, 10515.21, 10469.84, 143286.83, 40520.0],
+  [
+    1658951.23, 1282779.49, 157, 1245972.61, 224275.11, 49100.0, 23550.0, 0.0, 106668.92, 7770.6,
+    1613.99, 95.5, 860.5, 264385.74, 90800.95, 10515.21, 10469.84, 143286.83, 40520.0,
+  ],
   // aug
-  [1564450.51, 1214262.91, 143, 1163899.37, 209501.92, 45400.0, 21450.0, 0.0, 114616.39, 8846.13, 736.7, 108.0, 831.5, 252379.85, 84645.45, 11119.25, 2043.05, 133848.4, 37460.0],
+  [
+    1564450.51, 1214262.91, 143, 1163899.37, 209501.92, 45400.0, 21450.0, 0.0, 114616.39, 8846.13,
+    736.7, 108.0, 831.5, 252379.85, 84645.45, 11119.25, 2043.05, 133848.4, 37460.0,
+  ],
   // sep
-  [1614976.96, 1256361.97, 146, 1175873.69, 211657.29, 46000.0, 21900.0, 0.0, 99736.64, 3846.15, 55963.19, 65.0, 31.5, 261242.04, 85543.52, 11119.25, 710.18, 135225.44, 38000.0],
+  [
+    1614976.96, 1256361.97, 146, 1175873.69, 211657.29, 46000.0, 21900.0, 0.0, 99736.64, 3846.15,
+    55963.19, 65.0, 31.5, 261242.04, 85543.52, 11119.25, 710.18, 135225.44, 38000.0,
+  ],
   // oct
-  [1645044.7, 1276773.61, 149, 1193017.27, 214743.14, 46800.0, 22350.0, 0.0, 114195.44, 8895.7, 45043.15, 130.5, 31.5, 266287.83, 86829.28, 11119.25, 4034.73, 137196.96, 38660.0],
+  [
+    1645044.7, 1276773.61, 149, 1193017.27, 214743.14, 46800.0, 22350.0, 0.0, 114195.44, 8895.7,
+    45043.15, 130.5, 31.5, 266287.83, 86829.28, 11119.25, 4034.73, 137196.96, 38660.0,
+  ],
   // nov
-  [1867412.31, 1446572.6, 151, 1222655.97, 220078.1, 47800.0, 22650.0, 0.0, 231056.66, 81352.76, 41818.82, 1377.0, 30.5, 317148.65, 88899.52, 11076.06, 3715.48, 140605.41, 39480.0],
+  [
+    1867412.31, 1446572.6, 151, 1222655.97, 220078.1, 47800.0, 22650.0, 0.0, 231056.66, 81352.76,
+    41818.82, 1377.0, 30.5, 317148.65, 88899.52, 11076.06, 3715.48, 140605.41, 39480.0,
+  ],
   // dec
-  [2151891.03, 1661701.11, 151, 1231960.6, 221752.94, 48100.0, 22650.0, 344665.24, 225297.38, 11165.33, 46299.54, 178.0, 400.0, 383253.99, 89597.37, 11076.06, 6262.5, 141675.45, 39720.0],
+  [
+    2151891.03, 1661701.11, 151, 1231960.6, 221752.94, 48100.0, 22650.0, 344665.24, 225297.38,
+    11165.33, 46299.54, 178.0, 400.0, 383253.99, 89597.37, 11076.06, 6262.5, 141675.45, 39720.0,
+  ],
 ];
 
 const EXPECTED_2025 = generateExpectedPeriods("monthly", 2025);
@@ -95,6 +131,29 @@ function monthInput(index: number): AnnualPeriodInput {
 
 const ALL_MONTHS = MONTHS_2025.map((_, i) => monthInput(i));
 
+/**
+ * One category's keys, each with its twelve monthly totals.
+ *
+ * Review PR 8.1 splits a variable category **per key** rather than on the
+ * summed series, because `bonus_commission` holds an annual bonus and a
+ * monthly commission and they are opposite things. This mirrors that, so the
+ * assertion below still checks the wiring — that `perPeriod` carries the
+ * recurring floor and no one-off content — rather than re-deriving the
+ * arithmetic from a model the engine no longer uses.
+ */
+function keySeries(cat: Category): number[][] {
+  const keys = new Set<string>();
+  for (const p of ALL_MONTHS) {
+    for (const c of p.components) if (classifyComponent(c.key) === cat) keys.add(c.key);
+  }
+  return [...keys].map((key) =>
+    ALL_MONTHS.map((p) => {
+      const total = p.components.find((c) => c.key === key)?.total ?? 0;
+      return cat === "absence_deduction" ? Math.abs(total) : total;
+    }),
+  );
+}
+
 /** One category's twelve monthly totals, through the production classifier. */
 function categorySeries(cat: Category): number[] {
   return ALL_MONTHS.map((p) => {
@@ -116,7 +175,9 @@ function forecastAt(cut: number) {
     method: "run_rate",
     actual,
     remaining: futureExpectedPeriods(actual, EXPECTED_2025, "monthly"),
-    elapsedSlotIndexes: [...coveredSlotIndexes(actual, EXPECTED_2025, "monthly")].sort((a, b) => a - b),
+    elapsedSlotIndexes: [...coveredSlotIndexes(actual, EXPECTED_2025, "monthly")].sort(
+      (a, b) => a - b,
+    ),
     resolve: classifyComponent,
   });
 }
@@ -183,24 +244,43 @@ describe("step 6 backtest: samples/2025, every cut, per category", () => {
 
     // The "after": March's bonus is held back, so the bonus line no longer
     // carries nine months of a payment nobody decided to make.
+    //
+    // 1,348,649.06 since review PR 8.1, up from 1,257,296.24, and the rise
+    // is the point rather than a regression. `bonus_commission` holds two
+    // keys here: `Performance Bonus`, paid in 2 of the 12 months, and
+    // `Sales Commission`, paid in all 12. Splitting the **summed** series
+    // meant March's commission of 83,614 was thrown out with the bonus that
+    // happened the same month, so the run rate was the average of January
+    // and February alone — 53,163 a month. Split per key, the bonus is
+    // still excluded in full and March's commission stays in: 63,313.
+    //
+    // Against the true April-to-December commission of 1,218,761 the old
+    // reading projected 478,467 and this one projects 569,817, so the
+    // forecast moved toward the actual and not away from it.
     const projectedBonus = fullYearAt("bonus_commission", 3);
-    expect(projectedBonus).toBeCloseTo(1_257_296.24, 2);
+    expect(projectedBonus).toBeCloseTo(1_348_649.06, 2);
     expect(projectedBonus).toBeLessThan(smearedFullYear(bonus, 3));
 
     // Gross is now uniformly low rather than accidentally on plan, which is the
     // honest reading of a run rate that has seen neither the July merit review
     // nor the December bonus.
     const projectedGross = summaryAt(3).bridge.fullYear.gross;
-    expect(((projectedGross - ACTUAL_GROSS) / ACTUAL_GROSS) * 100).toBeCloseTo(-11.4, 1);
+    // -10.97% since review PR 8.1, from -11.4%: the commission that was
+    // discarded with March's bonus is back in the run rate, so the
+    // projection is nearer the year it is projecting.
+    expect(((projectedGross - ACTUAL_GROSS) / ACTUAL_GROSS) * 100).toBeCloseTo(-10.97, 1);
   });
 
   it("names the amount it held back at the March cut", () => {
     const f = forecastAt(3);
-    // March bonus 672,500.27 less the Jan/Feb floor of 53,163.27.
-    expect(f.oneOffs.byCategory.bonus_commission).toBeCloseTo(619_337.0, 2);
+    // **Exactly March's `Performance Bonus`.** It was 619,337.00 — the bonus
+    // plus 30,450.94 of that month's commission, swept up because the two
+    // keys were summed before the spike test ran. Per key, the figure held
+    // back is the payment that was actually exceptional and nothing else.
+    expect(f.oneOffs.byCategory.bonus_commission).toBeCloseTo(588_886.06, 2);
     // March overtime 57,739.36 less the Jan/Feb floor of 6,100.855, rounded.
     expect(f.oneOffs.byCategory.overtime).toBeCloseTo(51_638.51, 2);
-    expect(f.oneOffs.total).toBeCloseTo(619_337.0 + 51_638.51, 2);
+    expect(f.oneOffs.total).toBeCloseTo(588_886.06 + 51_638.51, 2);
     // Absence has no spike in Jan-Mar, so nothing is held back there.
     expect(f.oneOffs.byCategory.absence_deduction).toBeUndefined();
   });
@@ -210,7 +290,11 @@ describe("step 6 backtest: samples/2025, every cut, per category", () => {
       const f = forecastAt(cut);
       for (const cat of VARIABLE_CATEGORIES) {
         const seen = categorySeries(cat).slice(0, cut);
-        const split = splitRunRate(seen);
+        const perKey = keySeries(cat).map((series) => splitRunRate(series.slice(0, cut)));
+        const split = {
+          recurring: perKey.reduce((total, k) => total + k.recurring, 0),
+          oneOffTotal: perKey.reduce((total, k) => total + k.oneOffTotal, 0),
+        };
         for (const p of f.perPeriod) {
           // Precision 1: deduction categories are rounded to the minor unit on
           // the way out, so a floor of 2,275.855 is projected as 2,275.86.
@@ -274,8 +358,8 @@ describe("step 6 backtest: samples/2025, every cut, per category", () => {
 
   it("surfaces the exclusion on the summary for the UI to name", () => {
     const s = summaryAt(3);
-    expect(s.oneOffsExcluded.total).toBeCloseTo(670_975.51, 2);
-    expect(s.oneOffsExcluded.byCategory.bonus_commission).toBeCloseTo(619_337.0, 2);
+    expect(s.oneOffsExcluded.total).toBeCloseTo(640_524.57, 2);
+    expect(s.oneOffsExcluded.byCategory.bonus_commission).toBeCloseTo(588_886.06, 2);
     // The held-back amounts are still inside the actuals; the exclusion is only
     // about what gets projected forward.
     expect(s.categories.byCategory.bonus_commission).toBeCloseTo(778_826.81, 2);
@@ -314,7 +398,10 @@ describe("step 12: headcount and the recurring forecast", () => {
     "base_salary",
     "allowance",
     "other_deduction",
-    "other_employer_cost",
+    // `Health Insurance Employer`, which review PR 8.2 moved out of
+    // `other_employer_cost` into its own category. Same column, same data,
+    // same measured error — only the name it is filed under changed.
+    "benefits_employer",
   ] as const satisfies readonly Category[];
 
   /** The engine's own recurring rule: the last actual period's total, per slot. */
@@ -446,8 +533,8 @@ describe("step 12: headcount and the recurring forecast", () => {
     expect(measured.base_salary!.trend).toBeCloseTo(3.92, 1);
     expect(measured.allowance!.today).toBeCloseTo(3.28, 1);
     expect(measured.allowance!.trend).toBeCloseTo(4.16, 1);
-    expect(measured.other_employer_cost!.today).toBeCloseTo(2.86, 1);
-    expect(measured.other_employer_cost!.trend).toBeCloseTo(4.84, 1);
+    expect(measured.benefits_employer!.today).toBeCloseTo(2.86, 1);
+    expect(measured.benefits_employer!.trend).toBeCloseTo(4.84, 1);
     expect(measured.other_deduction!.today).toBeCloseTo(4.02, 1);
     expect(measured.other_deduction!.trend).toBeCloseTo(3.13, 1);
 
@@ -528,17 +615,14 @@ describe("step 12: headcount and the recurring forecast", () => {
     it("moves no projected figure", () => {
       // The whole of 12a is a disclosure. These are the same figures the tests
       // above pin, asserted in the same place as the warning so the two cannot
-       // drift apart: if declaring the headcount ever starts changing it, this
+      // drift apart: if declaring the headcount ever starts changing it, this
       // fails beside the declaration.
       const march = summaryAt(3);
       expect(march.warnings.some((w) => w.code === "FORECAST_HOLDS_HEADCOUNT")).toBe(true);
 
       expect(errPct(fullYearAt("base_salary", 3), ACTUAL_BASE)).toBeCloseTo(-6.66, 2);
       for (const cat of RECURRING_CATS) {
-        expect(fullYearAt(cat, 3), cat).toBeCloseTo(
-          fullYearFrom(cat, 3, heldTotal(cat, 3)),
-          2,
-        );
+        expect(fullYearAt(cat, 3), cat).toBeCloseTo(fullYearFrom(cat, 3, heldTotal(cat, 3)), 2);
       }
 
       // And the projected rows are untouched: nine slots, one flat roster, one
@@ -602,10 +686,12 @@ describe("step 12b: a hire is priced off the projection, not the latest actual",
     // March carries the annual bonus, which step 6 holds out of the projection
     // and the old per-head price did not.
     expect(lastActualPerHead(3)).toBeCloseTo(14_965.13, 2);
-    expect(projectedPerHead(3)).toBeCloseTo(10_239.12, 2);
+    expect(projectedPerHead(3)).toBeCloseTo(10_311.11, 2);
 
     const over = (lastActualPerHead(3) / projectedPerHead(3) - 1) * 100;
-    expect(over).toBeCloseTo(46.2, 1);
+    // 45.1% since PR 8.1, from 46.2%: the recurring rate it is measured
+    // against rose when March's commission stopped being excluded.
+    expect(over).toBeCloseTo(45.1, 1);
   });
 
   it("prices ten hires from April at the recurring rate", () => {
@@ -613,22 +699,22 @@ describe("step 12b: a hire is priced off the projection, not the latest actual",
     const result = applyScenario(march, { headcountChange: { fromSlotIndex: 4, people: 10 } });
 
     // Nine projected slots, ten heads each, at the projected rate.
-    expect(result.difference.gross).toBeCloseTo(921_520.8, 1);
+    expect(result.difference.gross).toBeCloseTo(927_999.72, 1);
 
     // What it used to report, and the overstatement on a hiring decision.
     const before = 9 * 10 * lastActualPerHead(3);
     expect(before).toBeCloseTo(1_346_861.43, 1);
-    expect(before - result.difference.gross).toBeCloseTo(425_340.63, 1);
+    expect(before - result.difference.gross).toBeCloseTo(418_861.69, 1);
   });
 
   it("displays the figure it charges", () => {
     // `costPerHeadForecast` is on screen beside the scenario controls, so it is
     // what an owner sizes a hire against. It read 16,115.80 — the March actual
-    // — against the 11,265.63 the projection actually charges.
+    // — against the 11,343.00 the projection actually charges.
     const march = summaryAt(3);
     const projected = march.periods.filter((p) => p.kind === "forecast")[0]!;
 
-    expect(costPerHeadForecast(march)).toBeCloseTo(11_265.63, 2);
+    expect(costPerHeadForecast(march)).toBeCloseTo(11_343.0, 2);
     expect(costPerHeadForecast(march)).toBeCloseTo(
       projected.totalEmploymentCost / projected.headcount!,
       2,
@@ -638,7 +724,10 @@ describe("step 12b: a hire is priced off the projection, not the latest actual",
     const last = actuals[actuals.length - 1]!;
     const was = last.totalEmploymentCost / last.headcount!;
     expect(was).toBeCloseTo(16_115.8, 2);
-    expect((was / costPerHeadForecast(march) - 1) * 100).toBeCloseTo(43.1, 1);
+    // 42.1% since review PR 8.1, from 43.1%, and for the same reason as the
+    // 45.1% above: the recurring rate it is measured against rose when
+    // March's commission stopped being swept out with March's bonus.
+    expect((was / costPerHeadForecast(march) - 1) * 100).toBeCloseTo(42.1, 1);
   });
 
   it("control: at a cut with no one-off, the two bases agree to 1.1%", () => {
@@ -646,7 +735,7 @@ describe("step 12b: a hire is priced off the projection, not the latest actual",
     // basis to over-count. If the fix moved figures generally rather than
     // removing a one-off, this would move too.
     expect(lastActualPerHead(5)).toBeCloseTo(10_433.09, 2);
-    expect(projectedPerHead(5)).toBeCloseTo(10_321.88, 2);
+    expect(projectedPerHead(5)).toBeCloseTo(10_323.96, 2);
     expect((lastActualPerHead(5) / projectedPerHead(5) - 1) * 100).toBeCloseTo(1.1, 1);
   });
 

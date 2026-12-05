@@ -114,12 +114,40 @@ beforeAll(async () => {
   other = await seedCompany(ctx.db, { name: "Globex", slug: "globex", currency: "LBP" });
 
   // Acme: Jan-Mar 2026, two employees, one of whom leaves in March.
-  await seedPeriod(ctx.db, { companyId: acme.companyId, month: 1, currency: "USD", gross: 10_000, net: 8_000, employees: ["E1", "E2"] });
-  await seedPeriod(ctx.db, { companyId: acme.companyId, month: 2, currency: "USD", gross: 10_000, net: 8_000, employees: ["E1", "E2"] });
-  await seedPeriod(ctx.db, { companyId: acme.companyId, month: 3, currency: "USD", gross: 5_000, net: 4_000, employees: ["E1"] });
+  await seedPeriod(ctx.db, {
+    companyId: acme.companyId,
+    month: 1,
+    currency: "USD",
+    gross: 10_000,
+    net: 8_000,
+    employees: ["E1", "E2"],
+  });
+  await seedPeriod(ctx.db, {
+    companyId: acme.companyId,
+    month: 2,
+    currency: "USD",
+    gross: 10_000,
+    net: 8_000,
+    employees: ["E1", "E2"],
+  });
+  await seedPeriod(ctx.db, {
+    companyId: acme.companyId,
+    month: 3,
+    currency: "USD",
+    gross: 5_000,
+    net: 4_000,
+    employees: ["E1"],
+  });
 
   // Globex pays in LBP only.
-  await seedPeriod(ctx.db, { companyId: other.companyId, month: 1, currency: "LBP", gross: 90_000_000, net: 80_000_000, employees: ["G1"] });
+  await seedPeriod(ctx.db, {
+    companyId: other.companyId,
+    month: 1,
+    currency: "LBP",
+    gross: 90_000_000,
+    net: 80_000_000,
+    employees: ["G1"],
+  });
 }, 120_000);
 
 afterAll(async () => {
@@ -219,13 +247,23 @@ describe("role checks (step 22)", () => {
 
   it("refuses a viewer setting the budget", async () => {
     await expect(
-      callerFor(acme, "viewer").setBudget({ year: 2026, currency: "USD", amount: 1000, basis: "gross" }),
+      callerFor(acme, "viewer").setBudget({
+        year: 2026,
+        currency: "USD",
+        amount: 1000,
+        basis: "gross",
+      }),
     ).rejects.toMatchObject({ code: "FORBIDDEN" });
   });
 
   it("allows a manager and an admin", async () => {
     await expect(
-      callerFor(acme, "manager").setBudget({ year: 2026, currency: "USD", amount: 1000, basis: "gross" }),
+      callerFor(acme, "manager").setBudget({
+        year: 2026,
+        currency: "USD",
+        amount: 1000,
+        basis: "gross",
+      }),
     ).resolves.toMatchObject({ amount: 1000 });
 
     await expect(
@@ -286,7 +324,9 @@ describe("component categories (step 24)", () => {
     await callerFor(acme, "admin").setComponentCategories({
       entries: [{ componentKey: "Base Salary", category: "other_earning" }],
     });
-    const reset = await callerFor(acme, "admin").resetComponentCategory({ componentKey: "Base Salary" });
+    const reset = await callerFor(acme, "admin").resetComponentCategory({
+      componentKey: "Base Salary",
+    });
     expect(reset.category).toBe("base_salary");
   });
 });
@@ -303,7 +343,10 @@ describe("budget endpoint (step 25)", () => {
     });
     expect(saved.amount).toBe(5_000);
 
-    const read = await callerFor(other, "admin").getBudget({ year: 2026, currency: "LBP" as never });
+    const read = await callerFor(other, "admin").getBudget({
+      year: 2026,
+      currency: "LBP" as never,
+    });
     expect(read.amount).toBe(5_000);
   });
 
@@ -318,7 +361,10 @@ describe("budget endpoint (step 25)", () => {
     });
     expect(saved.amount).toBe(amount);
 
-    const read = await callerFor(other, "admin").getBudget({ year: 2026, currency: "LBP" as never });
+    const read = await callerFor(other, "admin").getBudget({
+      year: 2026,
+      currency: "LBP" as never,
+    });
     expect(read.amount).toBe(amount);
   });
 
@@ -344,30 +390,45 @@ describe("budget endpoint (step 25)", () => {
 
   it("rejects a non-ISO currency code", async () => {
     await expect(
-      callerFor(acme, "admin").setBudget({ year: 2026, currency: "US1" as never, amount: 1, basis: "gross" }),
+      callerFor(acme, "admin").setBudget({
+        year: 2026,
+        currency: "US1" as never,
+        amount: 1,
+        basis: "gross",
+      }),
     ).rejects.toThrow();
   });
 });
 
 // ---- step 23, finding A3 ----
 describe("insights API (step 23)", () => {
-  it("getInsights reads the cache without calling the model or writing a row", async () => {
+  /**
+   * Review PR 8.6: with nothing cached and no API key, the read writes the
+   * bullets from the figures rather than returning an empty list — which is
+   * what the panel showed to every company that had no key, forever.
+   *
+   * It still writes nothing and still spends nothing: this used to be a query
+   * that called the model and wrote the cache, so a window refocus spent
+   * tokens. `ruleBasedInsights` is pure, and a viewer may read it.
+   */
+  it("getInsights writes from the figures without calling the model or writing a row", async () => {
     const before = await ctx.db.execute(sql`SELECT COUNT(*)::int AS n FROM annual_insight_caches`);
     const result = await callerFor(acme, "viewer").getInsights({ year: 2026 });
     const after = await ctx.db.execute(sql`SELECT COUNT(*)::int AS n FROM annual_insight_caches`);
 
-    // Nothing cached yet, and reading must not create anything: this used to be a
-    // query that called the model and wrote the cache, so a window refocus spent
-    // tokens.
-    expect(result.bullets).toEqual([]);
+    expect(result.bullets.length).toBeGreaterThanOrEqual(3);
+    expect(result.source).toBe("rules");
+    // Rule-based text is never labelled with a model name (finding U7).
+    expect(result.model).toBeNull();
+    // Nothing has been generated, so there is still nothing cached to go stale.
     expect(result.stale).toBe(true);
     expect((before.rows[0] as { n: number }).n).toBe((after.rows[0] as { n: number }).n);
   });
 
   it("generateInsights is editor-only and records the source as rules without a key", async () => {
-    await expect(
-      callerFor(acme, "viewer").generateInsights({ year: 2026 }),
-    ).rejects.toMatchObject({ code: "FORBIDDEN" });
+    await expect(callerFor(acme, "viewer").generateInsights({ year: 2026 })).rejects.toMatchObject({
+      code: "FORBIDDEN",
+    });
 
     const generated = await callerFor(acme, "admin").generateInsights({ year: 2026 });
     expect(generated.bullets.length).toBeGreaterThanOrEqual(3);

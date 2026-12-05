@@ -107,6 +107,18 @@ Dashboard changes usually mean changing `AggregatedSummary` in `payroll-core/src
 
 The same resolver reaches the **periods list's reconciliation badge** (`routers/payroll-periods.ts`), which read the built-in classifier alone and so judged a register by rules its own company had already overridden. That query rides inside the page's `db.batch` and the list now costs **3** round trips rather than 4, asserted exactly in `test/reconciliation-gate.test.ts`.
 
+### Employer costs: what is compelled, and what the employer chose
+
+Five categories arrived in migration `0013`: `retirement_employee`, `benefits_employee`, `retirement_employer`, `benefits_employer` and `payroll_tax_employer`. Before them, every employer cost that was not social security went to `other_employer_cost` and every employee deduction that was not tax went to `other_deduction`, so a 401(k) match was indistinguishable from workers' compensation and a health premium from a garnishment.
+
+**What that cost.** The "Taxes and social security" KPI added `statutory.employerOnCostTotal`, which is *every* employer cost, so the US year counted 334,480.00 of health insurance and 79,010.17 of 401(k) match as tax. The card read 1,327,381.42 while the Statutory panel on the same page read 893,580.69 — two figures off one summary, disagreeing by the whole benefits bill. Separately, `employerOnCostRate` was employer *social security* over gross while `employerOnCostTotal` was every employer cost, so the rate said 7.4% against costs that were 22.13%.
+
+Four figures are now defined once, in `summary.ts`, and the card and the panel both read them: `employerOnCostTotal` (every employer category) with `employerOnCostRate` over the same numerator, `statutoryEmployerTotal` (`social_security_employer` + `payroll_tax_employer`), `taxesAndSocialSecurity` (income tax + employee social security + statutory employer) and `benefitsAndRetirementEmployer`.
+
+**The compulsory Australian Super Guarantee stays in `social_security_employer`.** Moving it would change what the Payday Super check measures and what every existing Australian row means. Only super *above* the guarantee is `retirement_employer`.
+
+**A hard-coded pair of employer categories is the bug to look for.** Three places named `social_security_employer` and `other_employer_cost` outright, and each silently dropped the new categories the moment they existed: `sumEmployerCosts` and the per-period row in `summary.ts` (the actual total employment cost fell by the whole match and premium — on the register, not in a forecast), and `reconcile.ts`, where an employer cost not recognised as one is counted as pay. `forecast.ts` has its own `RECURRING`/`STATUTORY` split and needed all five adding, or they forecast as nothing. Use `EMPLOYER_COST_CATEGORIES`.
+
 **Variable pay moving is the payroll working, not an anomaly.** A sales team paid commission monthly on a fortnightly payroll swings every other period by design, and the US year raised **345** `net_change_beyond_tolerance` warnings on that alone. Two rules quiet it without deleting anything:
 
 - **Per employee**, in `checkNetChange`: when at least 80% of the movement in **gross** is `bonus_commission`, the flag becomes `info` and says so. Gross, not net, because commission is taxed and the share against net reads above 1. `AnomalyOptions.variablePayHistory` — that employee's earlier `bonus_commission` totals, supplied by `routers/comparisons.ts` from the six periods before the pair — escalates it back to a warning when this period is more than twice the largest before it, so a best-ever month is still looked at. Omitted, the result is quieter rather than noisier, which is the safe direction for an option a pure test will not pass.

@@ -93,4 +93,79 @@ describe("applyScenario (step 43)", () => {
     expect(result.difference.gross).toBeCloseTo(0, 2);
     expect(result.assumptions).toEqual([]);
   });
+
+  /**
+   * Review PR 8.5: a past period nobody uploaded is still a past period.
+   *
+   * May is left out of the uploads, so the engine estimates it (`estimated`)
+   * or leaves it as a gap (`missing`) — and either way it has already happened.
+   * `isProjected` grouped both with `forecast`, so a scenario starting in
+   * January charged hires to May as well: a decision taken in October changing
+   * what May cost. Only October, November and December may move.
+   */
+  it("never changes a past period the company did not upload", () => {
+    for (const estimateMissing of [true, false]) {
+      const periods = [1, 2, 3, 4, 6, 7, 8, 9].map((m) =>
+        period({
+          periodType: "monthly",
+          periodStart: monthStart(2026, m),
+          periodEnd: endOfMonth(2026, m),
+          gross: 10_000,
+          net: 8_000,
+          headcount: 10,
+          components: [pos("Base Salary", 10_000), neg("Income Tax", 2_000)],
+        }),
+      );
+      const summary = computeSummary({
+        year: 2026,
+        periodType: "monthly",
+        currency: "USD",
+        allPeriodTypes: ["monthly"],
+        allCurrencies: ["USD"],
+        periods,
+        forecastMethod: "run_rate",
+        estimateMissing,
+      });
+
+      const may = summary.periods[4]!;
+      expect(may.kind, `estimateMissing=${estimateMissing}`).toBe(
+        estimateMissing ? "estimated" : "missing",
+      );
+
+      const result = applyScenario(summary, {
+        headcountChange: { fromSlotIndex: 1, people: 10 },
+        salaryIncreasePct: { fromSlotIndex: 1, percent: 25 },
+      });
+
+      const moved = result.periods.filter((r) => r.scenarioGross !== r.baselineGross);
+      expect(
+        moved.map((r) => r.label),
+        `estimateMissing=${estimateMissing}`,
+      ).toEqual(["Oct 2026", "Nov 2026", "Dec 2026"]);
+      expect(result.periods[4]!.scenarioGross).toBe(result.periods[4]!.baselineGross);
+    }
+  });
+
+  /**
+   * The one-off bonus is the only amount in an assumption sentence, and it
+   * printed raw. `payroll-core` has no currency to format with, so the
+   * formatter is the caller's; the default is at least the currency's own
+   * number of decimals.
+   */
+  it("prints the bonus amount through the formatter it was given", () => {
+    const summary = summaryThroughSeptember();
+    const bonus = { slotIndex: 12, amountPerHead: 500 };
+
+    const plain = applyScenario(summary, { oneOffBonus: bonus });
+    expect(plain.assumptions[0]).toBe("A one-off bonus of 500.00 per head in period 12.");
+
+    const formatted = applyScenario(
+      summary,
+      { oneOffBonus: bonus },
+      {
+        formatMoney: (n) => `USD ${n.toFixed(2)}`,
+      },
+    );
+    expect(formatted.assumptions[0]).toBe("A one-off bonus of USD 500.00 per head in period 12.");
+  });
 });

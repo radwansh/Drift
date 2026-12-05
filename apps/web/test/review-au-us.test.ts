@@ -1,14 +1,21 @@
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import { readFileSync, readdirSync } from "node:fs";
 import path from "node:path";
+import * as XLSX from "xlsx";
 import { sql } from "drizzle-orm";
 import { createTestDb, type TestDb } from "./pglite-neon";
 import { ensureUser } from "@/server/ensure-user";
 import { payrollPeriodsRouter } from "@/server/routers/payroll-periods";
-import { annualRouter } from "@/server/routers/annual";
+import { annualRouter, buildInsightPayload } from "@/server/routers/annual";
 import { comparisonsRouter } from "@/server/routers/comparisons";
 import { employeeFileRouter } from "@/server/routers/employee-file";
-import { classifyComponent, suggestColumnRole } from "@saas/payroll-core";
+import {
+  applyScenario,
+  classifyComponent,
+  costPerHeadForecast,
+  suggestColumnRole,
+} from "@saas/payroll-core";
+import { formatMoney } from "@/components/annual/annual-utils";
 
 /**
  * **A whole payroll year through the routers, the way a customer would.**
@@ -691,6 +698,58 @@ describe("the US year, all 48 registers", () => {
    * The annual view's one US finding, and the reason a period is missing from
    * the fixtures on purpose: 9–22 Aug 2026 was never uploaded.
    */
+  /**
+   * **PR 8.2 — what is a tax, and what is a benefit the employer chose.**
+   *
+   * The "Taxes and social security" KPI added *every* employer cost, so it
+   * read 1,327,381.42 while the Statutory panel on the same page read
+   * 893,580.69. The difference is 334,480.00 of health insurance and
+   * 79,010.17 of 401(k) match — 413,490.17 of benefits counted as tax.
+   *
+   * Every figure below is the review's, and every one reproduced to the
+   * cent on the first run.
+   */
+  it("separates what is compelled from what the employer chose", async () => {
+    const { statutory } = await annualCaller(US_USER).getSummary({ year: 2026 });
+
+    expect(statutory.statutoryEmployerTotal).toBeCloseTo(239_302.05, 2);
+    expect(statutory.benefitsAndRetirementEmployer).toBeCloseTo(413_490.17, 2);
+    expect(statutory.taxesAndSocialSecurity).toBeCloseTo(913_891.25, 2);
+  });
+
+  /**
+   * The rate said 7.4% against costs that were 22.13% of gross, because the
+   * total was every employer cost while the rate was employer social
+   * security alone. Same numerator now.
+   */
+  it("rates every employer cost against gross, not social security alone", async () => {
+    const summary = await annualCaller(US_USER).getSummary({ year: 2026 });
+
+    expect(summary.statutory.employerOnCostRate).toBeCloseTo(22.13, 2);
+    expect(summary.statutory.employerOnCostTotal).toBeCloseTo(652_792.22, 2);
+  });
+
+  /**
+   * The two screens cannot disagree any more, because there is one field
+   * and both read it. Asserted as the identity rather than as two numbers:
+   * a figure can move, but these two must move together.
+   */
+  it("gives the KPI card and the Statutory panel the same number", async () => {
+    const { statutory, categories } = await annualCaller(US_USER).getSummary({ year: 2026 });
+    const cat = categories.byCategory;
+
+    expect(statutory.taxesAndSocialSecurity).toBeCloseTo(
+      (cat.income_tax ?? 0) +
+        (cat.social_security_employee ?? 0) +
+        statutory.statutoryEmployerTotal,
+      2,
+    );
+
+    // And it is strictly less than the old sum, by the benefits bill.
+    const oldWay =
+      (cat.income_tax ?? 0) + (cat.social_security_employee ?? 0) + statutory.employerOnCostTotal;
+    expect(oldWay - statutory.taxesAndSocialSecurity).toBeCloseTo(413_490.17, 2);
+  });
   it("marks the period nobody uploaded as estimated, and warns", async () => {
     const summary = await annualCaller(US_USER).getSummary({ year: 2026 });
 
@@ -1439,5 +1498,673 @@ describe("PR 7.1: the real Australian problems are still warnings", () => {
   it("does not silence a movement that no bonus explains", () => {
     const auNet = auFlags.filter((f) => f.type === "net_change_beyond_tolerance");
     expect(auNet.filter((f) => f.severity === "warning").length).toBeGreaterThan(0);
+  });
+});
+
+/* ======================================================================== */
+/* PR 8.1 — recurring pay that is not paid every period                     */
+/*                                                                          */
+/* `splitRunRate` tested for spikes per **category** against the median of   */
+/* the other periods. US commission is paid on the first pay date of each    */
+/* month — 11 of the 22 uploaded periods of 2026 — so for every one of those */
+/* eleven the median of the others is 0, and 0 x 3 is a bar any payment      */
+/* clears. Every payment was called a one-off: 184,697.82 excluded, 100% of  */
+/* bonus and commission, where the only real one-off was the March bonus.    */
+/* ======================================================================== */
+
+describe("PR 8.1: a one-off is decided per column, not per category", () => {
+  /**
+   * The review's figure, to the cent: the Bonus column (80,090.00, paid
+   * twice in the year) and Retro Pay (4,261.20) are one-offs; the Commission
+   * column, paid every month, is not.
+   */
+  it("excludes the bonus and the retro pay, and nothing else", async () => {
+    const summary = await annualCaller(US_USER).getSummary({ year: 2026 });
+    const { oneOffsExcluded } = summary;
+
+    expect(oneOffsExcluded.total).toBeCloseTo(84_351.2, 2);
+    expect(oneOffsExcluded.byKey.map((o) => o.key).sort()).toEqual(["Bonus", "Retro Pay"]);
+    expect(oneOffsExcluded.byKey.find((o) => o.key === "Bonus")?.amount).toBeCloseTo(80_090.0, 2);
+    expect(oneOffsExcluded.byKey.find((o) => o.key === "Retro Pay")?.amount).toBeCloseTo(
+      4_261.2,
+      2,
+    );
+
+    // Not 184,697.82, and not any part of the commission.
+    expect(oneOffsExcluded.total).toBeLessThan(100_000);
+  });
+
+  /**
+   * **Placed, not smeared.** The spread reading charges 4,754.90 of commission
+   * to each of the three remaining slots; the company pays about 9,509.80
+   * once, on the first pay date of December. The mean of the eleven payments
+   * is 9,509.80, which is the review's own figure for the band 7,000-10,600.
+   */
+  it("forecasts one commission payment, not a third of one in every period", async () => {
+    const summary = await annualCaller(US_USER).getSummary({ year: 2026 });
+
+    const projected = summary.categoryForecast.bonus_commission ?? 0;
+    expect(projected).toBeGreaterThan(7_000);
+    expect(projected).toBeLessThan(10_600);
+  });
+
+  /**
+   * The exclusion is now disclosed twice: a headline warning above 2% of
+   * year-to-date gross, and the assumption sentence on every cut. US 2026
+   * excludes 2.9%, so both fire, and both name the columns.
+   */
+  it("names the columns it held back", async () => {
+    const summary = await annualCaller(US_USER).getSummary({ year: 2026 });
+
+    const warning = summary.warnings.find((w) => w.code === "ONE_OFFS_MATERIAL");
+    expect(warning, "2.9% of gross is over the 2% threshold").toBeDefined();
+    expect(warning!.items).toContain("Bonus");
+    expect(warning!.items).toContain("Retro Pay");
+    expect(warning!.severity).toBe("info");
+
+    const assumptions = summary.assumptions.join(" ");
+    expect(assumptions).toContain("not projected forward");
+    expect(assumptions).toContain("Bonus");
+  });
+
+  /**
+   * **The AU February cut is the case the thresholds disagree about**, and it
+   * is recorded rather than tuned away. The engine holds back 25,765.71 of
+   * November overtime — the review's figure, reproduced — which is 0.83% of
+   * the 3,434,133.68 paid by February, so the 2% warning correctly does not
+   * fire. The review's acceptance ("overtime is not excluded unless a warning
+   * names it") is met by the assumption sentence, which carries no threshold
+   * and now names the two overtime columns rather than the category.
+   *
+   * Asserted on the full AU year, where there is nothing to forecast and so
+   * nothing to exclude: the invariant that holds at every cut is that an
+   * exclusion is never silent.
+   */
+  it("never excludes anything silently", async () => {
+    const summary = await annualCaller().getSummary({ year: 2026 });
+
+    if (summary.oneOffsExcluded.total === 0) {
+      expect(summary.assumptions.join(" ")).not.toContain("One-offs in");
+      expect(summary.warnings.map((w) => w.code)).not.toContain("ONE_OFFS_MATERIAL");
+      return;
+    }
+    const named = summary.oneOffsExcluded.byKey.map((o) => o.key);
+    expect(named.length).toBeGreaterThan(0);
+    expect(summary.assumptions.join(" ")).toContain(named[0]!);
+  });
+
+  /**
+   * Step 4: a line that swings by more than a quarter of its own level period
+   * to period gets last year's seasonality offered beside the run rate. US
+   * commission and bonus both qualify; the figure is a second opinion and
+   * moves no total, so the bridge is asserted unchanged against the 8.2 run.
+   */
+  it("offers last year beside the run rate for the lines that move", async () => {
+    const summary = await annualCaller(US_USER).getSummary({ year: 2026 });
+
+    expect(
+      summary.forecastAlternative,
+      "2025 is uploaded, so prior year is available",
+    ).not.toBeNull();
+    expect(summary.forecastAlternative!.method).toBe("prior_year");
+    expect(summary.forecastAlternative!.categories).toContain("bonus_commission");
+    // It is an offer, not a substitution: the chosen method is still run rate.
+    expect(summary.forecastMethod).toBe("run_rate");
+    expect(summary.statutory.taxesAndSocialSecurity).toBeCloseTo(913_891.25, 2);
+  });
+});
+
+/* ======================================================================== */
+/* PR 8.3 — budget phasing, budget-to-date and an honest "used" bar         */
+/* ======================================================================== */
+
+describe("PR 8.3: the budget has a to-date position, on one population", () => {
+  /** The editor role the budget write needs; the US company's owner has it. */
+  async function setUsBudget(
+    amount: number | null,
+    basis: "gross" | "employer_cost" | "net" = "employer_cost",
+    mode: "pay_periods" | "prior_year" | "custom" = "pay_periods",
+    phasing?: { month: number; amount: number }[],
+  ) {
+    await annualCaller(US_USER).setBudget({
+      year: 2026,
+      currency: "USD",
+      amount,
+      basis,
+      mode,
+      ...(phasing ? { phasing } : {}),
+    });
+  }
+
+  /**
+   * **The bug the bar had.** `used` was `bridge.actual` — the uploaded periods
+   * only — over the budget, while `elapsed` counted every row that is not a
+   * forecast, which includes the 22 August slot nobody uploaded and the engine
+   * estimated at 152,681.76. With a budget equal to the year's true cost that
+   * read 85.0% used against 88.5% elapsed: an apparent underspend of one whole
+   * period, in a year that is on plan.
+   */
+  it("measures used and elapsed over the same periods", async () => {
+    await setUsBudget(4_238_187.84);
+    const summary = await annualCaller(US_USER).getSummary({ year: 2026 });
+    const budget = summary.budget;
+
+    expect(budget).not.toBeNull();
+    expect(budget!.used! * 100).toBeCloseTo(88.6, 1);
+    expect(budget!.elapsed * 100).toBeCloseTo(88.5, 1);
+
+    // Within a tenth of a period of each other, where it was a whole period out.
+    expect(Math.abs(budget!.used! - budget!.elapsed) * 26).toBeLessThan(0.1);
+  });
+
+  /**
+   * Budget-to-date is the phasing summed over the **elapsed slots**: 23 of 26,
+   * being the 22 uploaded plus the one estimated. 4,200,000 x 23/26 is
+   * 3,715,384.62, which is the review's figure to the cent.
+   *
+   * **The review's year-to-date figure is 795.79 away from the product's, and
+   * the difference is the review's, not a defect.** It gives "actual including
+   * the 22 Aug estimate" as 3,754,992.40, which is the 3,602,310.64 of
+   * uploaded total employment cost — reproduced here to the cent — plus
+   * **152,681.76**, the figure the same document gives for what that register
+   * actually came to. Clarivo does not have that register: nobody uploaded it,
+   * and the whole point of an estimated slot is that the engine projects it.
+   * The projection is 153,477.55 on a gross of 125,138.76 — and 125,138.76 is
+   * the review's own figure for the estimate, to the cent, so the two agree
+   * about the estimate and differ about whether the year to date may contain a
+   * number the product cannot see.
+   *
+   * So this asserts the product's figure, 3,755,788.19, and records the
+   * estimate's error against the truth: 795.79, or 0.52% of one period, which
+   * is the forecast being good rather than the budget being wrong.
+   */
+  it("sums the phasing to the elapsed slots, and says how far over", async () => {
+    await setUsBudget(4_200_000);
+    const summary = await annualCaller(US_USER).getSummary({ year: 2026 });
+    const budget = summary.budget!;
+
+    expect(budget.toDate).toBeCloseTo(3_715_384.62, 2);
+    expect(summary.bridge.actual.totalEmploymentCost).toBeCloseTo(3_602_310.64, 2);
+    expect(budget.elapsedActual).toBeCloseTo(3_755_788.19, 2);
+    expect(budget.varianceToDate).toBeCloseTo(40_403.57, 2);
+    expect(budget.varianceToDate).toBeCloseTo(budget.elapsedActual - budget.toDate, 2);
+
+    // The estimate, against what that register in fact came to.
+    const TRUE_MISSING_PERIOD = 152_681.76;
+    const estimated = budget.elapsedActual - summary.bridge.actual.totalEmploymentCost;
+    expect(estimated).toBeCloseTo(153_477.55, 2);
+    expect(Math.abs(estimated - TRUE_MISSING_PERIOD) / TRUE_MISSING_PERIOD).toBeLessThan(0.01);
+  });
+
+  /**
+   * The default shape is the number of pay periods in each month, which is
+   * arithmetic rather than a judgement: a month with three pay dates carries
+   * three periods' worth. The twelve figures are reported for the card and the
+   * workbook, and they add up to the annual amount.
+   */
+  it("phases by pay periods, and the months add up to the year", async () => {
+    await setUsBudget(4_200_000);
+    const summary = await annualCaller(US_USER).getSummary({ year: 2026 });
+    const budget = summary.budget!;
+
+    expect(budget.mode).toBe("pay_periods");
+    expect(budget.phasing).toHaveLength(12);
+    const total = budget.phasing.reduce((a, m) => a + m.amount, 0);
+    expect(total).toBeCloseTo(4_200_000, 0);
+
+    // A three-pay-date month is half again as large as a two-pay-date one.
+    const largest = Math.max(...budget.phasing.map((m) => m.amount));
+    const smallest = Math.min(...budget.phasing.map((m) => m.amount));
+    expect(largest / smallest).toBeCloseTo(1.5, 1);
+  });
+
+  /** A stored monthly shape is used, and the mode comes back as it was saved. */
+  it("uses a monthly shape when the company gives one", async () => {
+    const phasing = Array.from({ length: 12 }, (_, i) => ({
+      month: i + 1,
+      // December double-weighted, everything else flat.
+      amount: i === 11 ? 200 : 100,
+    }));
+    await setUsBudget(4_200_000, "employer_cost", "custom", phasing);
+    const summary = await annualCaller(US_USER).getSummary({ year: 2026 });
+    const budget = summary.budget!;
+
+    expect(budget.mode).toBe("custom");
+    const dec = budget.phasing.find((m) => m.month === 12)!.amount;
+    const nov = budget.phasing.find((m) => m.month === 11)!.amount;
+    expect(dec).toBeGreaterThan(nov);
+    // December is back-weighted, so less of the year is spent by November.
+    expect(budget.toDate).toBeLessThan(3_715_384.62);
+  });
+
+  /** Removing the budget removes the whole comparison, rather than zeroing it. */
+  it("reports no budget when none is set", async () => {
+    await setUsBudget(null);
+    const summary = await annualCaller(US_USER).getSummary({ year: 2026 });
+    expect(summary.budget).toBeNull();
+  });
+});
+
+/**
+ * The budget was in neither the workbook nor the written insights: it existed
+ * only inside one React component, so a board pack built from the export could
+ * not say whether the year was on plan.
+ */
+describe("PR 8.3: the budget reaches the workbook", () => {
+  it("adds a Budget sheet, with the phasing that was used", async () => {
+    await annualCaller(US_USER).setBudget({
+      year: 2026,
+      currency: "USD",
+      amount: 4_200_000,
+      basis: "employer_cost",
+      mode: "pay_periods",
+    });
+
+    const result = await annualCaller(US_USER).exportWorkbook({ year: 2026 });
+    expect(result.sheets).toContain("Budget");
+
+    const wb = XLSX.read(Buffer.from(result.base64, "base64"), { type: "buffer" });
+    expect(wb.SheetNames).toContain("Budget");
+
+    const rows = XLSX.utils.sheet_to_json<unknown[]>(wb.Sheets.Budget!, { header: 1 });
+    const flat = rows.map((r) => (r as unknown[])[0]);
+    expect(flat).toContain("Budget to date");
+    expect(flat).toContain("Year to date vs budget");
+    // Twelve months, labelled rather than numbered.
+    expect(flat).toContain("Jan");
+    expect(flat).toContain("Dec");
+
+    const toDate = rows.find((r) => (r as unknown[])[0] === "Budget to date") as
+      | [string, number]
+      | undefined;
+    expect(toDate?.[1]).toBeCloseTo(3_715_384.62, 2);
+
+    await annualCaller(US_USER).setBudget({
+      year: 2026,
+      currency: "USD",
+      amount: null,
+      basis: "employer_cost",
+      mode: "pay_periods",
+    });
+    const without = await annualCaller(US_USER).exportWorkbook({ year: 2026 });
+    expect(without.sheets).not.toContain("Budget");
+  });
+});
+
+/* ======================================================================== */
+/* PR 8.4 — the year-on-year and per-head figures that were already there   */
+/* ======================================================================== */
+
+describe("PR 8.4: cost per head is a whole-year figure against a whole-year peer", () => {
+  /**
+   * **The comparison the column invited.** `costPerHead` was cost *to date*
+   * over average heads, in a row beside a column headed "Full year": US
+   * Warehouse 2026 read 56,446.93 for 22 of 26 periods against 2025's
+   * full-year 66,271.46, which looks like a 14.8% fall in what a warehouse
+   * employee costs. It is flat.
+   *
+   * The review's annualised figure is 66,017 and this engine says 66,208.38 —
+   * 0.28% apart, which is the review rounding somewhere in its own working.
+   * Its figure implies 18.28 heads against the 18.23 the card itself shows,
+   * and a cost per head that disagreed with the headcount printed beside it
+   * would be a worse bug than the one being fixed. Both figures make the
+   * point the review asks for: against last year's 66,271.46 this is flat,
+   * not -14.8%.
+   */
+  it("annualises the department cost before dividing by heads", async () => {
+    const summary = await annualCaller(US_USER).getSummary({ year: 2026 });
+    const warehouse = summary.departments.find((d) => d.department === "Warehouse");
+
+    expect(warehouse).toBeDefined();
+    expect(warehouse!.costPerHeadYtd).toBeCloseTo(56_446.93, 2);
+    expect(warehouse!.costPerHeadFullYear).toBeCloseTo(66_208.38, 2);
+
+    /**
+     * The identity, so the two figures on screen cannot drift apart. Relative
+     * rather than to the cent: the engine divides by the unrounded average
+     * while `avgHeadcount` is published to two decimals, so re-deriving from
+     * the printed figure is 0.015% out. Rounding a headcount for display is
+     * unavoidable; the figures still have to agree to within it.
+     */
+    const reDerived = warehouse!.fullYear / warehouse!.avgHeadcount;
+    expect(
+      Math.abs(warehouse!.costPerHeadFullYear - reDerived) / warehouse!.costPerHeadFullYear,
+    ).toBeLessThan(0.001);
+
+    // Against last year's full-year 66,271.46: flat, not a 14.8% fall.
+    const vsLastYear = (warehouse!.costPerHeadFullYear / 66_271.46 - 1) * 100;
+    expect(Math.abs(vsLastYear)).toBeLessThan(1);
+    const asItRead = (warehouse!.costPerHeadYtd / 66_271.46 - 1) * 100;
+    expect(asItRead).toBeCloseTo(-14.8, 1);
+  });
+
+  /**
+   * Employer cost and cost per head were computed in `yoy.ts` and shown
+   * nowhere. Cost per head is the one a board asks about, because it
+   * separates "we are paying more people" from "people are costing more": US
+   * 2026 is +4.38% gross and +4.19% per head on 0.21% **fewer** people, so
+   * the rise is not headcount.
+   */
+  it("carries total employment cost, employer cost and cost per head", async () => {
+    const { yoy } = await annualCaller(US_USER).getSummary({ year: 2026 });
+
+    expect(yoy.available).toBe(true);
+    expect(yoy.changePct.costPerHead).toBeCloseTo(4.19, 2);
+    expect(yoy.changePct.employerCost).toBeCloseTo(2.19, 2);
+    expect(yoy.changePct.headcount).toBeLessThan(0);
+
+    // Total employment cost is gross plus employer cost, in both years.
+    expect(yoy.current.totalEmploymentCost).toBeCloseTo(
+      yoy.current.gross + yoy.current.employerCost,
+      2,
+    );
+    expect(yoy.previous.totalEmploymentCost).toBeCloseTo(3_464_576.97, 2);
+    expect(yoy.current.totalEmploymentCost).toBeCloseTo(3_602_310.64, 2);
+  });
+
+  /** Both per-head figures reach the workbook, each with its period named. */
+  it("exports both per-head figures", async () => {
+    const result = await annualCaller(US_USER).exportWorkbook({ year: 2026 });
+    const wb = XLSX.read(Buffer.from(result.base64, "base64"), { type: "buffer" });
+    const rows = XLSX.utils.sheet_to_json<unknown[]>(wb.Sheets.Departments!, { header: 1 });
+    const header = rows[0] as string[];
+
+    expect(header).toContain("Cost per head");
+    expect(header).toContain("Cost per head (year to date)");
+
+    const yoyRows = XLSX.utils.sheet_to_json<unknown[]>(wb.Sheets["Year on year"]!, {
+      header: 1,
+    });
+    expect(yoyRows.map((r) => (r as unknown[])[0])).toContain(
+      "Total employment cost (like for like)",
+    );
+  });
+});
+
+/* ======================================================================== */
+/* PR 8.5 — a scenario changes the future, and prints its amounts           */
+/* ======================================================================== */
+
+describe("PR 8.5: a scenario changes the future only", () => {
+  /**
+   * **The slot it was changing had already happened.** `scenario.ts` treated
+   * `estimated` and `missing` as changeable alongside `forecast`, and both are
+   * *past* slots: `estimated` is a period the company ran that nobody uploaded.
+   * US 2026 is 26 bi-weekly slots — 22 actual, the 9-22 Aug register estimated
+   * at slot 17, and three forecast — so "+2 people from period 17" charged two
+   * hires to August as well, a decision taken in December changing what August
+   * cost. It reported 23,723.95 of extra gross where the three periods a hire
+   * can actually start in come to 17,903.54.
+   */
+  it("leaves the estimated period alone and charges the three forecast ones", async () => {
+    const summary = await annualCaller(US_USER).getSummary({ year: 2026 });
+    const result = applyScenario(summary, {
+      headcountChange: { fromSlotIndex: 17, people: 2 },
+    });
+
+    // Slot 17 is the register nobody uploaded, and it is past.
+    expect(summary.periods[16]!.kind).toBe("estimated");
+    const august = result.periods[16]!;
+    expect(august.scenarioGross).toBe(august.baselineGross);
+
+    const moved = result.periods.filter((r) => r.scenarioGross !== r.baselineGross);
+    expect(moved).toHaveLength(3);
+    expect(moved.every((r) => r.kind === "forecast")).toBe(true);
+    expect(result.difference.gross).toBeCloseTo(17_903.54, 2);
+
+    // What it used to charge: the same hires again, in August.
+    const estimated = summary.periods[16]!;
+    const toAugust = 2 * (estimated.gross / estimated.headcount!);
+    expect(toAugust).toBeCloseTo(5_820.41, 2);
+    expect(result.difference.gross + toAugust).toBeCloseTo(23_723.95, 2);
+  });
+
+  /**
+   * **The review's figure is two of the three, and the third is PR 8.1.** It
+   * gives "the three forecast periods each rise by 5,820.41", which is two
+   * heads at the recurring rate of 2,910.20 — and that is exactly what BW24
+   * and BW26 charge. BW25 charges 6,262.72, because PR 8.1 schedules the
+   * fortnightly sales commission into the slot it falls due in rather than
+   * smearing it across the year, so that slot's projected gross is 9,509.80
+   * higher and a head hired into it earns a share of it.
+   *
+   * Which is the behaviour `forecast.backtest.test.ts` already pins as
+   * "prices each slot from its own projection, not one rate for the year": a
+   * commission paid every month is recurring pay, not a one-off, so a new
+   * salesperson gets it. The difference is asserted as that identity rather
+   * than as a number, so it cannot drift away from its cause.
+   */
+  it("prices each hire at its own period's rate", async () => {
+    const summary = await annualCaller(US_USER).getSummary({ year: 2026 });
+    const result = applyScenario(summary, {
+      headcountChange: { fromSlotIndex: 17, people: 2 },
+    });
+    const delta = (slot: number) =>
+      result.periods[slot - 1]!.scenarioGross - result.periods[slot - 1]!.baselineGross;
+
+    expect(delta(24)).toBeCloseTo(5_820.41, 2);
+    expect(delta(26)).toBeCloseTo(5_820.41, 2);
+    expect(delta(25)).toBeCloseTo(6_262.72, 2);
+
+    // The whole of the difference is the commission scheduled into BW25. The
+    // deltas are differences of figures already rounded to the cent, so the
+    // identity holds to a tenth rather than to the cent.
+    const heads = summary.periods[24]!.headcount!;
+    const commission = summary.periods[24]!.gross - summary.periods[23]!.gross;
+    expect(commission).toBeCloseTo(9_509.8, 2);
+    expect(delta(25) - delta(24)).toBeCloseTo(2 * (commission / heads), 1);
+  });
+
+  /**
+   * `costPerHeadForecast` is the figure printed beside the controls, so it has
+   * to come from a period a hire could start in. It took the first *projected*
+   * slot, which on this year is the estimated August register.
+   */
+  it("takes the headline per-head from a forecast period", async () => {
+    const summary = await annualCaller(US_USER).getSummary({ year: 2026 });
+    const firstForecast = summary.periods.find((p) => p.kind === "forecast")!;
+
+    expect(costPerHeadForecast(summary)).toBeCloseTo(
+      firstForecast.totalEmploymentCost / firstForecast.headcount!,
+      2,
+    );
+  });
+
+  /**
+   * **The bonus amount printed raw**, as `5000`, in a card whose other figures
+   * are all `USD 4.2M` and `USD 125,138.76`. `payroll-core` has no currency to
+   * format with, so the formatter is injected — the default is the currency's
+   * own decimals, and the card passes `formatMoney`.
+   */
+  it("formats the amount in the assumption it prints", async () => {
+    const summary = await annualCaller(US_USER).getSummary({ year: 2026 });
+    const bonus = { slotIndex: 24, amountPerHead: 5000 };
+
+    const formatted = applyScenario(
+      summary,
+      { oneOffBonus: bonus },
+      {
+        formatMoney: (n) => formatMoney(n, summary.currency),
+      },
+    );
+    // `formatMoney` separates the code from the figure with a non-breaking
+    // space, so the sentence is checked against the formatter rather than
+    // against a literal typed here.
+    const house = formatMoney(5000, summary.currency);
+    expect(house).toContain("5,000.00");
+    expect(house.startsWith("USD")).toBe(true);
+    expect(formatted.assumptions[0]).toContain(house);
+    expect(formatted.assumptions[0]).not.toContain("of 5000 ");
+
+    // Pure caller, no formatter: the currency's own decimals, not a bare integer.
+    const plain = applyScenario(summary, { oneOffBonus: bonus });
+    expect(plain.assumptions[0]).toContain("5000.00");
+
+    // And the bonus still lands in the one forecast period it was asked for.
+    const moved = formatted.periods.filter((r) => r.scenarioGross !== r.baselineGross);
+    expect(moved).toHaveLength(1);
+    expect(moved[0]!.kind).toBe("forecast");
+  });
+});
+
+/* ======================================================================== */
+/* PR 8.6 — a written read with no AI key, and every number in it checkable */
+/* ======================================================================== */
+
+/**
+ * Flatten every number in the payload: the numeric fields, and the numbers
+ * written inside its strings (the forecast assumptions carry counts and
+ * cadences in prose).
+ */
+function payloadNumbers(value: unknown, out: number[] = []): number[] {
+  if (typeof value === "number") {
+    if (Number.isFinite(value)) out.push(value);
+  } else if (Array.isArray(value)) {
+    for (const item of value) payloadNumbers(item, out);
+  } else if (value && typeof value === "object") {
+    for (const item of Object.values(value)) payloadNumbers(item, out);
+  }
+  return out;
+}
+
+describe("PR 8.6: the written read, with no AI key", () => {
+  /**
+   * **It could not reach a reader.** `getInsights` served the cache and
+   * nothing else, and only `generateInsights` could fill the cache — an
+   * editor-gated mutation behind a button disabled whenever no Anthropic key
+   * is configured. So every company without one saw the empty state forever,
+   * while `ruleBasedInsights` sat in `@saas/ai` needing nothing but the
+   * payload. There is no key in this test run, which is the case being fixed.
+   */
+  it("writes the bullets from the figures when no model is available", async () => {
+    const insights = await annualCaller(US_USER).getInsights({ year: 2026 });
+
+    expect(insights.canGenerate).toBe(false);
+    expect(insights.bullets.length).toBeGreaterThanOrEqual(4);
+    expect(insights.source).toBe("rules");
+    // Rule-based text is never labelled with a model name (finding U7).
+    expect(insights.model).toBeNull();
+  });
+
+  /**
+   * The review's three acceptance sentences, to the cent.
+   *
+   * The old text said the opposite of the first ("forecasts extend them
+   * rather than estimate missing actuals") and the wrong figure for the
+   * second: it summed income tax, employee social security and **every**
+   * employer cost into a statutory burden, so the US year counted 334,480.00
+   * of health insurance and 79,010.17 of 401(k) match as tax.
+   */
+  it("names the estimated period, the real tax figure and the commission schedule", async () => {
+    const { bullets } = await annualCaller(US_USER).getInsights({ year: 2026 });
+    const text = bullets.join(" ").replace(/\u00a0/g, " ");
+
+    // The 9-22 Aug register nobody uploaded, by date and by amount.
+    expect(text).toContain("22 Aug 2026");
+    expect(text).toContain("USD 125,138.76");
+    expect(text).toContain("estimated");
+    expect(text).not.toContain("rather than estimate missing actuals");
+
+    // Taxes and social security, PR 8.2's figure rather than every employer cost.
+    expect(text).toContain("Taxes and social security come to USD 913,891.25");
+    expect(text).toContain("USD 413,490.17");
+
+    // PR 8.1 schedules the commission; PR 8.6 is what says so.
+    expect(text).toContain("Commission is paid about every 2 periods");
+    expect(text).toContain("1 payment is projected");
+  });
+
+  /**
+   * **A complete year is not a forecast.** The rules read "2025 salaries are
+   * forecast at $2,368,178" for a US year with all 26 registers uploaded.
+   * 2025 is complete here, and 2026 is not.
+   */
+  it("calls a complete year actuals and a part year a projection", async () => {
+    const complete = await annualCaller(US_USER).getInsights({ year: 2025 });
+    const partial = await annualCaller(US_USER).getInsights({ year: 2026 });
+
+    expect(complete.bullets[0]).toContain("are uploaded, so these are actuals");
+    expect(complete.bullets.join(" ")).not.toContain("is forecast at");
+    expect(partial.bullets[0]).toContain("The full year is projected at");
+  });
+
+  /**
+   * **Every number in a bullet is a payload figure, printed.**
+   *
+   * Rounded to the precision it is printed at, which is the honest reading of
+   * "appears in the payload": the text may select and order facts, never
+   * compute new ones. The defect this closes is a total that existed in no
+   * field — 913,891.25 of tax plus 413,490.17 of benefits added into one
+   * figure the reader cannot find anywhere else on the page.
+   */
+  it("prints no number that is not in the payload", async () => {
+    const summary = await annualCaller(US_USER).getSummary({ year: 2026 });
+    const payload = buildInsightPayload(summary, "Review US");
+    const { bullets } = await annualCaller(US_USER).getInsights({ year: 2026 });
+
+    const numbers = payloadNumbers(payload);
+    // The assumptions carry counts and cadences in prose, and those are
+    // payload figures too.
+    for (const sentence of payload.assumptions) {
+      for (const match of sentence.matchAll(/-?\d[\d,]*(?:\.\d+)?/g)) {
+        numbers.push(Number(match[0].replace(/,/g, "")));
+      }
+    }
+
+    const unexplained: string[] = [];
+    for (const bullet of bullets) {
+      for (const match of bullet.matchAll(/-?\d[\d,]*(?:\.\d+)?/g)) {
+        const token = match[0].replace(/,/g, "");
+        const value = Number(token);
+        if (!Number.isFinite(value)) continue;
+        const decimals = (token.split(".")[1] ?? "").length;
+        const printed = (v: number) => Number(v.toFixed(decimals));
+        const found = numbers.some((v) => printed(v) === value || printed(Math.abs(v)) === value);
+        if (!found) unexplained.push(match[0]);
+      }
+    }
+
+    expect(unexplained).toEqual([]);
+  });
+
+  /**
+   * **And every money figure goes through `formatMoney`.** The rules printed
+   * `$2,368,178` and `A$…` through `style: "currency"` with no decimals, in a
+   * product whose every other figure is `USD 2,428,496.00`. The formatter is
+   * injected by the router, so there is one implementation on this path.
+   */
+  it("prints every money figure in the house style", async () => {
+    const { bullets } = await annualCaller(US_USER).getInsights({ year: 2026 });
+    const text = bullets.join(" ");
+
+    // No symbol anywhere, in any currency.
+    expect(text).not.toMatch(/[$£€¥]/);
+
+    const money = [...text.matchAll(/-?USD\u00a0[\d,]+(?:\.\d+)?/g)].map((m) => m[0]);
+    expect(money.length).toBeGreaterThan(3);
+    for (const token of money) {
+      const value = Number(token.replace(/USD\u00a0/, "").replace(/,/g, ""));
+      expect(token, `${token} is not formatMoney output`).toBe(formatMoney(value, "USD"));
+    }
+  });
+
+  /**
+   * The budget reached neither the workbook nor this text (review PR 8.3), so
+   * a board pack built from either could not say whether the year was on plan.
+   */
+  it("says where the year stands against a budget, once one is set", async () => {
+    await annualCaller(US_USER).setBudget({
+      year: 2026,
+      currency: "USD",
+      amount: 4_200_000,
+      basis: "employer_cost",
+    });
+    const { bullets } = await annualCaller(US_USER).getInsights({ year: 2026 });
+    const line = bullets.find((b) => b.includes("budget of"))!;
+
+    expect(line).toBeDefined();
+    expect(line.replace(/\u00a0/g, " ")).toContain("USD 4,200,000.00");
+    // The phased budget to this point: the figure PR 8.3 asserts.
+    expect(line.replace(/\u00a0/g, " ")).toContain("USD 3,715,384.62");
   });
 });

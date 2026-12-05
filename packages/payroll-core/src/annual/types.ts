@@ -10,8 +10,19 @@ export type Category =
   | "income_tax"
   | "social_security_employee"
   | "other_deduction"
+  /** 401(k), 403(b), Roth deferrals; Australian salary-sacrifice super. */
+  | "retirement_employee"
+  /** Medical, dental, vision, HSA, FSA — the employee's own share. */
+  | "benefits_employee"
   | "absence_deduction"
+  /** The compulsory contribution: US Social Security, Australian SG. */
   | "social_security_employer"
+  /** FUTA, SUTA, Australian state payroll tax, workers' compensation. */
+  | "payroll_tax_employer"
+  /** The 401(k) match; Australian super **above** the guarantee. */
+  | "retirement_employer"
+  /** Employer-paid health insurance. */
+  | "benefits_employer"
   | "other_employer_cost"
   | "absence_days"
   | "other_quantity"
@@ -29,13 +40,37 @@ export const EARNING_CATEGORIES: readonly Category[] = [
 export const EMPLOYEE_DEDUCTION_CATEGORIES: readonly Category[] = [
   "income_tax",
   "social_security_employee",
+  "retirement_employee",
+  "benefits_employee",
   "other_deduction",
   "absence_deduction",
 ];
 
 export const EMPLOYER_COST_CATEGORIES: readonly Category[] = [
   "social_security_employer",
+  "payroll_tax_employer",
+  "retirement_employer",
+  "benefits_employer",
   "other_employer_cost",
+];
+
+/**
+ * **What a government compels, as against what the employer chose to give.**
+ *
+ * The "Taxes and social security" KPI added *every* employer cost, so a US
+ * year counted 334,480.00 of health insurance and 79,010.17 of 401(k) match
+ * as tax — 413,490.17 of benefits — and read 1,327,381.42 beside a Statutory
+ * panel on the same page reading 893,580.69. Both came off the same summary.
+ */
+export const STATUTORY_EMPLOYER_CATEGORIES: readonly Category[] = [
+  "social_security_employer",
+  "payroll_tax_employer",
+];
+
+/** Employer-funded benefits and retirement: chosen, not compelled. */
+export const BENEFITS_AND_RETIREMENT_EMPLOYER_CATEGORIES: readonly Category[] = [
+  "retirement_employer",
+  "benefits_employer",
 ];
 
 export const QUANTITY_CATEGORIES: readonly ("absence_days" | "other_quantity")[] = [
@@ -67,8 +102,13 @@ export const ALL_CATEGORIES = [
   "income_tax",
   "social_security_employee",
   "other_deduction",
+  "retirement_employee",
+  "benefits_employee",
   "absence_deduction",
   "social_security_employer",
+  "payroll_tax_employer",
+  "retirement_employer",
+  "benefits_employer",
   "other_employer_cost",
   "absence_days",
   "other_quantity",
@@ -87,8 +127,13 @@ export const CATEGORY_LABELS: Record<Category, string> = {
   income_tax: "Income tax",
   social_security_employee: "Employee social security",
   other_deduction: "Other deductions",
+  retirement_employee: "Retirement (employee)",
+  benefits_employee: "Benefits (employee)",
   absence_deduction: "Absence",
   social_security_employer: "Employer social security",
+  payroll_tax_employer: "Employer payroll taxes",
+  retirement_employer: "Retirement (employer)",
+  benefits_employer: "Benefits (employer)",
   other_employer_cost: "Other employer costs",
   absence_days: "Absence days",
   other_quantity: "Other quantities",

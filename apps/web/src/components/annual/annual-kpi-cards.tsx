@@ -40,7 +40,6 @@ export function AnnualKpiCards({ summary }: AnnualKpiCardsProps) {
   }
 
   const currency = summary.currency;
-  const cat = summary.categories.byCategory;
   const { actual, forecast, fullYear } = summary.bridge;
   const statutory = summary.statutory;
 
@@ -65,8 +64,17 @@ export function AnnualKpiCards({ summary }: AnnualKpiCardsProps) {
       ? fullYear.totalEmploymentCost / summary.avgHeadcountFullYear
       : null;
 
-  const taxesToDate =
-    (cat.income_tax ?? 0) + (cat.social_security_employee ?? 0) + statutory.employerOnCostTotal;
+  /**
+   * **The one figure, from the summary, not a second sum computed here.**
+   *
+   * This card added `employerOnCostTotal` — *every* employer cost — to income
+   * tax and employee social security, so the US year counted 334,480.00 of
+   * health insurance and 79,010.17 of 401(k) match as tax. It read
+   * 1,327,381.42 while the Statutory panel on the same page read 893,580.69,
+   * both off the same summary. `statutory.taxesAndSocialSecurity` uses the
+   * statutory employer categories only, and the panel reads the same field.
+   */
+  const taxesToDate = statutory.taxesAndSocialSecurity;
 
   const estimatedCount = summary.coverage.estimatedLabels.length;
   const estimatedBadge =

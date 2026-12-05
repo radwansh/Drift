@@ -21,7 +21,8 @@ export type WarningCode =
   | "MIXED_SIGN"
   | "UNCATEGORISED"
   | "AMBIGUOUS_COMPONENT"
-  | "FORECAST_HOLDS_HEADCOUNT";
+  | "FORECAST_HOLDS_HEADCOUNT"
+  | "ONE_OFFS_MATERIAL";
 
 export type WarningSeverity = "info" | "warning" | "critical";
 
@@ -107,7 +108,8 @@ export function mixedCurrency(currencies: readonly string[]): AnnualWarning {
     code: "MIXED_CURRENCY",
     severity: "warning",
     title: "More than one currency",
-    detail: "This year contains more than one currency. Only the selected one is shown; totals are not converted.",
+    detail:
+      "This year contains more than one currency. Only the selected one is shown; totals are not converted.",
     items: [...currencies],
     action: { type: "none" },
   };
@@ -140,7 +142,10 @@ export function mixedSign(keys: readonly string[]): AnnualWarning {
   return {
     code: "MIXED_SIGN",
     severity: "warning",
-    title: keys.length === 1 ? "1 component has mixed signs" : `${keys.length} components have mixed signs`,
+    title:
+      keys.length === 1
+        ? "1 component has mixed signs"
+        : `${keys.length} components have mixed signs`,
     detail:
       "These deduction or employer-cost components appear both positive and negative in the same year, so their totals may be wrong.",
     items: [...keys],
@@ -184,10 +189,50 @@ export function uncategorised(keys: readonly string[]): AnnualWarning {
   return {
     code: "UNCATEGORISED",
     severity: "warning",
-    title: keys.length === 1 ? "1 component not categorised" : `${keys.length} components not categorised`,
-    detail: "These components are not in any category, so they are missing from the breakdowns below.",
+    title:
+      keys.length === 1
+        ? "1 component not categorised"
+        : `${keys.length} components not categorised`,
+    detail:
+      "These components are not in any category, so they are missing from the breakdowns below.",
     items: [...keys],
     action: { type: "open_categoriser", keys: [...keys] },
+  };
+}
+
+/**
+ * Review PR 8.1: the forecast is holding money back, and enough of it to
+ * change what the year looks like.
+ *
+ * `splitRunRate` keeps a one-off in the period it was paid and does not
+ * repeat it, which is right — but the only disclosure was one sentence in
+ * `assumptions`, which reads as a method note rather than a figure. US 2026
+ * excluded 184,697.82, 5.9% of gross, and nothing on the page said so.
+ *
+ * The threshold is 2% of year-to-date gross, and it is deliberately on the
+ * **share** rather than the amount: 80,090.00 is a bonus worth naming on a
+ * 3.1m payroll and a rounding error on a 300m one, and payroll-core has no
+ * currency to print an amount with in any case. The amounts travel in
+ * `oneOffsExcluded` for the UI to format; `items` names the component keys,
+ * because "a one-off was excluded" is not actionable and "Annual Bonus and
+ * Retro Pay were excluded" is.
+ *
+ * Keys, not categories. Before 8.1 the split ran per category, so the one
+ * thing this warning could have named was "bonus and commission" — which
+ * was the defect, not the disclosure: the commission was not a one-off.
+ */
+export function oneOffsMaterial(share: number, keys: readonly string[]): AnnualWarning {
+  return {
+    code: "ONE_OFFS_MATERIAL",
+    severity: "info",
+    title: `One-offs are ${share.toFixed(1)}% of pay so far, and are not forecast forward`,
+    detail:
+      `These payments are counted in the period they were paid and are not ` +
+      `projected into the remaining periods, so the forecast is lower than a ` +
+      `simple average of the year to date would be. Check that none of them ` +
+      `is in fact a regular payment.`,
+    items: [...keys],
+    action: { type: "none" },
   };
 }
 

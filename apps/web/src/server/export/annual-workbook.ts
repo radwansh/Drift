@@ -20,6 +20,22 @@ export interface AnnualWorkbookMeta {
 
 type Row = (string | number | null)[];
 
+/** Month labels for the budget sheet, so a row reads "Mar" and not "3". */
+const MONTH_LABELS = [
+  "Jan",
+  "Feb",
+  "Mar",
+  "Apr",
+  "May",
+  "Jun",
+  "Jul",
+  "Aug",
+  "Sep",
+  "Oct",
+  "Nov",
+  "Dec",
+] as const;
+
 function sheet(rows: Row[]): XLSX.WorkSheet {
   return XLSX.utils.aoa_to_sheet(rows);
 }
@@ -53,7 +69,12 @@ function summarySheet(s: AnnualSummary, meta: AnnualWorkbookMeta): XLSX.WorkShee
       s.bridge.forecast.employeeDeductions,
       s.bridge.fullYear.employeeDeductions,
     ],
-    ["Unreconciled balance", s.bridge.actual.balance, s.bridge.forecast.balance, s.bridge.fullYear.balance],
+    [
+      "Unreconciled balance",
+      s.bridge.actual.balance,
+      s.bridge.forecast.balance,
+      s.bridge.fullYear.balance,
+    ],
     ["Net", s.bridge.actual.net, s.bridge.forecast.net, s.bridge.fullYear.net],
     [
       "Employer costs",
@@ -80,7 +101,17 @@ function summarySheet(s: AnnualSummary, meta: AnnualWorkbookMeta): XLSX.WorkShee
 
 function periodsSheet(s: AnnualSummary): XLSX.WorkSheet {
   const rows: Row[] = [
-    ["Period", "Status", "Gross", "Net", "Employer costs", "Total employment cost", "Headcount", "Joiners", "Leavers"],
+    [
+      "Period",
+      "Status",
+      "Gross",
+      "Net",
+      "Employer costs",
+      "Total employment cost",
+      "Headcount",
+      "Joiners",
+      "Leavers",
+    ],
     ...s.periods.map<Row>((p) => [
       p.label,
       p.kind,
@@ -126,10 +157,7 @@ function categoriesSheet(s: AnnualSummary): XLSX.WorkSheet {
     ["Other quantities", s.quantities.other_quantity ?? 0],
     [],
     ["Uncategorised components", "To date"],
-    ...s.categories.uncategorisedKeys.map<Row>((key) => [
-      key,
-      s.categories.byKey[key]?.total ?? 0,
-    ]),
+    ...s.categories.uncategorisedKeys.map<Row>((key) => [key, s.categories.byKey[key]?.total ?? 0]),
   ];
   return sheet(rows);
 }
@@ -147,14 +175,25 @@ function componentsSheet(s: AnnualSummary): XLSX.WorkSheet {
 
 function departmentsSheet(s: AnnualSummary): XLSX.WorkSheet {
   const rows: Row[] = [
-    ["Department", "Average headcount", "To date", "Full year", "Share %", "Cost per head", "Absence days", "Absence amount"],
+    [
+      "Department",
+      "Average headcount",
+      "To date",
+      "Full year",
+      "Share %",
+      "Cost per head",
+      "Cost per head (year to date)",
+      "Absence days",
+      "Absence amount",
+    ],
     ...s.departments.map<Row>((d) => [
       d.department,
       d.avgHeadcount,
       d.actual,
-      d.forecast,
+      d.fullYear,
       d.shareOfTotal,
-      d.costPerHead,
+      d.costPerHeadFullYear,
+      d.costPerHeadYtd,
       d.absencesDays,
       d.absencesAmount,
     ]),
@@ -162,7 +201,8 @@ function departmentsSheet(s: AnnualSummary): XLSX.WorkSheet {
       "Total",
       s.departments.reduce((a, d) => a + d.avgHeadcount, 0),
       s.departments.reduce((a, d) => a + d.actual, 0),
-      s.departments.reduce((a, d) => a + d.forecast, 0),
+      s.departments.reduce((a, d) => a + d.fullYear, 0),
+      null,
       null,
       null,
       s.departments.reduce((a, d) => a + d.absencesDays, 0),
@@ -178,19 +218,69 @@ function yearOnYearSheet(s: AnnualSummary): XLSX.WorkSheet {
     ["Gross (like for like)", s.yoy.current.gross, s.yoy.previous.gross, s.yoy.changePct.gross],
     ["Net (like for like)", s.yoy.current.net, s.yoy.previous.net, s.yoy.changePct.net],
     [
+      "Total employment cost (like for like)",
+      s.yoy.current.totalEmploymentCost,
+      s.yoy.previous.totalEmploymentCost,
+      s.yoy.changePct.totalEmploymentCost,
+    ],
+    [
       "Employer cost (like for like)",
       s.yoy.current.employerCost,
       s.yoy.previous.employerCost,
       s.yoy.changePct.employerCost,
     ],
-    ["Average headcount", s.yoy.current.headcount, s.yoy.previous.headcount, s.yoy.changePct.headcount],
-    ["Cost per head", s.yoy.current.costPerHead, s.yoy.previous.costPerHead, s.yoy.changePct.costPerHead],
+    [
+      "Average headcount",
+      s.yoy.current.headcount,
+      s.yoy.previous.headcount,
+      s.yoy.changePct.headcount,
+    ],
+    [
+      "Cost per head",
+      s.yoy.current.costPerHead,
+      s.yoy.previous.costPerHead,
+      s.yoy.changePct.costPerHead,
+    ],
     ["Comparable periods", s.yoy.comparablePeriods],
     ["Last year complete", s.yoy.previousYearComplete ? "yes" : "no"],
     ["Forecast vs last full year %", s.yoy.forecastVsLastYearPct],
     [],
     ["Period", "This year gross", "Last year gross"],
     ...s.yoy.slotPairs.map<Row>((p) => [p.label, p.currentGross, p.previousGross]),
+  ];
+  return sheet(rows);
+}
+
+/**
+ * The budget, phased, with both variances (review PR 8.3).
+ *
+ * The budget was in neither the workbook nor the insights: it existed only
+ * inside one React component, so a board pack built from this export could
+ * not say whether the year was on plan. The twelve monthly figures are the
+ * ones the engine used, whatever their source, so what is exported is what
+ * was compared.
+ */
+function budgetSheet(s: AnnualSummary): XLSX.WorkSheet {
+  const b = s.budget!;
+  const rows: Row[] = [
+    ["Budget", b.amount],
+    ["Basis", b.basis],
+    ["Phasing", b.mode],
+    [],
+    ["Budget to date", b.toDate],
+    // Uploaded plus estimated: the same population the "used" share is
+    // measured over, which is the defect 8.3 fixed.
+    ["Paid to date (incl. estimated periods)", b.elapsedActual],
+    ["Year to date vs budget", b.varianceToDate],
+    ["Year to date vs budget %", b.varianceToDatePct],
+    [],
+    ["Full year vs budget", b.varianceFullYear],
+    ["Full year vs budget %", b.varianceFullYearPct],
+    ["Budget used %", b.used === null ? null : b.used * 100],
+    ["Year elapsed %", b.elapsed * 100],
+    [],
+    ["Month", "Budget"],
+    ...b.phasing.map<Row>((m) => [MONTH_LABELS[m.month - 1] ?? String(m.month), m.amount]),
   ];
   return sheet(rows);
 }
@@ -219,6 +309,9 @@ export function buildAnnualWorkbook(summary: AnnualSummary, meta: AnnualWorkbook
   if (summary.yoy.available) {
     XLSX.utils.book_append_sheet(wb, yearOnYearSheet(summary), "Year on year");
   }
+  if (summary.budget) {
+    XLSX.utils.book_append_sheet(wb, budgetSheet(summary), "Budget");
+  }
   XLSX.utils.book_append_sheet(wb, dataQualitySheet(summary), "Data quality");
 
   return XLSX.write(wb, { type: "base64", bookType: "xlsx" });
@@ -229,6 +322,7 @@ export function annualWorkbookSheets(summary: AnnualSummary): string[] {
   const names = ["Summary", "Periods", "Categories", "Components"];
   if (summary.departments.length > 0) names.push("Departments");
   if (summary.yoy.available) names.push("Year on year");
+  if (summary.budget) names.push("Budget");
   names.push("Data quality");
   return names;
 }

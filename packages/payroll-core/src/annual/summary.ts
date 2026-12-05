@@ -8,15 +8,34 @@ import type {
   PeriodKind,
   PeriodType,
 } from "./types";
-import { EMPLOYEE_DEDUCTION_CATEGORIES, EMPLOYER_COST_CATEGORIES, QUANTITY_CATEGORIES } from "./types";
+import {
+  BENEFITS_AND_RETIREMENT_EMPLOYER_CATEGORIES,
+  EMPLOYEE_DEDUCTION_CATEGORIES,
+  EMPLOYER_COST_CATEGORIES,
+  QUANTITY_CATEGORIES,
+  STATUTORY_EMPLOYER_CATEGORIES,
+} from "./types";
 import { classifyComponent, ambiguityFor } from "./classify";
 import { buildCategoryTotals, sumCategories } from "./categoryTotals";
-import { buildForecast, type HeldHeadcount, type OneOffsExcluded } from "./forecast";
+import {
+  buildForecast,
+  periodToPeriodVariation,
+  VARIABLE,
+  VOLATILE_MIN_VARIATION,
+  type HeldHeadcount,
+  type OneOffsExcluded,
+} from "./forecast";
 import { computeHeadcountFlows, type HeadcountFlows } from "./headcount";
 import { computeYoY, type YoYResult } from "./yoy";
+import {
+  computeBudgetView,
+  type BudgetBasis,
+  type BudgetPhasingMode,
+  type BudgetView,
+} from "./budget";
 import { countSupersededUploads, dedupePeriods, generateExpectedPeriods } from "./periods";
 import { normaliseFiscalStartMonth } from "./fiscal";
-import { splitCoverage } from "./slots";
+import { groupBySlot, splitCoverage } from "./slots";
 import * as warn from "./warnings";
 import type { AnnualWarning } from "./warnings";
 import { average, pct, roundMoney } from "./math";
@@ -44,9 +63,25 @@ export interface DepartmentView {
   department: string;
   avgHeadcount: number;
   actual: Money;
-  forecast: Money;
+  /**
+   * The department's **full-year** cost, not the part still to come — the
+   * column has always been labelled "Full year" and the field was called
+   * `forecast`, which is the kind of mislabel review PR 8.4 is about.
+   */
+  fullYear: Money;
   shareOfTotal: number | null;
-  costPerHead: Money;
+  /**
+   * **Full-year cost over average heads** (review PR 8.4).
+   *
+   * It was cost *to date* over average heads, sitting in a row beside a
+   * column headed "Full year": US Warehouse 2026 read 56,446.93 for 22
+   * periods against 2025's full-year 66,271.46, which looks like a 14.8% fall
+   * in what a warehouse employee costs. Annualised it is 66,199.60 — flat.
+   * A part-year numerator over a whole-year peer is not a comparison.
+   */
+  costPerHeadFullYear: Money;
+  /** Cost to date over average heads. Shown as the secondary figure. */
+  costPerHeadYtd: Money;
   absencesDays: number;
   absencesAmount: Money;
 }
@@ -97,10 +132,31 @@ export interface AnnualSummaryOptions {
    * through fiscal.ts.
    */
   fiscalStartMonth?: number;
+  /**
+   * The company's budget for the year, if it has set one (review PR 8.3).
+   *
+   * Threaded through the engine rather than computed in the card, because
+   * the budget-to-date position is arithmetic over the slot calendar and
+   * the same figures belong in the workbook and the written insights. The
+   * router loads it inside the batch it already sends, so it costs no round
+   * trip.
+   */
+  budget?: {
+    amount: number;
+    basis: BudgetBasis;
+    phasing?: { month: number; amount: number }[];
+    mode?: BudgetPhasingMode;
+  } | null;
 }
 
 export interface AnnualPeriodRow {
   label: string;
+  /**
+   * The slot's end date, ISO. On a weekly or bi-weekly cadence `label` is
+   * "BW17", which says nothing to a reader of a board pack — so the written
+   * insights name the period by this date instead (review PR 8.6).
+   */
+  end: string;
   kind: PeriodKind;
   gross: Money;
   net: Money;
@@ -158,18 +214,72 @@ export interface AnnualSummary {
    * left for the reader to notice.
    */
   oneOffsExcluded: OneOffsExcluded;
+  /**
+   * The budget, phased, with its to-date and full-year positions
+   * (review PR 8.3). `null` when the company has set none.
+   */
+  budget: BudgetView | null;
+  /**
+   * **The same remaining slots, priced off last year instead** (review PR
+   * 8.1 step 4), for the variable lines that move by more than a quarter of
+   * their own level period to period.
+   *
+   * `null` when there is no prior year to align to, when nothing is that
+   * volatile, or when the user has already chosen `prior_year`. Nothing else
+   * in this summary reads it: it is a second figure to print beside the
+   * first, never a substitution.
+   */
+  forecastAlternative: {
+    method: ForecastMethod;
+    categories: Category[];
+    byCategory: Partial<Record<Category, Money>>;
+  } | null;
   quantities: Partial<Record<"absence_days" | "other_quantity", number>>;
   bridge: { actual: BridgeLine; forecast: BridgeLine; fullYear: BridgeLine };
-  forecastPerPeriod: { label: string; gross: Money; employeeDeductions: Money; employerCosts: Money; net: Money }[];
+  forecastPerPeriod: {
+    label: string;
+    gross: Money;
+    employeeDeductions: Money;
+    employerCosts: Money;
+    net: Money;
+  }[];
   periods: AnnualPeriodRow[];
   headcount: HeadcountFlows;
   avgHeadcountYtd: number;
   avgHeadcountFullYear: number;
-  statutory: { effectiveTaxRate: number | null; employeeSocialSecurityRate: number | null; employerOnCostRate: number | null; employerOnCostTotal: Money };
-  mix: { fixed: Money; variable: Money; variablePayShare: number | null; overtimePctOfBase: number | null };
+  statutory: {
+    effectiveTaxRate: number | null;
+    employeeSocialSecurityRate: number | null;
+    /** Every employer cost over gross, not social security alone. */
+    employerOnCostRate: number | null;
+    employerOnCostTotal: Money;
+    /** Social security + employer payroll taxes: what is compelled. */
+    statutoryEmployerTotal: Money;
+    /** Income tax + employee social security + statutory employer. */
+    taxesAndSocialSecurity: Money;
+    /** The 401(k) match and the health premium: chosen, not compelled. */
+    benefitsAndRetirementEmployer: Money;
+  };
+  mix: {
+    fixed: Money;
+    variable: Money;
+    variablePayShare: number | null;
+    overtimePctOfBase: number | null;
+  };
   yoy: YoYResult;
   departments: DepartmentView[];
 }
+
+/**
+ * **Hold back more than 2% of the year's gross and say so** (review PR 8.1).
+ *
+ * A share rather than an amount, because payroll-core has no currency and
+ * because the same 80,090.00 bonus is worth naming on a 3.1m payroll and is
+ * noise on a 300m one. 2% is roughly a quarter of a monthly payroll, which is
+ * the point at which a forecast that excludes it stops matching a reader's
+ * own mental run rate.
+ */
+const ONE_OFFS_MATERIAL_SHARE = 0.02;
 
 function resolveFor(saved?: Record<string, Category>) {
   return (key: string): Category => saved?.[key] ?? classifyComponent(key);
@@ -227,6 +337,7 @@ export function computeSummary(opts: AnnualSummaryOptions): AnnualSummary {
     savedCategories,
     previousYear,
     previousYearLastEmployeeIds,
+    budget: budgetInput,
   } = opts;
   const resolve = resolveFor(savedCategories);
   // Derived once here and threaded down (step 8a-ii): every money figure in
@@ -319,12 +430,20 @@ export function computeSummary(opts: AnnualSummaryOptions): AnnualSummary {
 
     if (gapped(actualBalance)) {
       warnings.push(
-        warn.reconciliationGap("unreconciled_deductions", actualBalance, pct(Math.abs(actualBalance), ytdGross)),
+        warn.reconciliationGap(
+          "unreconciled_deductions",
+          actualBalance,
+          pct(Math.abs(actualBalance), ytdGross),
+        ),
       );
     }
     if (gapped(actualEarningsBalance)) {
       warnings.push(
-        warn.reconciliationGap("other_earnings_balance", actualEarningsBalance, pct(Math.abs(actualEarningsBalance), ytdGross)),
+        warn.reconciliationGap(
+          "other_earnings_balance",
+          actualEarningsBalance,
+          pct(Math.abs(actualEarningsBalance), ytdGross),
+        ),
       );
     }
   }
@@ -373,6 +492,34 @@ export function computeSummary(opts: AnnualSummaryOptions): AnnualSummary {
       }
     : undefined;
 
+  /**
+   * Last year's total employment cost by slot index, for a budget phased on
+   * last year's shape (review PR 8.3). Aligned through `groupBySlot` against
+   * last year's own calendar — not by end date, which is what five places got
+   * wrong before `assignSlot` existed — and keyed on the slot index, which is
+   * the one thing the two years share.
+   */
+  const previousYearCostBySlot = previousYear
+    ? (() => {
+        const prevExpected = generateExpectedPeriods(
+          periodType,
+          year - 1,
+          previousYear.periods[0]?.periodStart,
+          fiscalStartMonth,
+        );
+        const out = new Map<number, number>();
+        for (const { slot, period } of groupBySlot(
+          previousYear.periods,
+          periodType,
+          prevExpected,
+        )) {
+          const row = buildCategoryTotals(period.components, resolve);
+          out.set(slot.index, period.gross + sumEmployerCosts([row]));
+        }
+        return out;
+      })()
+    : undefined;
+
   const forecast = buildForecast({
     year,
     periodType,
@@ -386,6 +533,75 @@ export function computeSummary(opts: AnnualSummaryOptions): AnnualSummary {
     fiscalStartMonth,
     decimals,
   });
+
+  /**
+   * **A second opinion on the lines that move** (review PR 8.1 step 4).
+   *
+   * A run rate projects a level, and a level is the wrong shape for a line
+   * that swings: AU overtime ramps 7,756.74 → 24,930.86 over five months and
+   * collapses to 1,302.36 in January, so whatever single figure the run rate
+   * carries forward is wrong in every remaining month. Last year's own
+   * seasonality, aligned by slot, is a better-shaped answer — and it is a
+   * figure the company can recognise rather than a method it has to trust.
+   *
+   * Offered, not substituted. The method stays the user's: this is the same
+   * engine run with `prior_year` so the table can print its figure beside the
+   * run rate's for the categories that need it, and nothing in the bridge, the
+   * KPIs or the full year moves. Computed only when there is a prior year to
+   * align to and at least one line volatile enough to be worth the comparison,
+   * so the ordinary case pays nothing for it.
+   */
+  const volatileCategories = forecast.methodsAvailable.includes("prior_year")
+    ? VARIABLE.filter(
+        (cat) =>
+          periodToPeriodVariation(
+            actual.map((p) => buildCategoryTotals(p.components, resolve).byCategory[cat] ?? 0),
+          ) > VOLATILE_MIN_VARIATION,
+      )
+    : [];
+
+  const forecastAlternative =
+    volatileCategories.length > 0 && forecast.method !== "prior_year"
+      ? (() => {
+          const alt = buildForecast({
+            year,
+            periodType,
+            method: "prior_year",
+            actual,
+            remaining: forecastAvailable ? remaining : [],
+            missingPast: estimateMissing && actual.length > 0 ? missing : [],
+            elapsedSlotIndexes: actualSlots.map((s) => s.index),
+            previousYear: previousYearForForecast,
+            resolve,
+            fiscalStartMonth,
+            decimals,
+          });
+          const byCategory: Partial<Record<Category, Money>> = {};
+          for (const cat of volatileCategories) {
+            byCategory[cat] = round((alt.estimated.totals[cat] ?? 0) + (alt.totals[cat] ?? 0));
+          }
+          return { method: "prior_year" as const, categories: volatileCategories, byCategory };
+        })()
+      : null;
+
+  /**
+   * Review PR 8.1: say what the forecast is holding back, when it is enough
+   * of the year to matter.
+   *
+   * Raised here for the same reason as the roster warning below: the
+   * measurement is the forecast's (it decided per key what was a one-off),
+   * the threshold is a product judgement, and warnings are this function's
+   * output. Absolute value, so a large negative adjustment held back is
+   * declared the same way a large payment is.
+   */
+  if (ytdGross > 0 && Math.abs(forecast.oneOffs.total) > ytdGross * ONE_OFFS_MATERIAL_SHARE) {
+    warnings.push(
+      warn.oneOffsMaterial(
+        (Math.abs(forecast.oneOffs.total) / ytdGross) * 100,
+        forecast.oneOffs.byKey.map((o) => o.key),
+      ),
+    );
+  }
 
   /**
    * Step 12a: the forecast holds the latest roster, so say so when the roster
@@ -415,10 +631,58 @@ export function computeSummary(opts: AnnualSummaryOptions): AnnualSummary {
   const est = forecast.estimated;
   const fullYearGross = round(ytdGross + est.gross + forecast.gross);
   const fullYearNet = round(ytdNet + est.net + forecast.net);
-  const fullYearEmployerCosts = round(actualEmployerCosts + est.employerCosts + forecast.employerCosts);
-  const fullYearDeductions = round(actualEmployeeDeductions + est.employeeDeductions + forecast.employeeDeductions);
+  const fullYearEmployerCosts = round(
+    actualEmployerCosts + est.employerCosts + forecast.employerCosts,
+  );
+  const fullYearDeductions = round(
+    actualEmployeeDeductions + est.employeeDeductions + forecast.employeeDeductions,
+  );
   const fullYearBalance = round(actualBalance + est.balance + forecast.balance);
-  const fullYearEarningsBalance = round(actualEarningsBalance + est.earningsBalance + forecast.earningsBalance);
+  const fullYearEarningsBalance = round(
+    actualEarningsBalance + est.earningsBalance + forecast.earningsBalance,
+  );
+
+  /**
+   * **Uploaded plus estimated** (review PR 8.3): the position at the last
+   * elapsed slot, which is the population the budget's "used" bar is measured
+   * over. It read `bridge.actual` — uploaded only — against an "elapsed" that
+   * counted the estimated slot, so US 2026 showed 85.0% used against 88.5%
+   * elapsed and invited the reader to see an underspend of one whole period.
+   */
+  const elapsedTotals = {
+    gross: round(ytdGross + est.gross),
+    net: round(ytdNet + est.net),
+    totalEmploymentCost: round(ytdGross + est.gross + actualEmployerCosts + est.employerCosts),
+  };
+
+  /**
+   * The budget's to-date position, over the slot calendar (review PR 8.3).
+   *
+   * The elapsed slots are the uploaded ones plus the past gaps the engine
+   * estimated, which is the same population `elapsedTotals` sums — so the
+   * two sides of the used-versus-elapsed bar cannot drift apart again.
+   */
+  const budget = budgetInput
+    ? computeBudgetView({
+        amount: budgetInput.amount,
+        basis: budgetInput.basis,
+        phasing: budgetInput.phasing,
+        mode: budgetInput.mode,
+        expected,
+        elapsedSlotIndexes: [
+          ...actualSlots.map((sl) => sl.index),
+          ...missing.map((sl) => sl.index),
+        ],
+        elapsed: elapsedTotals,
+        fullYear: {
+          gross: fullYearGross,
+          net: fullYearNet,
+          totalEmploymentCost: round(fullYearGross + fullYearEmployerCosts),
+        },
+        priorYearBySlot: previousYearCostBySlot,
+        decimals,
+      })
+    : null;
 
   // Forecast covers both the estimated past gaps and the future, so the
   // components table's "Full year" column reconciles with the bridge.
@@ -454,16 +718,54 @@ export function computeSummary(opts: AnnualSummaryOptions): AnnualSummary {
   const unmatchedKeys = uncategorisedKeys.filter((k) => !ambiguousByKey.has(k));
   if (unmatchedKeys.length > 0) warnings.push(warn.uncategorised(unmatchedKeys));
 
+  /**
+   * **The employer-cost figures, defined once so two screens cannot disagree.**
+   *
+   * They did. `employerOnCostTotal` was every employer cost while
+   * `employerOnCostRate` was employer *social security* over gross, so the US
+   * year reported an on-cost rate of 7.4% against costs that were 22.13% of
+   * gross. Worse, the KPI card added `employerOnCostTotal` to income tax and
+   * employee social security and called the sum "Taxes and social security":
+   * 334,480.00 of health insurance and 79,010.17 of 401(k) match counted as
+   * tax, so the card read 1,327,381.42 beside a Statutory panel on the same
+   * page reading 893,580.69.
+   *
+   * Four figures, each named for what it is. The card and the panel both read
+   * from here rather than each adding its own.
+   */
+  const sumYtd = (categories: readonly Category[]) =>
+    categories.reduce((total, c) => total + (ytdCategories[c] ?? 0), 0);
+
+  /** What a government compels: social security plus employer payroll taxes. */
+  const statutoryEmployerTotal = sumYtd(STATUTORY_EMPLOYER_CATEGORIES);
+  /** What the employer chose to give: the match and the health premium. */
+  const benefitsAndRetirementEmployer = sumYtd(BENEFITS_AND_RETIREMENT_EMPLOYER_CATEGORIES);
+
   const statutory = {
     effectiveTaxRate: pct(ytdCategories.income_tax ?? 0, ytdGross),
     employeeSocialSecurityRate: pct(ytdCategories.social_security_employee ?? 0, ytdGross),
-    employerOnCostRate: pct(ytdCategories.social_security_employer ?? 0, ytdGross),
+    /** Every employer cost over gross — the same numerator as the total. */
+    employerOnCostRate: pct(actualEmployerCosts, ytdGross),
     employerOnCostTotal: round(actualEmployerCosts),
+    statutoryEmployerTotal: round(statutoryEmployerTotal),
+    /** Income tax + employee social security + **statutory** employer only. */
+    taxesAndSocialSecurity: round(
+      (ytdCategories.income_tax ?? 0) +
+        (ytdCategories.social_security_employee ?? 0) +
+        statutoryEmployerTotal,
+    ),
+    benefitsAndRetirementEmployer: round(benefitsAndRetirementEmployer),
   };
 
-  const fixedMoney = round((ytdCategories.base_salary ?? 0) + (ytdCategories.allowance ?? 0) + (ytdCategories.other_earning ?? 0));
+  const fixedMoney = round(
+    (ytdCategories.base_salary ?? 0) +
+      (ytdCategories.allowance ?? 0) +
+      (ytdCategories.other_earning ?? 0),
+  );
   const variableMoneyValue = (c: Category) => ytdCategories[c] ?? 0;
-  const variableMoney = round(variableMoneyValue("bonus_commission") + variableMoneyValue("overtime"));
+  const variableMoney = round(
+    variableMoneyValue("bonus_commission") + variableMoneyValue("overtime"),
+  );
   const mix = {
     fixed: fixedMoney,
     variable: variableMoney,
@@ -473,7 +775,7 @@ export function computeSummary(opts: AnnualSummaryOptions): AnnualSummary {
 
   const employerCostForPeriod = (p: AnnualPeriodInput): number => {
     const row = buildCategoryTotals(p.components, resolve).byCategory;
-    return (row.social_security_employer ?? 0) + (row.other_employer_cost ?? 0);
+    return EMPLOYER_COST_CATEGORIES.reduce((total, c) => total + (row[c] ?? 0), 0);
   };
 
   const yoy = computeYoY({
@@ -488,9 +790,17 @@ export function computeSummary(opts: AnnualSummaryOptions): AnnualSummary {
   // ---- departments (step 15, finding C6) ----
   const companyGrowth = ytdGross > 0 ? fullYearGross / ytdGross : 1;
   const departments: DepartmentView[] = (opts.departments ?? []).map((d) => {
-    const components = d.components.map((c) => ({ key: c.key, total: c.total, negRows: c.negRows ?? 0, posRows: c.posRows ?? 0 }));
+    const components = d.components.map((c) => ({
+      key: c.key,
+      total: c.total,
+      negRows: c.negRows ?? 0,
+      posRows: c.posRows ?? 0,
+    }));
     const row = buildCategoryTotals(components, resolve);
-    const employerCosts = EMPLOYER_COST_CATEGORIES.reduce((acc, c) => acc + (row.byCategory[c] ?? 0), 0);
+    const employerCosts = EMPLOYER_COST_CATEGORIES.reduce(
+      (acc, c) => acc + (row.byCategory[c] ?? 0),
+      0,
+    );
     // Cost = gross + employer costs. Employee deductions are already *inside*
     // gross, so adding them (as v1 did) inflated every department by its own
     // withholdings and pushed cost per head above the company average.
@@ -502,9 +812,10 @@ export function computeSummary(opts: AnnualSummaryOptions): AnnualSummary {
       // People, not money: two decimals whatever the currency is.
       avgHeadcount: roundMoney(avgHeadcount),
       actual: actualDep,
-      forecast: round(actualDep * companyGrowth),
+      fullYear: round(actualDep * companyGrowth),
       shareOfTotal: null,
-      costPerHead: avgHeadcount > 0 ? round(actualDep / avgHeadcount) : 0,
+      costPerHeadFullYear: avgHeadcount > 0 ? round((actualDep * companyGrowth) / avgHeadcount) : 0,
+      costPerHeadYtd: avgHeadcount > 0 ? round(actualDep / avgHeadcount) : 0,
       // Days, not money: likewise kept at the two-decimal default.
       absencesDays: roundMoney(row.quantities.absence_days ?? 0),
       absencesAmount: round(row.byCategory.absence_deduction ?? 0),
@@ -516,12 +827,13 @@ export function computeSummary(opts: AnnualSummaryOptions): AnnualSummary {
   // ---- period series (step 16, finding C7) ----
   const slotLabelByIndex = new Map(expected.map((s) => [s.index, s.label]));
   const rows: AnnualPeriodRow[] = actual.map((p, i) => {
+    const byCategory = periodRows[i]?.byCategory;
     const employerCosts = round(
-      (periodRows[i]?.byCategory.social_security_employer ?? 0) +
-        (periodRows[i]?.byCategory.other_employer_cost ?? 0),
+      EMPLOYER_COST_CATEGORIES.reduce((total, c) => total + (byCategory?.[c] ?? 0), 0),
     );
     return {
       label: slotLabelByIndex.get(actualSlots[i]?.index ?? -1) ?? p.periodEnd,
+      end: actualSlots[i]?.end ?? p.periodEnd,
       kind: "actual" as PeriodKind,
       gross: p.gross,
       net: p.net,
@@ -539,6 +851,7 @@ export function computeSummary(opts: AnnualSummaryOptions): AnnualSummary {
   for (const ep of forecast.perEstimated) {
     rows.push({
       label: ep.slot.label,
+      end: ep.slot.end,
       kind: "estimated",
       gross: ep.gross,
       net: ep.net,
@@ -556,6 +869,7 @@ export function computeSummary(opts: AnnualSummaryOptions): AnnualSummary {
     for (const slot of missing) {
       rows.push({
         label: slot.label,
+        end: slot.end,
         kind: "missing",
         gross: 0,
         net: 0,
@@ -571,6 +885,7 @@ export function computeSummary(opts: AnnualSummaryOptions): AnnualSummary {
   for (const fp of forecast.perPeriod) {
     rows.push({
       label: fp.slot.label,
+      end: fp.slot.end,
       kind: "forecast",
       gross: fp.gross,
       net: fp.net,
@@ -592,7 +907,7 @@ export function computeSummary(opts: AnnualSummaryOptions): AnnualSummary {
     expected: expected.length === 0 && actual.length === 0 ? 0 : expected.length,
     uploaded: actual.length,
     percent: expected.length > 0 ? pct(actual.length, expected.length) : null,
-    lastPeriodEnd: actual.length > 0 ? actual[actual.length - 1]?.periodEnd ?? null : null,
+    lastPeriodEnd: actual.length > 0 ? (actual[actual.length - 1]?.periodEnd ?? null) : null,
     missing,
     estimatedLabels: forecast.perEstimated.map((e) => e.slot.label),
   };
@@ -640,6 +955,8 @@ export function computeSummary(opts: AnnualSummaryOptions): AnnualSummary {
     categoryForecast: categoryForecast,
     categoryFullYear: categoryFullYear,
     oneOffsExcluded: forecast.oneOffs,
+    budget,
+    forecastAlternative,
     quantities: quantityTotals,
     bridge: {
       actual: buildBridge(
@@ -689,7 +1006,9 @@ export function computeSummary(opts: AnnualSummaryOptions): AnnualSummary {
 }
 
 function isDedOrEmployer(category: Category): boolean {
-  return EMPLOYEE_DEDUCTION_CATEGORIES.includes(category) || EMPLOYER_COST_CATEGORIES.includes(category);
+  return (
+    EMPLOYEE_DEDUCTION_CATEGORIES.includes(category) || EMPLOYER_COST_CATEGORIES.includes(category)
+  );
 }
 
 function sumDeductions(rows: readonly CategoryTotals[]): number {
@@ -704,9 +1023,18 @@ function sumDeductions(rows: readonly CategoryTotals[]): number {
   );
 }
 
+/**
+ * Every employer category, not the two that used to be all of them.
+ *
+ * It named `social_security_employer` and `other_employer_cost` outright, so
+ * the moment review PR 8.2 moved the 401(k) match and the health premium into
+ * categories of their own, the actual total employment cost silently fell by
+ * the whole of both — on the register, not in a forecast.
+ */
 function sumEmployerCosts(rows: readonly CategoryTotals[]): number {
   return rows.reduce(
-    (acc, r) => acc + (r.byCategory.social_security_employer ?? 0) + (r.byCategory.other_employer_cost ?? 0),
+    (acc, r) =>
+      acc + EMPLOYER_COST_CATEGORIES.reduce((total, c) => total + (r.byCategory[c] ?? 0), 0),
     0,
   );
 }

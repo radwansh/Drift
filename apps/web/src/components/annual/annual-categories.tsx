@@ -44,6 +44,12 @@ interface CategoryRow {
    */
   kind: "earning" | "balance" | "uncategorised" | "memo";
   components: { key: string; label: string; total: number }[];
+  /**
+   * The same remaining slots priced off last year, for a line that swings too
+   * much for a level to describe (review PR 8.1 step 4). Printed under the run
+   * rate's figure, never in place of it.
+   */
+  alternative?: { label: string; total: number };
 }
 
 /**
@@ -66,6 +72,7 @@ export function AnnualCategories({ summary, onCategorise }: AnnualCategoriesProp
     const fc = summary.categoryForecast;
     const fy = summary.categoryFullYear;
 
+    const alt = summary.forecastAlternative;
     const out: CategoryRow[] = EARNING_CATEGORIES.map((category) => ({
       id: category,
       label: CATEGORY_LABELS[category],
@@ -77,6 +84,10 @@ export function AnnualCategories({ summary, onCategorise }: AnnualCategoriesProp
         .filter(([, v]) => v.category === category)
         .map(([key, v]) => ({ key, label: formatComponentName(key), total: v.total }))
         .sort((a, b) => Math.abs(b.total) - Math.abs(a.total)),
+      // Step 4: the engine offers a prior-year figure for the lines that move.
+      ...(alt && alt.byCategory[category] !== undefined
+        ? { alternative: { label: "last year", total: alt.byCategory[category] ?? 0 } }
+        : {}),
     })).filter((r) => r.toDate !== 0 || r.fullYear !== 0);
 
     // The balancing line that makes the table add up to gross (step 11).
@@ -107,13 +118,18 @@ export function AnnualCategories({ summary, onCategorise }: AnnualCategoriesProp
         forecast: 0,
         fullYear: 0,
         kind: "memo",
-        components: Object.entries(oneOffs.byCategory)
-          .map(([category, total]) => ({
-            key: category,
-            label: CATEGORY_LABELS[category as Category],
-            total: total ?? 0,
-          }))
-          .sort((a, b) => Math.abs(b.total) - Math.abs(a.total)),
+        /**
+         * The **columns**, not the categories they sit in (review PR 8.1).
+         * This listed "Overtime" where the AU register has "Overtime (1.5x)"
+         * and "Overtime (2.0x)", and the exclusion is decided per column — so
+         * the detail named the one thing a payroll admin could not look up.
+         * Already sorted largest first by the engine.
+         */
+        components: oneOffs.byKey.map((o) => ({
+          key: o.key,
+          label: formatComponentName(o.key),
+          total: o.amount,
+        })),
       });
     }
 
@@ -249,9 +265,22 @@ export function AnnualCategories({ summary, onCategorise }: AnnualCategoriesProp
                     </TableCell>
                     <TableCell className="cv-num">{formatMoney(row.toDate, currency)}</TableCell>
                     <TableCell className="cv-num">
-                      {row.kind === "uncategorised" || row.kind === "memo"
-                        ? "—"
-                        : formatMoney(row.forecast, currency)}
+                      {row.kind === "uncategorised" || row.kind === "memo" ? (
+                        "—"
+                      ) : (
+                        <>
+                          {formatMoney(row.forecast, currency)}
+                          {row.alternative && (
+                            /* A level is the wrong shape for a line that
+                               swings, so the prior year's own seasonality is
+                               offered beside it (PR 8.1 step 4). The method
+                               stays the user's: this changes no total. */
+                            <span className="block text-xs font-normal text-cv-ink-subtle">
+                              {row.alternative.label} {formatMoney(row.alternative.total, currency)}
+                            </span>
+                          )}
+                        </>
+                      )}
                     </TableCell>
                     <TableCell className="cv-num">
                       {row.kind === "uncategorised" || row.kind === "memo"

@@ -8,8 +8,9 @@ import { minorUnits } from "../money";
  *
  * Owners ask "what if we hire ten people in October" and need an answer against
  * the same forecast the dashboard shows. This takes a computed summary and
- * applies changes to the *remaining* periods only — the past is actuals and is
- * never rewritten.
+ * applies changes to the periods still to come only — a `forecast` slot and
+ * nothing else. The past is never rewritten, and "the past" includes a period
+ * the company ran but nobody uploaded (review PR 8.5, `isForecast` below).
  *
  * It deliberately works on the summary rather than re-running the engine: the
  * baseline a user is comparing against is the one on their screen, so a scenario
@@ -52,9 +53,37 @@ export interface ScenarioResult {
   assumptions: string[];
 }
 
-/** Whether a period can still be changed: actuals cannot. */
-function isProjected(kind: AnnualSummary["periods"][number]["kind"]): boolean {
-  return kind === "forecast" || kind === "estimated" || kind === "missing";
+export interface ScenarioOptions {
+  /**
+   * How to render a money amount inside an assumption sentence (review PR
+   * 8.5). The one-off bonus is the only amount in them, and it printed raw:
+   * "A one-off bonus of 5000 per head".
+   *
+   * Injected rather than decided here, because `payroll-core` is pure and has
+   * no currency or locale to print one with — the same reason `warnings.ts`
+   * leaves its amounts to the caller. The default is the currency's own number
+   * of decimals, so a pure caller still gets fils on KWD and no invented
+   * decimals on JPY; `annual-scenario.tsx` passes `formatMoney`, which is what
+   * puts it in the house `USD 5,000.00` style the rest of the card uses.
+   */
+  formatMoney?: (amount: Money) => string;
+}
+
+/**
+ * Whether a period is still to come, and so can be changed (review PR 8.5).
+ *
+ * **Only `forecast`.** This read `forecast || estimated || missing`, and the
+ * other two are *past* slots: `estimated` is a period the company has already
+ * run that nobody uploaded, and `missing` is one left unestimated. You cannot
+ * hire into a month that has happened. On the US 2026 year, whose 9-22 Aug
+ * register was never uploaded, "+2 people from period 17" added gross to that
+ * estimated period — a decision taken in December changing what August cost.
+ *
+ * The four `kind` values are the UI's own vocabulary and each is drawn
+ * differently; this is the one place that has to know which of them lie ahead.
+ */
+function isForecast(kind: AnnualSummary["periods"][number]["kind"]): boolean {
+  return kind === "forecast";
 }
 
 /**
@@ -70,9 +99,14 @@ function perHeadOf(period: AnnualSummary["periods"][number]): number {
   return heads > 0 ? period.gross / heads : 0;
 }
 
-export function applyScenario(summary: AnnualSummary, scenario: Scenario): ScenarioResult {
+export function applyScenario(
+  summary: AnnualSummary,
+  scenario: Scenario,
+  options: ScenarioOptions = {},
+): ScenarioResult {
   const decimals = minorUnits(summary.currency);
   const round = (value: number) => roundMoney(value, decimals);
+  const money = options.formatMoney ?? ((amount: Money) => amount.toFixed(decimals));
   const assumptions: string[] = [];
 
   /**
@@ -111,7 +145,7 @@ export function applyScenario(summary: AnnualSummary, scenario: Scenario): Scena
     assumptions.push(
       `${people > 0 ? "Adding" : "Removing"} ${Math.abs(people)} ${
         Math.abs(people) === 1 ? "person" : "people"
-      } from period ${fromSlotIndex}, costed at the projected cost per head — the recurring run rate, with one-offs excluded.`,
+      } from period ${fromSlotIndex}, costed at each forecast period's own projected cost per head. One-offs are excluded from the forecast, so none is charged to a new head.`,
     );
   }
   if (scenario.salaryIncreasePct && scenario.salaryIncreasePct.percent !== 0) {
@@ -123,7 +157,9 @@ export function applyScenario(summary: AnnualSummary, scenario: Scenario): Scena
   }
   if (scenario.oneOffBonus && scenario.oneOffBonus.amountPerHead !== 0) {
     assumptions.push(
-      `A one-off bonus of ${scenario.oneOffBonus.amountPerHead} per head in period ${scenario.oneOffBonus.slotIndex}.`,
+      `A one-off bonus of ${money(scenario.oneOffBonus.amountPerHead)} per head in period ${
+        scenario.oneOffBonus.slotIndex
+      }.`,
     );
   }
 
@@ -133,7 +169,7 @@ export function applyScenario(summary: AnnualSummary, scenario: Scenario): Scena
     const slotIndex = i + 1;
     let gross = p.gross;
 
-    if (isProjected(p.kind)) {
+    if (isForecast(p.kind)) {
       if (scenario.salaryIncreasePct && slotIndex >= scenario.salaryIncreasePct.fromSlotIndex) {
         gross *= 1 + scenario.salaryIncreasePct.percent / 100;
       }
@@ -189,9 +225,7 @@ export function applyScenario(summary: AnnualSummary, scenario: Scenario): Scena
     difference: {
       gross: round(scenarioTotals.gross - baseline.gross),
       net: round(scenarioTotals.net - baseline.net),
-      totalEmploymentCost: round(
-        scenarioTotals.totalEmploymentCost - baseline.totalEmploymentCost,
-      ),
+      totalEmploymentCost: round(scenarioTotals.totalEmploymentCost - baseline.totalEmploymentCost),
     },
     assumptions,
   };
@@ -214,7 +248,7 @@ export function applyScenario(summary: AnnualSummary, scenario: Scenario): Scena
  * not the whole calculation.
  */
 export function costPerHeadForecast(summary: AnnualSummary): Money {
-  const projected = summary.periods.find((p) => isProjected(p.kind) && (p.headcount ?? 0) > 0);
+  const projected = summary.periods.find((p) => isForecast(p.kind) && (p.headcount ?? 0) > 0);
   if (!projected || !projected.headcount) return 0;
   return roundMoney(
     projected.totalEmploymentCost / projected.headcount,

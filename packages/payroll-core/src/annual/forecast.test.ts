@@ -405,7 +405,16 @@ describe("buildForecast one-off handling (step 6)", () => {
     expect(result.oneOffs.byCategory.bonus_commission).toBeCloseTo(9_000, 2);
     expect(result.oneOffs.total).toBeCloseTo(9_000, 2);
     expect(result.assumptions.join(" ")).toContain("not projected forward");
-    expect(result.assumptions.join(" ")).toContain("bonus & commission");
+    /**
+     * The **column**, not the category it sits in (review PR 8.1). It read
+     * "One-offs in bonus & commission", which on a real register is the
+     * category holding both the annual bonus that was held back and the
+     * monthly commission that was not — the one name a payroll admin cannot
+     * check. Here the two are genuinely the same column, so the sentence names
+     * it and the reader can see which column to look at.
+     */
+    expect(result.assumptions.join(" ")).toContain("Sales Commission");
+    expect(result.assumptions.join(" ")).not.toContain("bonus & commission");
   });
 
   it("holds nothing back under average or prior_year, and says nothing it did not do", () => {

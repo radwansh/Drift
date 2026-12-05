@@ -10,6 +10,12 @@ export interface YoYMetrics {
   net: number;
   employerCost: number;
   headcount: number;
+  /**
+   * Gross plus employer costs — what the payroll actually costs, which is the
+   * figure a board asks about and the one review PR 8.4 puts on the panel.
+   * Derived rather than stored, so it cannot disagree with its two parts.
+   */
+  totalEmploymentCost: number;
   costPerHead: number;
 }
 
@@ -31,6 +37,7 @@ export interface YoYResult {
     net: number | null;
     employerCost: number | null;
     headcount: number | null;
+    totalEmploymentCost: number | null;
     costPerHead: number | null;
   };
   /** True when last year covered every slot in its calendar. */
@@ -59,7 +66,14 @@ interface SlotSnapshot {
   label: string;
 }
 
-const EMPTY_METRICS: YoYMetrics = { gross: 0, net: 0, employerCost: 0, headcount: 0, costPerHead: 0 };
+const EMPTY_METRICS: YoYMetrics = {
+  gross: 0,
+  net: 0,
+  employerCost: 0,
+  totalEmploymentCost: 0,
+  headcount: 0,
+  costPerHead: 0,
+};
 
 function unavailable(): YoYResult {
   return {
@@ -67,7 +81,14 @@ function unavailable(): YoYResult {
     comparablePeriods: 0,
     current: { ...EMPTY_METRICS },
     previous: { ...EMPTY_METRICS },
-    changePct: { gross: null, net: null, employerCost: null, headcount: null, costPerHead: null },
+    changePct: {
+      gross: null,
+      net: null,
+      employerCost: null,
+      totalEmploymentCost: null,
+      headcount: null,
+      costPerHead: null,
+    },
     previousYearComplete: false,
     forecastVsLastYearPct: null,
     slotPairs: [],
@@ -173,6 +194,7 @@ export function computeYoY(opts: YoYOptions): YoYResult {
     gross: round(currentTotals.gross),
     net: round(currentTotals.net),
     employerCost: round(currentTotals.employerCost),
+    totalEmploymentCost: round(currentTotals.gross + currentTotals.employerCost),
     headcount: Math.round(currentHeadcount * 100) / 100,
     costPerHead:
       currentHeadcount > 0
@@ -183,6 +205,7 @@ export function computeYoY(opts: YoYOptions): YoYResult {
     gross: round(previousTotals.gross),
     net: round(previousTotals.net),
     employerCost: round(previousTotals.employerCost),
+    totalEmploymentCost: round(previousTotals.gross + previousTotals.employerCost),
     headcount: Math.round(previousHeadcount * 100) / 100,
     costPerHead:
       previousHeadcount > 0
@@ -221,6 +244,10 @@ export function computeYoY(opts: YoYOptions): YoYResult {
       net: pctChange(currentTotals.net, previousTotals.net),
       employerCost: pctChange(currentTotals.employerCost, previousTotals.employerCost),
       headcount: pctChange(currentHeadcount, previousHeadcount),
+      totalEmploymentCost: pctChange(
+        currentMetrics.totalEmploymentCost,
+        previousMetrics.totalEmploymentCost,
+      ),
       costPerHead: pctChange(currentMetrics.costPerHead, previousMetrics.costPerHead),
     },
     previousYearComplete,

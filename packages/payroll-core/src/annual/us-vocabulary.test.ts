@@ -68,29 +68,41 @@ describe("the US vocabulary — spec 4.1's table", () => {
     ["State Disability Insurance", "social_security_employee"],
     ["PFML", "social_security_employee"],
     ["Paid Family Leave", "social_security_employee"],
-    // --- employee deductions ---
-    ["401(k) Pre-Tax", "other_deduction"],
-    ["Roth 401(k)", "other_deduction"],
-    ["403(b)", "other_deduction"],
-    ["457(b)", "other_deduction"],
-    ["Medical Pre-Tax", "other_deduction"],
-    ["Dental Pre-Tax", "other_deduction"],
-    ["Vision Pre-Tax", "other_deduction"],
-    ["HSA", "other_deduction"],
-    ["FSA", "other_deduction"],
-    ["Dependent Care FSA", "other_deduction"],
+    // --- employee deductions: retirement ---
+    // Their own category since review PR 8.2. They were `other_deduction`,
+    // which is the catch-all, so nothing could tell a pension contribution
+    // from a garnishment.
+    ["401(k) Pre-Tax", "retirement_employee"],
+    ["Roth 401(k)", "retirement_employee"],
+    ["403(b)", "retirement_employee"],
+    ["457(b)", "retirement_employee"],
+    // --- employee deductions: benefits ---
+    ["Medical Pre-Tax", "benefits_employee"],
+    ["Dental Pre-Tax", "benefits_employee"],
+    ["Vision Pre-Tax", "benefits_employee"],
+    ["HSA", "benefits_employee"],
+    ["FSA", "benefits_employee"],
+    ["Dependent Care FSA", "benefits_employee"],
+    // --- employee deductions: everything else ---
     ["Child Support", "other_deduction"],
     ["Garnishment", "other_deduction"],
     ["Loan Repayment", "other_deduction"],
-    // --- the employer's statutory contributions ---
+    // --- the employer's social security ---
     ["Employer Social Security", "social_security_employer"],
     ["Employer Medicare", "social_security_employer"],
-    ["Employer FUTA", "social_security_employer"],
-    ["Employer SUTA", "social_security_employer"],
-    ["State Unemployment", "social_security_employer"],
+    // --- the employer's payroll taxes (PR 8.2) ---
+    // Not social security: an unemployment tax funds no individual's
+    // entitlement, and counting it there overstated every reconciliation
+    // against a social-security filing.
+    ["Employer FUTA", "payroll_tax_employer"],
+    ["Employer SUTA", "payroll_tax_employer"],
+    ["State Unemployment", "payroll_tax_employer"],
+    // --- employer retirement and benefits (PR 8.2) ---
+    // The 413,490.17 that the US year reported inside "Taxes and social
+    // security" was these two lines.
+    ["401(k) Employer Match", "retirement_employer"],
+    ["Employer Health Insurance", "benefits_employer"],
     // --- other employer costs ---
-    ["401(k) Employer Match", "other_employer_cost"],
-    ["Employer Health Insurance", "other_employer_cost"],
     ["Workers' Comp", "other_employer_cost"],
     // --- quantities ---
     ["Regular Hours", "other_quantity"],
@@ -257,9 +269,12 @@ describe("the six rule names later PRs key off", () => {
   it("keeps the employer match off the statutory line", () => {
     // An employer cost, but not a statutory contribution: on
     // `social_security_employer` it would overstate every reconciliation
-    // against a payroll-tax filing by the whole match.
-    expect(classifyComponent("401(k) Employer Match")).toBe("other_employer_cost");
-    expect(classifyComponent("401(k) Pre-Tax")).toBe("other_deduction");
+    // against a payroll-tax filing by the whole match. Review PR 8.2 gave it
+    // `retirement_employer`, which is still off the statutory line and now
+    // says what it is — the point being that it is no longer inside the
+    // "Taxes and social security" figure either.
+    expect(classifyComponent("401(k) Employer Match")).toBe("retirement_employer");
+    expect(classifyComponent("401(k) Pre-Tax")).toBe("retirement_employee");
   });
 });
 
