@@ -339,13 +339,31 @@ interface RoleRule {
  * declared above the vetoed one, so `Termination Date` is unaffected — and so
  * is a bare `Termination` column, which carries no money word and is a date in
  * every register that prints it.
+ *
+ * **Review PR 5.6 made it veto the broad dimension rules too.** `{ words:
+ * ["site"] }` claimed `Site Allowance`, a common Australian construction pay
+ * item, so the money left earnings for the Location dimension and the register
+ * stopped reconciling — the upload is refused, which is the loudest possible
+ * way to lose a column and the hardest to diagnose. The same hole was open on
+ * `Location Allowance`, `Branch Bonus`, `Position Allowance` and `Grade Pay`.
+ *
+ * The veto goes on the broad **single-word** rules only. `Pay Type` and `Pay
+ * Frequency` carry `pay` and are genuinely text, and they are matched by their
+ * own two-word rules, which are not vetoed. The cost of the veto is a header
+ * like `Pay Location`: it falls through to the classifier and the admin
+ * corrects it in the mapping step, which is the direction this function
+ * already prefers — an unclaimed column is a question in step 3, while a money
+ * column taken into a dimension is money silently removed from the register.
  */
 const MONEY_WORDS: readonly string[] = [
   "pay", "payment", "payments", "paid", "amount", "amounts", "value",
   "leave", "loading", "lump", "sum", "etp", "unused", "redundancy", "severance",
-  "gratuity", "allowance", "benefit", "benefits", "entitlement", "entitlements",
-  "balance", "accrual", "accrued", "super", "superannuation", "tax", "gross", "net",
-  "total", "indemnite", "indemnity", "solde",
+  "gratuity", "allowance", "allowances", "benefit", "benefits", "entitlement",
+  "entitlements", "balance", "accrual", "accrued", "super", "superannuation",
+  "tax", "gross", "net", "total", "indemnite", "indemnity", "solde",
+  // Review PR 5.6: an earnings or deduction word, wherever it appears.
+  "rate", "rates", "hours", "hrs", "bonus", "commission", "deduction",
+  "deductions", "earnings", "reimbursement", "levy",
 ];
 
 /**
@@ -406,15 +424,21 @@ const ROLE_RULES: readonly RoleRule[] = [
   { words: ["cost", "centre"], role: { kind: "dimension", name: "Cost Centre" } },
   { words: ["cost", "center"], role: { kind: "dimension", name: "Cost Centre" } },
   { words: ["centre", "cout"], role: { kind: "dimension", name: "Cost Centre" } },
-  { words: ["location"], role: { kind: "dimension", name: "Location" } },
-  { words: ["site"], role: { kind: "dimension", name: "Location" } },
-  { words: ["branch"], role: { kind: "dimension", name: "Location" } },
-  { words: ["agence"], role: { kind: "dimension", name: "Location" } },
+  /**
+   * Review PR 5.6: every one of these is a single common word that a pay item
+   * can carry — `Site Allowance`, `Location Allowance`, `Branch Bonus`,
+   * `Position Allowance`, `Grade Pay` — so each is vetoed by `MONEY_WORDS`.
+   * `Site`, `Work Site`, `Site Name` and `Site Code` carry none and stay.
+   */
+  { words: ["location"], unless: MONEY_WORDS, role: { kind: "dimension", name: "Location" } },
+  { words: ["site"], unless: MONEY_WORDS, role: { kind: "dimension", name: "Location" } },
+  { words: ["branch"], unless: MONEY_WORDS, role: { kind: "dimension", name: "Location" } },
+  { words: ["agence"], unless: MONEY_WORDS, role: { kind: "dimension", name: "Location" } },
   { words: ["job", "title"], role: { kind: "dimension", name: "Job Title" } },
-  { words: ["position"], role: { kind: "dimension", name: "Job Title" } },
-  { words: ["poste"], role: { kind: "dimension", name: "Job Title" } },
-  { words: ["grade"], role: { kind: "dimension", name: "Grade" } },
-  { words: ["echelon"], role: { kind: "dimension", name: "Grade" } },
+  { words: ["position"], unless: MONEY_WORDS, role: { kind: "dimension", name: "Job Title" } },
+  { words: ["poste"], unless: MONEY_WORDS, role: { kind: "dimension", name: "Job Title" } },
+  { words: ["grade"], unless: MONEY_WORDS, role: { kind: "dimension", name: "Grade" } },
+  { words: ["echelon"], unless: MONEY_WORDS, role: { kind: "dimension", name: "Grade" } },
   { words: ["contract", "type"], role: { kind: "dimension", name: "Contract Type" } },
   { words: ["type", "contrat"], role: { kind: "dimension", name: "Contract Type" } },
 

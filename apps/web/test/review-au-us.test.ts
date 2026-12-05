@@ -2260,3 +2260,65 @@ describe("PR 5.1: the jurisdiction comes from the country the company chose", ()
     expect(check.paydaySuper?.warnings[0]?.message).toContain("set to NZ, not Australia");
   });
 });
+
+/**
+ * **Review PR 5.6: a pay item that carries a place word is still pay.**
+ *
+ * `suggestColumnRole` mapped any header containing `site` to the Location
+ * dimension, so `Site Allowance` — a common Australian construction pay item —
+ * left earnings for a dimension. The money is still inside Gross Earnings, so
+ * the earnings no longer sum to gross and the upload is **refused**: the
+ * loudest possible way to lose a column, and the hardest to diagnose from the
+ * message.
+ */
+describe("PR 5.6: a Site Allowance column lands as an allowance", () => {
+  it("is accepted, inside earnings, and classified as an allowance", async () => {
+    const july = AU_MONTHS[0]!;
+    // The wizard asks the classifier first, and it must not claim this one.
+    expect(suggestColumnRole("Site Allowance", { australian: true })).toBeNull();
+    expect(classifyComponent("Site Allowance")).toBe("allowance");
+
+    // One employee is paid a site allowance, and it is inside gross and net the
+    // way a real register carries it.
+    const EXTRA = 150;
+    const num = (v: unknown) => Number(String(v ?? "").replace(/[^0-9.-]/g, "")) || 0;
+    const modified = rows(july.file).map((row, index) =>
+      index === 0
+        ? {
+            ...row,
+            "Site Allowance": EXTRA.toFixed(2),
+            "Gross Earnings": (num(row["Gross Earnings"]) + EXTRA).toFixed(2),
+            "Net Pay": (num(row["Net Pay"]) + EXTRA).toFixed(2),
+          }
+        : { ...row, "Site Allowance": "0.00" },
+    );
+
+    let gross = 0;
+    let net = 0;
+    for (const row of modified) {
+      gross += num(row["Gross Earnings"]);
+      net += num(row["Net Pay"]);
+    }
+
+    const check = await periodsCaller().checkData({
+      rows: modified,
+      mappings: [
+        ...mappingsFor(july.file),
+        { ...BASE, sourceColumn: "Site Allowance", mappedComponent: "Site Allowance" },
+      ],
+      currencyCode: "AUD",
+      periodStart: july.start,
+      periodEnd: july.end,
+      controlTotalGross: Math.round(gross * 100) / 100,
+      controlTotalNet: Math.round(net * 100) / 100,
+    });
+
+    expect(check.errors).toEqual([]);
+    expect(check.valid).toBe(true);
+    // It needs no answer from the admin: the classifier placed it.
+    expect((check.openQuestions ?? []).map((q: { componentKey?: string }) => q.componentKey)).not.toContain(
+      "Site Allowance",
+    );
+    expect(check.totalGross).toBeCloseTo(gross, 2);
+  });
+});
