@@ -3353,3 +3353,89 @@ describe("PR 5.9: a part period paid as a whole one", () => {
     expect(flags[0]?.slotIndex).toBe(octoberSlot?.slot.index);
   }, 120_000);
 });
+
+/**
+ * **Review PR 9.2: lead the Dashboard with what the pay run costs.**
+ *
+ * The comparison summary carried net and gross, and the headline KPI was net —
+ * so on the one screen built to approve a pay run, the employer's own cost was
+ * nowhere. The gap is not a rounding: Australian February to March 2027
+ * reported a net rise of 64,436.21 against a cost rise of **106,347.21**, the
+ * difference being a 72,000.00 bonus's PAYG and super. The US fortnight to 14
+ * November reported +8,258.69 of net against **+14,399.22** of cost.
+ *
+ * Four fields on `AggregatedSummary`, and the endpoints are the registers' own
+ * totals: gross plus every employer cost, summed per key and absolute per key
+ * exactly as the annual engine's `buildCategoryTotals` does it, so the two
+ * cannot disagree about one period.
+ */
+describe("PR 9.2: the pay run's cost, and the two halves of the movement", () => {
+  /** AU_MONTHS index 8 is March 2027; pair 8 is February to March. */
+  const febToMar = () => auRuns[7]!;
+
+  it("reports the Australian March 2027 pay run at 609,087.87", () => {
+    const { summary } = febToMar();
+
+    // The two endpoints are the registers': 451,178.47 + 51,562.19 of super,
+    // and 550,933.68 + 58,154.19.
+    expect(summary.totalEmploymentCost.previous).toBeCloseTo(502_740.66, 2);
+    expect(summary.totalEmploymentCost.current).toBeCloseTo(609_087.87, 2);
+    expect(summary.totalEmploymentCost.absolute).toBeCloseTo(106_347.21, 2);
+    // 21.15% stored; the card rounds it to the +21.2% the review quotes.
+    expect(summary.totalEmploymentCost.percentage).toBeCloseTo(21.15, 2);
+
+    // Gross plus employer costs, with nothing else in it.
+    expect(summary.totalEmployerCosts.previous).toBeCloseTo(51_562.19, 2);
+    expect(summary.totalEmployerCosts.current).toBeCloseTo(58_154.19, 2);
+    expect(summary.totalEmploymentCost.current).toBeCloseTo(
+      summary.totalGross.current + summary.totalEmployerCosts.current,
+      2,
+    );
+  });
+
+  /**
+   * **Net is the smaller half of the story, and that is the finding.** Both
+   * figures are right; leading with the first one made a 106,347.21 month read
+   * as a 64,436.21 month.
+   */
+  it("keeps net beside it, 64,436.21 against the cost's 106,347.21", () => {
+    const { summary } = febToMar();
+    expect(summary.totalNet.absolute).toBeCloseTo(64_436.21, 2);
+    expect(summary.totalGross.absolute).toBeCloseTo(99_755.21, 2);
+    expect(summary.totalEmploymentCost.absolute).toBeCloseTo(106_347.21, 2);
+  });
+
+  it("reports the US fortnight to 14 November 2026 at 171,437.42", () => {
+    const index = US_FILES.indexOf("payroll_2026-11-01_to_2026-11-14.csv");
+    expect(index).toBeGreaterThan(0);
+    const { summary } = usSummaries[index - 1]!;
+
+    expect(summary.totalEmploymentCost.previous).toBeCloseTo(157_038.2, 2);
+    expect(summary.totalEmploymentCost.current).toBeCloseTo(171_437.42, 2);
+    expect(summary.totalEmploymentCost.absolute).toBeCloseTo(14_399.22, 2);
+    // 9.17% stored, +9.2% on the card.
+    expect(summary.totalEmploymentCost.percentage).toBeCloseTo(9.17, 2);
+    expect(summary.totalNet.absolute).toBeCloseTo(8_258.69, 2);
+  });
+
+  /**
+   * **One figure hides two.** December to January nets to −1,206.21 and reads
+   * as a quiet month; 24 people were paid more and 6 were paid less, and the
+   * larger of the two movements is the one nobody would have looked at.
+   *
+   * Continuing employees only: a first or a final pay is not a movement in
+   * anybody's pay, and all 50 ids continue across this pair anyway.
+   */
+  it("splits the Australian December to January movement into 999.44 and -2,205.65", () => {
+    // AU_MONTHS index 6 is January 2027; pair 6 is December to January.
+    const { summary } = auRuns[5]!;
+
+    expect(summary.increasesTotal).toBeCloseTo(999.44, 2);
+    expect(summary.decreasesTotal).toBeCloseTo(-2_205.65, 2);
+    // The pair that proves they are the halves and not two more totals.
+    expect(summary.increasesTotal + summary.decreasesTotal).toBeCloseTo(
+      summary.totalNet.absolute,
+      2,
+    );
+  });
+});

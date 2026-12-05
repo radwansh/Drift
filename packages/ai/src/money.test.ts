@@ -27,6 +27,26 @@ function makeSummary(overrides: Partial<AggregatedSummary> = {}): AggregatedSumm
     totalPayrollVariance: { absolute: 15000, percentage: 5.2 },
     totalNet: { previous: 288_461.54, current: 303_461.54, absolute: 15000, percentage: 5.2 },
     totalGross: { previous: 360_576.92, current: 379_326.92, absolute: 18_750, percentage: 5.2 },
+    /**
+     * Review PR 9.2. The pay run's cost is gross plus every employer cost, and
+     * it is the Dashboard's headline — so a narrative fixture that left it at
+     * zero would describe a company whose payroll costs it only what it pays
+     * out. 20% of gross, which is an ordinary employer burden.
+     */
+    totalEmployerCosts: {
+      previous: 72_115.38,
+      current: 75_865.38,
+      absolute: 3750,
+      percentage: 5.2,
+    },
+    totalEmploymentCost: {
+      previous: 432_692.3,
+      current: 455_192.3,
+      absolute: 22_500,
+      percentage: 5.2,
+    },
+    increasesTotal: 18_000,
+    decreasesTotal: -3000,
     incompleteTotals: { grossMissing: 0, netMissing: 0 },
     employeesAffected: { total: 100, increased: 30, decreased: 10, unchanged: 60 },
     newEmployees: 3,

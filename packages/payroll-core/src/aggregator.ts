@@ -2,7 +2,7 @@ import type { ComparisonOutput, AggregatedSummary, PeriodTotal } from "./types";
 import { collectAnomalies } from "./anomaly-detector";
 import { DEFAULT_MINOR_UNITS, roundToMinorUnits, smallestUnit } from "./money";
 import { classifyComponent } from "./annual/classify";
-import type { Category } from "./annual/types";
+import { EMPLOYER_COST_CATEGORIES, type Category } from "./annual/types";
 
 /** Rounds to the currency's minor units; see ./money. */
 type Round = (value: number) => number;
@@ -92,6 +92,24 @@ export function aggregateResults(
   const totalNet = periodTotal(netPrevious, netCurrent, round);
   const totalGross = periodTotal(grossPrevious, grossCurrent, round);
 
+  /**
+   * **What the pay run costs the employer** (review PR 9.2).
+   *
+   * Gross plus every employer cost. The summary carried net and gross
+   * alone, and the headline KPI was net, so on the one screen built to
+   * approve a pay run the employer's own cost was nowhere: AU February to
+   * March 2027 reported a net rise of 64,436.21 against a cost rise of
+   * 106,347.21 — a 72,000.00 bonus's tax and super, which net cannot show.
+   */
+  const employerPrevious = sumEmployerCosts(results, "previous", categoryOf);
+  const employerCurrent = sumEmployerCosts(results, "current", categoryOf);
+  const totalEmployerCosts = periodTotal(employerPrevious, employerCurrent, round);
+  const totalEmploymentCost = periodTotal(
+    grossPrevious + employerPrevious,
+    grossCurrent + employerCurrent,
+    round,
+  );
+
   const newEmployees = results.filter((r) => r.status === "new").length;
   const departedEmployees = results.filter((r) => r.status === "departed").length;
 
@@ -121,6 +139,19 @@ export function aggregateResults(
 
   const netDeltas = resultsWithDelta.map((r) => r.netDelta as number);
   const totalDeltaSum = netDeltas.reduce((s, v) => s + v, 0);
+
+  /**
+   * **The two halves of the movement** (review PR 9.2), over the same
+   * continuing employees. Their sum is `totalNet.absolute`, which is why
+   * one figure hides both: AU December to January is 999.44 up across 24
+   * people and 2,205.65 down across 6, and nets to a quiet −1,206.21.
+   */
+  let increasesTotal = 0;
+  let decreasesTotal = 0;
+  for (const delta of netDeltas) {
+    if (delta > 0) increasesTotal += delta;
+    else if (delta < 0) decreasesTotal += delta;
+  }
 
   // Percentage movement per employee, against that employee's own previous net.
   const pctDeltas = resultsWithDelta
@@ -162,6 +193,10 @@ export function aggregateResults(
     },
     totalNet,
     totalGross,
+    totalEmployerCosts,
+    totalEmploymentCost,
+    increasesTotal: round(increasesTotal),
+    decreasesTotal: round(decreasesTotal),
     incompleteTotals: { grossMissing, netMissing },
     employeesAffected: { total, increased, decreased, unchanged },
     newEmployees,
@@ -457,4 +492,40 @@ export function computeCompanyNotes(results: ComparisonOutput[], round: Round, q
   }
 
   return notes.sort((a, b) => Math.abs(b.totalChange) - Math.abs(a.totalChange));
+}
+
+/**
+ * **Every employer cost on one side of the comparison** (review PR 9.2).
+ *
+ * Per key over the whole register, then `Math.abs` on that total — not
+ * `Math.abs` per employee. It is what `buildCategoryTotals` does for the
+ * annual engine, so the comparison's pay-run cost and the annual view's
+ * employer-cost line cannot disagree about the same period. Per employee it
+ * would turn one negative correction row into a positive cost and read above
+ * the register.
+ *
+ * The side is whole: the current side is every row of the current register,
+ * a joiner's included, and the previous side every row of the previous one, a
+ * leaver's included — the same rule gross and net are summed by, and the only
+ * one under which the endpoints equal the registers' own totals.
+ */
+function sumEmployerCosts(
+  results: ComparisonOutput[],
+  side: "current" | "previous",
+  categoryOf: (componentKey: string) => Category,
+): number {
+  const byKey = new Map<string, number>();
+  const absent = side === "current" ? "departed" : "new";
+  for (const r of results) {
+    if (r.status === absent) continue;
+    const components = side === "current" ? r.currentComponents : r.previousComponents;
+    for (const [key, value] of Object.entries(components)) {
+      if (value === null || value === undefined) continue;
+      if (!EMPLOYER_COST_CATEGORIES.includes(categoryOf(key))) continue;
+      byKey.set(key, (byKey.get(key) ?? 0) + value);
+    }
+  }
+  let total = 0;
+  for (const value of byKey.values()) total += Math.abs(value);
+  return total;
 }
