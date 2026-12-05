@@ -134,6 +134,41 @@ export interface AggregatedSummary {
   /** Gross, for anything costing the payroll rather than paying it. */
   totalGross: PeriodTotal;
   /**
+   * **Every employer cost on the register** (review PR 9.2), summed from the
+   * components in `EMPLOYER_COST_CATEGORIES`.
+   *
+   * Absolute per key over the whole register, not per employee, which is
+   * exactly what `buildCategoryTotals` does for the annual engine — so the
+   * comparison and the annual view cannot disagree about what a period of
+   * employer cost came to.
+   */
+  totalEmployerCosts: PeriodTotal;
+  /**
+   * **What the pay run costs the employer**: gross plus every employer cost
+   * (review PR 9.2). The Dashboard's first KPI, with net and gross demoted to
+   * its caption.
+   *
+   * The summary carried net and gross alone, and the headline was net — so
+   * the employer's own cost was invisible on the screen built to approve a pay
+   * run. AU February to March 2027: net rose 64,436.21 and the pay run cost
+   * rose **106,347.21**, the difference being a 72,000.00 bonus's tax and
+   * super. US to 14 November 2026: net +8,258.69 against a cost of
+   * **+14,399.22**.
+   */
+  totalEmploymentCost: PeriodTotal;
+  /**
+   * **The two halves of the net movement**, over continuing employees (review
+   * PR 9.2): the sum of the positive per-employee net changes, and of the
+   * negative ones.
+   *
+   * Not derivable from `totalNet`, which is their sum and hides both — a
+   * month where 24 people gained 999.44 and 6 lost 2,205.65 nets to
+   * −1,206.21 and reads as a quiet month. Joiners and leavers are excluded,
+   * because a first or final pay is not a movement in anybody's pay.
+   */
+  increasesTotal: number;
+  decreasesTotal: number;
+  /**
    * Employees whose gross or net was absent, so the totals above exclude them.
    * A null figure must never read as zero — that is how a wrong total hides.
    * Counted per side, so one employee missing both counts twice.
