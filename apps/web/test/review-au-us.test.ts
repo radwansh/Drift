@@ -2168,3 +2168,95 @@ describe("PR 8.6: the written read, with no AI key", () => {
     expect(line.replace(/\u00a0/g, " ")).toContain("USD 3,715,384.62");
   });
 });
+
+/**
+ * **Review PR 5.1: the country decides, and the currency is only the proxy.**
+ *
+ * Onboarding step 1 stores `companies.settings.country` and the two places
+ * that decide a jurisdiction ignored it. `checkData` selected
+ * `companies.currency_code` alone and handed `{ currencyCode }` to the Payday
+ * Super check, so `isAustralianCompany` — which reads `country` first and has
+ * always been right — fell through to the proxy every time. Every basis line
+ * on this Australian company's twelve months read "Clarivo has no country
+ * setting yet", and the two failures that follow are opposite and both real.
+ */
+describe("PR 5.1: the jurisdiction comes from the country the company chose", () => {
+  /** The company in this harness answered Australia in onboarding. */
+  it("states the stored country as the basis, every month", () => {
+    const bases = AU_MONTHS.map((m) => checks.get(m.file)!.paydaySuper?.basis);
+
+    expect(bases).toHaveLength(12);
+    for (const basis of bases) {
+      expect(basis).toBe("Based on this company being set to Australia.");
+    }
+    expect(bases.join(" ")).not.toContain("no country setting yet");
+  });
+
+  /**
+   * The failure that costs an employer money: `companies.currency_code` is
+   * `NOT NULL DEFAULT 'USD'`, so an Australian company that never set the
+   * currency got no super check at all and no sentence saying why.
+   */
+  it("runs the check for a company set to Australia that reports in USD", async () => {
+    const user = await ensureUser(ctx.db, "clerk_review_au_usd", {
+      email: "review-au-usd@example.test",
+    });
+    await ctx.db.execute(sql`
+      UPDATE companies
+         SET currency_code = 'USD',
+             settings = COALESCE(settings, '{}'::jsonb) || '{"country":"AU"}'::jsonb
+       WHERE id = ${user.companyId}
+    `);
+
+    const july = AU_MONTHS[0]!;
+    const check = await periodsCaller("clerk_review_au_usd").checkData({
+      rows: rows(july.file),
+      mappings: mappingsFor(july.file),
+      currencyCode: "USD",
+      periodStart: july.start,
+      periodEnd: july.end,
+      ...controlTotals(july.file),
+    });
+
+    expect(check.paydaySuper?.status).toBe("ran");
+    expect(check.paydaySuper?.basis).toBe("Based on this company being set to Australia.");
+    // The same July finding as the AUD company: QH-1008's legacy rate.
+    expect(check.paydaySuper?.totals.below).toBe(1);
+  });
+
+  /**
+   * And the other direction, which the proxy got wrong in the other way: a
+   * New Zealand company reporting in AUD is not subject to Payday Super, and
+   * the refusal says which signal closed the gate rather than telling an
+   * employer to set a currency that is already set.
+   */
+  it("does not run the check for a company set to New Zealand reporting in AUD", async () => {
+    const user = await ensureUser(ctx.db, "clerk_review_nz", {
+      email: "review-nz@example.test",
+    });
+    await ctx.db.execute(sql`
+      UPDATE companies
+         SET currency_code = 'AUD',
+             settings = COALESCE(settings, '{}'::jsonb) || '{"country":"NZ"}'::jsonb
+       WHERE id = ${user.companyId}
+    `);
+
+    const july = AU_MONTHS[0]!;
+    const check = await periodsCaller("clerk_review_nz").checkData({
+      rows: rows(july.file),
+      mappings: mappingsFor(july.file),
+      currencyCode: "AUD",
+      periodStart: july.start,
+      periodEnd: july.end,
+      ...controlTotals(july.file),
+    });
+
+    expect(check.paydaySuper?.status).toBe("not_australian");
+    expect(check.paydaySuper?.totals.below).toBe(0);
+    expect(check.paydaySuper?.basis).toContain("set to NZ, not Australia");
+    // It has a super column, so the loud warning fires — naming the country,
+    // not the currency, which is correct here.
+    expect(check.paydaySuper?.warnings[0]?.code).toBe("super_column_not_australian");
+    expect(check.paydaySuper?.warnings[0]?.message).toContain("set to NZ, not Australia");
+  });
+});

@@ -3,7 +3,6 @@ import { TRPCError } from "@trpc/server";
 import { eq, and, desc, like, sql } from "drizzle-orm";
 import {
   annualAuditLog,
-  companies,
   componentCategories,
   payrollPeriods,
   uploadSessions,
@@ -30,6 +29,7 @@ import {
 import { parseRows } from "../parse-rows";
 import { explainsSchemaDrift } from "../schema-drift";
 import { CategoryEnum } from "../categories";
+import { companyJurisdiction } from "../company-jurisdiction";
 import { validateRows } from "../upload/validate";
 import { processUpload } from "../upload/processor";
 
@@ -243,13 +243,14 @@ export const payrollPeriodsRouter = router({
       }),
     )
     .mutation(async ({ ctx, input }) => {
-      // The **company's** currency, not the period's: section 1.2 of
-      // `docs/AU_PAYROLL_SPEC.md`. `input.currencyCode` is what the admin
+      // The **company's** country and currency, not the period's: section 1.2
+      // of `docs/AU_PAYROLL_SPEC.md`. `input.currencyCode` is what the admin
       // chose for this upload, and the two can disagree.
-      const [companyRow] = await ctx.db
-        .select({ currencyCode: companies.currencyCode })
-        .from(companies)
-        .where(eq(companies.id, ctx.companyId));
+      //
+      // Review PR 5.1: this used to select the currency alone, so the check
+      // never saw the country onboarding had stored and every basis line read
+      // "Clarivo has no country setting yet". Same statement, same cost.
+      const jurisdiction = await companyJurisdiction(ctx.db, ctx.companyId);
 
       const validation = validateRows(input.rows, input.mappings, {
         currencyCode: input.currencyCode,
@@ -261,7 +262,7 @@ export const payrollPeriodsRouter = router({
         paydaySuper:
           input.periodStart && input.periodEnd
             ? {
-                company: { currencyCode: companyRow?.currencyCode ?? null },
+                company: jurisdiction ?? { country: null, currencyCode: null },
                 period: { start: input.periodStart, end: input.periodEnd },
               }
             : undefined,
