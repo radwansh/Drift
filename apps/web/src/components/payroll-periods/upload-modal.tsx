@@ -38,8 +38,8 @@ import { PERIOD_TYPE_HINTS, PERIOD_TYPE_LABELS } from "@/lib/constants";
  * The upload wizard, on Ink & Signal (canvas boards "Upload payroll file",
  * steps 1 to 5).
  *
- * **Nothing about the upload path moved.** Every step's validation, `useUpload`
- * — here, the `checkData` and `ingest` mutations — the suggestion pass and the
+ * **Nothing about the upload path moved.** Every step's validation, the upload
+ * itself — the `checkData` and `ingest` mutations — the suggestion pass and the
  * reconciliation gate are the code that was here before, line for line. The
  * gate is server-side (`validateRows` treats a repeated employee id as an
  * error and `payrollPeriods.ingest` throws before `processUpload` runs), and
