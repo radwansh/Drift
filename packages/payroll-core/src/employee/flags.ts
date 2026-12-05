@@ -10,11 +10,12 @@ import { detectAnomalies, DEFAULT_TOLERANCES, type AnomalyTolerances } from "../
 import { resolveEmployeeCategory } from "./file";
 import { diffComponents } from "../differ";
 import { calculateDelta } from "../delta-calculator";
-import { paidSlots, gapLabelsBetween } from "./slots";
+import { cleanPaidSlots, paidSlots, gapLabelsBetween } from "./slots";
 import { detectPaidAfterTermination, type TerminationPayRow } from "../termination-pay";
 import { detectExemptOvertime } from "../us/exempt-overtime";
 import { detectMatchGaps, retirementSidesOf } from "../us/retirement-match";
 import { smallestUnit } from "../money";
+import { detectPartPeriodPay, workingDayShare } from "../part-period";
 import type { EmployeeFlag, EmployeeSlotRow, EmployeeSnapshotRow } from "./types";
 
 /**
@@ -36,6 +37,26 @@ function componentsOf(slot: EmployeeSlotRow): Record<string, number | null> {
   const out: Record<string, number | null> = {};
   for (const component of slot.components) out[component.key] = component.total;
   return out;
+}
+
+/**
+ * The window the slot's pay was actually **for**, from the uploads on it.
+ *
+ * Never `slot.slot.start`/`.end`, for the same reason the termination rule
+ * refuses them: a 26th-to-25th payroll's calendar slot is labelled "June" and
+ * is not the fortnight anybody was paid for, and a rule that counts working
+ * days inside a window would count the wrong ones. Several uploads merged onto
+ * one slot — an off-cycle run beside the ordinary one — span from the earliest
+ * start to the latest end, which is the period the slot's summed money covers.
+ */
+function runWindowOf(slot: EmployeeSlotRow): { start: string; end: string } | null {
+  let start: string | null = null;
+  let end: string | null = null;
+  for (const run of slot.runs) {
+    if (start === null || run.periodStart < start) start = run.periodStart;
+    if (end === null || run.periodEnd > end) end = run.periodEnd;
+  }
+  return start === null || end === null ? null : { start, end };
 }
 
 /**
@@ -381,6 +402,75 @@ export function buildEmployeeFlags(opts: BuildEmployeeFlagsOptions): EmployeeFla
       type: "employer_match_stopped",
       severity: "warning",
       description: gap.description,
+      source: "anomaly",
+      slotLabel: slot.slot.label,
+      slotIndex: slot.slot.index,
+      expected: null,
+      actual: null,
+      difference: null,
+      spansGap: false,
+    });
+  }
+
+  /**
+   * **A joiner or a leaver paid for a whole period** (review PR 5.9).
+   *
+   * The series owns this rule, because a joiner is invisible pairwise: there
+   * is no previous row at all, so the comparison has nothing to compare and
+   * the first period of an employment is exactly where the overpayment lands.
+   * `anomaly-detector.ts` reaches the leaver half, which does have two sides.
+   *
+   * Three narrowings, each the quiet direction:
+   *
+   *   - **`cleanPaidSlots`, not `paidSlots`.** A `duplicate` slot's base pay is
+   *     two rows summed, which reads as a doubling against any full period and
+   *     is already excluded from every rate and average in this file.
+   *   - **The neighbour must sit on the adjacent slot index.** The full period
+   *     is the one next door — after a hire, before a termination. Reaching
+   *     past a `missing` or unpaid slot to the next paid one would compare
+   *     against a period that may be months away and on a different salary,
+   *     and a *lower* neighbour inflates the figure this flag states.
+   *   - **The neighbour must be a whole period itself**, or the expected
+   *     amount is a share of a share. Somebody hired and gone inside two
+   *     periods has no full period in range, and the file says nothing.
+   *
+   * `slots` is the current spell by construction, so the neighbour is never
+   * the previous holder of a recycled id.
+   */
+  const clean = cleanPaidSlots(slots);
+  for (let i = 0; i < clean.length; i += 1) {
+    const slot = clean[i];
+    if (slot === undefined) continue;
+    const window = runWindowOf(slot);
+    if (window === null) continue;
+
+    const coverage = workingDayShare(window, slot);
+    if (coverage === null || coverage.share >= 1) continue;
+
+    const neighbour = coverage.reason === "hired" ? clean[i + 1] : clean[i - 1];
+    if (neighbour === undefined) continue;
+    if (Math.abs(neighbour.slot.index - slot.slot.index) !== 1) continue;
+
+    const neighbourWindow = runWindowOf(neighbour);
+    if (neighbourWindow === null) continue;
+    if (workingDayShare(neighbourWindow, neighbour) !== null) continue;
+
+    const finding = detectPartPeriodPay(
+      {
+        period: window,
+        components: componentsOf(slot),
+        hireDate: slot.hireDate,
+        terminationDate: slot.terminationDate,
+        fullPeriodComponents: componentsOf(neighbour),
+      },
+      { categoryOf, formatMoney: opts.formatMoney, quantum: smallestUnit(decimals) },
+    );
+    if (finding === null) continue;
+
+    flags.push({
+      type: "part_period_overpaid",
+      severity: "warning",
+      description: finding.description,
       source: "anomaly",
       slotLabel: slot.slot.label,
       slotIndex: slot.slot.index,

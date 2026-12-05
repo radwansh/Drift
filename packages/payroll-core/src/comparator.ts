@@ -305,6 +305,11 @@ export function runComparison(
       variablePayHistory: opts.variablePayHistory?.[comparisonOutput.employeeExternalId],
       basePayHistory: opts.basePayHistory?.[comparisonOutput.employeeExternalId],
       formatMoney: opts.formatMoney,
+      // The two windows, for the part-period rule's leaver half (review PR
+      // 5.9). The same pair `detectLifeEvent` already reads above, so a
+      // caller that supplies neither gets the quieter result from both.
+      currentPeriod: opts.currentPeriod,
+      previousPeriod: opts.previousPeriod,
     });
 
     const anomalyFlags = applyLifeEvent(detected, event, pair.current, opts);

@@ -19,3 +19,4 @@ export * from "./us";
 export * from "./hourly-rate";
 export * from "./date-text";
 export * from "./termination-pay";
+export * from "./part-period";

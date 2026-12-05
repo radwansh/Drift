@@ -4,6 +4,8 @@ import { classifyComponent } from "./annual/classify";
 import { detectExemptOvertime } from "./us/exempt-overtime";
 import { detectMatchStopped } from "./us/retirement-match";
 import { hourlyRateMovement, type HourlyRateMovement } from "./hourly-rate";
+import { basePayOf, detectPartPeriodPay, workingDayShare } from "./part-period";
+import type { PeriodWindow } from "./life-events";
 import { classifyComponentWithReason } from "./annual/classify";
 import type { Category } from "./annual/types";
 
@@ -142,6 +144,28 @@ export interface AnomalyOptions {
    * rest print a raw number and this is the hook they will use.
    */
   formatMoney?: (amount: number) => string;
+  /**
+   * **The two periods' own windows**, as `ComparisonOptions` already carries
+   * them (review PR 5.9).
+   *
+   * Only the part-period rule reads them, and only for the **leaver** half:
+   * the current period holds a termination date, so the days employed can be
+   * counted inside it, and the previous period is the full one to measure
+   * against. The joiner half is not reachable from here at all — somebody
+   * hired this period has no previous row, so there is no pair — and lives in
+   * `employee/flags.ts`, where the whole series is in hand.
+   *
+   * Omitted, the rule does not run. A window is the measure itself here, not
+   * an adjustment to it, so guessing one from a period end would be inventing
+   * the denominator.
+   *
+   * There is no `holidays` option beside them, though `part-period.ts`
+   * accepts one: nothing in the product has a public-holiday calendar to
+   * supply, and an option no caller can fill reads as configuration that
+   * exists. The hole is stated once, where the counting happens.
+   */
+  currentPeriod?: PeriodWindow;
+  previousPeriod?: PeriodWindow;
 }
 
 /**
@@ -235,7 +259,17 @@ export function detectAnomalies(
 
   if (!duplicate) {
     if (rate !== null) checkHourlyRateChange(flags, rate, tol, quantum, money);
-    else checkBaseRateChange(flags, comparisonOutput, current, previous, tol, quantum, categoryOf, money);
+    else
+      checkBaseRateChange(
+        flags,
+        comparisonOutput,
+        current,
+        previous,
+        tol,
+        quantum,
+        categoryOf,
+        money,
+      );
   }
   checkNewComponentWithValue(flags, comparisonOutput, quantum);
   checkEmployerContributionMissing(flags, comparisonOutput, quantum, categoryOf, money);
@@ -264,6 +298,54 @@ export function detectAnomalies(
       severity: "warning",
       description: matchStopped.description,
     });
+  }
+
+  /**
+   * **A leaver paid for the whole period** (review PR 5.9).
+   *
+   * The half of the rule a pair can see: the termination date falls inside
+   * the current window, and the previous period is the full one to measure
+   * against. `part-period.ts` owns the arithmetic and the wording, so the
+   * Employee File's series half says the same thing about the same person.
+   *
+   * Two guards, both the quiet direction. The windows must be supplied — the
+   * count of working days *is* the measure, so there is nothing to infer from
+   * a period end. And the previous period must be a whole one itself: a
+   * person hired in it and gone in this one has no full period in the pair,
+   * and a share of a share is not a figure anybody should act on.
+   *
+   * It survives the life-event downgrade on purpose. That rewrites the
+   * **pay-movement** flags for a leaver, because leaving explains a movement;
+   * this flag is *about* the leaving, and "they left mid-period" is the
+   * premise of the finding rather than an excuse for it.
+   */
+  if (opts.currentPeriod && opts.previousPeriod) {
+    const previousIsWhole = workingDayShare(opts.previousPeriod, previous) === null;
+    if (previousIsWhole) {
+      const part = detectPartPeriodPay(
+        {
+          period: opts.currentPeriod,
+          components: current.components,
+          hireDate: current.hireDate,
+          terminationDate: current.terminationDate,
+          fullPeriodComponents: previous.components,
+        },
+        { categoryOf, formatMoney: opts.formatMoney, quantum },
+      );
+      // "hired" cannot reach here — a joiner has no previous row — but the
+      // reason is checked rather than assumed, because a period holding both
+      // dates would read as a hire and the next period is what that wants.
+      if (part !== null && part.reason === "left") {
+        flags.push({
+          type: "part_period_overpaid",
+          // A warning. A contractual notice period, a garden-leave
+          // arrangement or pay in lieu would each explain it, and none of
+          // the three is visible on a register.
+          severity: "warning",
+          description: part.description,
+        });
+      }
+    }
   }
 
   return flags;
@@ -526,7 +608,10 @@ function checkBaseRateChange(
  * supplies one, so a message with only the leave clause does not read "with
  * with" and one with both does not read "with ... and with ...".
  */
-function fteClause(current: number | null | undefined, previous: number | null | undefined): string | null {
+function fteClause(
+  current: number | null | undefined,
+  previous: number | null | undefined,
+): string | null {
   if (current === null || current === undefined) return null;
   if (previous === null || previous === undefined) return null;
   // The same fixed epsilon `employee/changelog.ts` uses, and for the same
@@ -548,10 +633,7 @@ function fteClause(current: number | null | undefined, previous: number | null |
  * phrase, not a gate: it names what a reader should look at and suppresses
  * nothing.
  */
-function leaveClause(
-  comp: ComparisonOutput,
-  categoryOf: (key: string) => Category,
-): string | null {
+function leaveClause(comp: ComparisonOutput, categoryOf: (key: string) => Category): string | null {
   const named: string[] = [];
   for (const components of [comp.currentComponents, comp.previousComponents]) {
     for (const [key, value] of Object.entries(components)) {
@@ -632,7 +714,10 @@ function checkDuplicatePayment(
   return false;
 }
 
-function fteMoved(current: number | null | undefined, previous: number | null | undefined): boolean {
+function fteMoved(
+  current: number | null | undefined,
+  previous: number | null | undefined,
+): boolean {
   if (current === null || current === undefined) return false;
   if (previous === null || previous === undefined) return false;
   return Math.abs(current - previous) > 0.001;
@@ -737,15 +822,11 @@ function largestDriver(comp: ComparisonOutput) {
   return best && best.absoluteDiff !== null && best.absoluteDiff !== 0 ? best : null;
 }
 
-/** Total of every component the vocabulary reads as base salary. */
-function sumBase(
-  components: Record<string, number | null>,
-  categoryOf: (key: string) => Category,
-): number {
-  let total = 0;
-  for (const [key, value] of Object.entries(components)) {
-    if (value === null) continue;
-    if (categoryOf(key) === "base_salary") total += value;
-  }
-  return total;
-}
+/**
+ * Total of every component the vocabulary reads as base salary.
+ *
+ * One definition, in `part-period.ts` (review PR 5.9): a rule that compares
+ * base pay across two periods and a rule that compares it against a share of
+ * one period have to mean the same thing by "base pay".
+ */
+const sumBase = basePayOf;
