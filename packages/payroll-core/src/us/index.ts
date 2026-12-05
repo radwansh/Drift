@@ -11,5 +11,6 @@
  */
 export * from "./exempt-overtime";
 export * from "./jurisdiction";
+export * from "./retirement-match";
 export * from "./rates";
 export * from "./statutory";

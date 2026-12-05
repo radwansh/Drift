@@ -2,6 +2,7 @@ import type { EmployeeRecord, ComparisonOutput } from "./types";
 import { smallestUnit, DEFAULT_MINOR_UNITS } from "./money";
 import { classifyComponent } from "./annual/classify";
 import { detectExemptOvertime } from "./us/exempt-overtime";
+import { detectMatchStopped } from "./us/retirement-match";
 import { hourlyRateMovement, type HourlyRateMovement } from "./hourly-rate";
 import { classifyComponentWithReason } from "./annual/classify";
 import type { Category } from "./annual/types";
@@ -237,7 +238,33 @@ export function detectAnomalies(
     else checkBaseRateChange(flags, comparisonOutput, current, previous, tol, quantum, categoryOf, money);
   }
   checkNewComponentWithValue(flags, comparisonOutput, quantum);
-  checkEmployerContributionMissing(flags, comparisonOutput, quantum, categoryOf);
+  checkEmployerContributionMissing(flags, comparisonOutput, quantum, categoryOf, money);
+
+  /**
+   * **The employer match stopped while the deferral continued** (review PR
+   * 5.4). `us/retirement-match.ts` owns the rule and the wording, so the
+   * Employee File says the same thing about the same employee.
+   *
+   * Deliberately beside `employer_contribution_missing` rather than folded
+   * into it: that rule is about a column that was **never mapped**, and this
+   * one about a figure that **went to zero** in a company that was
+   * contributing a fortnight ago. One is a mapping problem and the other is a
+   * payroll one, and a reader needs to know which.
+   */
+  const matchStopped = detectMatchStopped(
+    comparisonOutput.currentComponents,
+    comparisonOutput.previousComponents,
+    { categoryOf, formatMoney: opts.formatMoney, quantum },
+  );
+  if (matchStopped) {
+    flags.push({
+      type: "employer_match_stopped",
+      // A warning: a cap reached, a true-up, or an eligibility rule the
+      // register cannot show would each explain it.
+      severity: "warning",
+      description: matchStopped.description,
+    });
+  }
 
   return flags;
 }
@@ -674,6 +701,7 @@ function checkEmployerContributionMissing(
   comp: ComparisonOutput,
   quantum: number,
   categoryOf: (key: string) => Category,
+  money: (amount: number) => string,
 ): void {
   let employeeContribution = 0;
   let employerSeen = false;
@@ -691,7 +719,9 @@ function checkEmployerContributionMissing(
       type: "employer_contribution_missing",
       severity: "warning",
       description:
-        `Social security is deducted from the employee (${employeeContribution}) with no ` +
+        // Review PR 5.4: `${employeeContribution}` printed a raw float, so a
+        // routine 1104.4800000000002 reached the flag. Review PR 7.2's rule.
+        `Social security is deducted from the employee (${money(employeeContribution)}) with no ` +
         "employer contribution beside it. The employer column may not be mapped.",
     });
   }

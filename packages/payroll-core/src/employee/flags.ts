@@ -13,6 +13,8 @@ import { calculateDelta } from "../delta-calculator";
 import { paidSlots, gapLabelsBetween } from "./slots";
 import { detectPaidAfterTermination, type TerminationPayRow } from "../termination-pay";
 import { detectExemptOvertime } from "../us/exempt-overtime";
+import { detectMatchGaps, retirementSidesOf } from "../us/retirement-match";
+import { smallestUnit } from "../money";
 import type { EmployeeFlag, EmployeeSlotRow, EmployeeSnapshotRow } from "./types";
 
 /**
@@ -198,6 +200,17 @@ function comparisonOf(
  */
 const RECONCILIATION_OWNED = new Set(["negative_net", "net_exceeds_gross"]);
 
+/**
+ * Anomaly types a **series** rule above already owns.
+ *
+ * The same reason as `RECONCILIATION_OWNED`, with a sharper edge:
+ * `detectMatchStopped` can only see the period the employer match stopped in,
+ * while `detectMatchGaps` sees every period of the gap including that one. Both
+ * would fire on PO-0104's BW9 and say it in two different sentences, so the
+ * pairwise copy is dropped and the series rule is the file's answer.
+ */
+const SERIES_OWNED = new Set(["employer_match_stopped"]);
+
 export interface EmployeeFlagsResult {
   flags: EmployeeFlag[];
   reconciliation: ReconciliationReport;
@@ -340,15 +353,53 @@ export function buildEmployeeFlags(opts: BuildEmployeeFlagsOptions): EmployeeFla
     });
   }
 
+  /**
+   * **A deferral with no employer contribution beside it** (review PR 5.4),
+   * for every period of the range it happened in.
+   *
+   * The comparison can only ever notice the period the match *stopped* in;
+   * PO-0104's gap runs for five, 19 Apr to 27 Jun 2026, and four of them look
+   * ordinary pairwise because the match was already zero on both sides. The
+   * series is what sees them, which is why the rule has two halves and the
+   * file owns this one.
+   *
+   * `slots` is the **current spell** by construction, so nothing here is
+   * compared across a recycled id: the previous holder's match says nothing
+   * about this one's.
+   */
+  const paid = paidSlots(slots);
+  const categoryOf = resolveEmployeeCategory(savedCategories);
+  const gaps = detectMatchGaps(
+    paid.map((slot) => retirementSidesOf(componentsOf(slot), categoryOf)),
+    { quantum: smallestUnit(decimals), formatMoney: opts.formatMoney },
+  );
+
+  for (const gap of gaps) {
+    const slot = paid[gap.index];
+    if (slot === undefined) continue;
+    flags.push({
+      type: "employer_match_stopped",
+      severity: "warning",
+      description: gap.description,
+      source: "anomaly",
+      slotLabel: slot.slot.label,
+      slotIndex: slot.slot.index,
+      expected: null,
+      actual: null,
+      difference: null,
+      spansGap: false,
+    });
+  }
+
   const tolerances: AnomalyTolerances = { ...DEFAULT_TOLERANCES, ...opts.tolerances };
   const tolerancesSource: "company" | "default" =
     opts.tolerances && Object.keys(opts.tolerances).length > 0 ? "company" : "default";
 
-  // Pairwise checks run over consecutive members of P(e), so a pair spanning a
-  // `missing` slot is computed between the two **covered** slots and marked
-  // "spans a gap" rather than skipped — the movement is real, it is just
-  // measured over a longer window than one slot.
-  const paid = paidSlots(slots);
+  // Pairwise checks run over consecutive members of P(e) — the same `paid`
+  // list the series rule above reads — so a pair spanning a `missing` slot is
+  // computed between the two **covered** slots and marked "spans a gap"
+  // rather than skipped: the movement is real, it is just measured over a
+  // longer window than one slot.
   for (let i = 1; i < paid.length; i++) {
     const previous = paid[i - 1];
     const current = paid[i];
@@ -371,11 +422,22 @@ export function buildEmployeeFlags(opts: BuildEmployeeFlagsOptions): EmployeeFla
        * US register report "Base pay fell 100.0%" every period somebody took
        * no leave.
        */
-      { tolerances, decimals, categoryOf: resolveEmployeeCategory(savedCategories) },
+      {
+        tolerances,
+        decimals,
+        categoryOf: resolveEmployeeCategory(savedCategories),
+        /**
+         * And the formatter, which was missing: every money figure the
+         * detector writes reached this page as a raw float, so a missing
+         * employer contribution printed `118.27` beside cards reading
+         * `USD 118.27`. The same `formatMoney` the series rules above use.
+         */
+        formatMoney: opts.formatMoney,
+      },
     );
 
     for (const flag of detected) {
-      if (RECONCILIATION_OWNED.has(flag.type)) continue;
+      if (RECONCILIATION_OWNED.has(flag.type) || SERIES_OWNED.has(flag.type)) continue;
       flags.push({
         type: flag.type,
         severity: flag.severity,

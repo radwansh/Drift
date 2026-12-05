@@ -2911,3 +2911,88 @@ describe("PR 5.3: the Social Security wage base, and the year nobody finished", 
     }
   });
 });
+
+/**
+ * **Review PR 5.4: the employer match stopped while the employee kept
+ * deferring.**
+ *
+ * U3: PO-0104 defers 118.27 in five consecutive periods, 19 Apr to 27 Jun
+ * 2026, and the 401(k) match is 0.00 after months of a match. Nothing looked
+ * at it — the detector's `employer_contribution_missing` pairs **social
+ * security** and nothing else, which is a different rule for a different
+ * thing: a column that was never mapped, rather than a figure that went to
+ * zero in a company that was contributing a fortnight ago.
+ *
+ * The rule has two halves because one period of the gap looks different from
+ * the other four. Pairwise, only the period it stopped in has a non-zero
+ * previous match; the remaining four are zero on both sides and look
+ * ordinary. The Employee File's series is what sees those.
+ */
+describe("PR 5.4: the employer 401(k) match that stopped", () => {
+  /** The pair whose **current** period is the one ending on this date. */
+  const pairEnding = (end: string) => US_FILES.findIndex((f) => f.endsWith(`_to_${end}.csv`));
+
+  it("flags PO-0104 once in the comparison, in the period it stopped", () => {
+    const stopped = usFlags.filter((f) => f.type === "employer_match_stopped");
+
+    expect(stopped).toHaveLength(1);
+    expect(stopped[0]?.employeeId).toBe("PO-0104");
+    expect(stopped[0]?.severity).toBe("warning");
+    expect(stopped[0]?.pair).toBe(pairEnding("2026-05-02"));
+  });
+
+  it("names both figures in the house style, with no raw float", () => {
+    const flag = usFlags.find((f) => f.type === "employer_match_stopped");
+
+    expect(flag?.description).toBe(
+      `The employee is still deferring ${formatMoney(118.27, "USD")} to a retirement plan, ` +
+        `but the employer contribution has gone from ${formatMoney(122.27, "USD")} to ` +
+        `${formatMoney(0, "USD")}. Check the plan's match formula and the pay item.`,
+    );
+    expect(flag?.description).not.toMatch(/d.d{3,}/);
+  });
+
+  /**
+   * **All five periods**, which is the review's acceptance and the half the
+   * comparison cannot give. Four of them are zero on both sides, so a pairwise
+   * rule sees nothing in them at all.
+   */
+  it("flags all five periods on the Employee File", async () => {
+    const { file } = await employeeFileCaller(US_USER).get({
+      externalId: "PO-0104",
+      year: 2026,
+      range: "full_year",
+    });
+
+    const gaps = file.flags.filter((f) => f.type === "employer_match_stopped");
+    expect(gaps).toHaveLength(5);
+    expect(gaps.every((f) => f.severity === "warning")).toBe(true);
+    expect(gaps[0]?.description).toBe(
+      `The employee deferred ${formatMoney(118.27, "USD")} to a retirement plan in this ` +
+        "period with no employer contribution beside it, in a range where other periods have both.",
+    );
+  });
+
+  /**
+   * **Nobody else, in either year.** Twenty of the fifty US employees never
+   * defer at all, and a rule that fired on them would be a rule about
+   * somebody else's plan design — which is what the "other periods had both"
+   * condition is for.
+   */
+  it("flags nobody else in the US year, and nobody at all in the Australian one", async () => {
+    const stopped = usFlags.filter((f) => f.type === "employer_match_stopped");
+    expect([...new Set(stopped.map((f) => f.employeeId))]).toEqual(["PO-0104"]);
+
+    // No AU version of the pairing, and nothing to turn off: salary sacrifice
+    // is `other_deduction` and the compulsory guarantee is
+    // `social_security_employer`, so an Australian register pairs nothing.
+    expect(auFlags.filter((f) => f.type === "employer_match_stopped")).toEqual([]);
+
+    const { file } = await employeeFileCaller().get({
+      externalId: "QH-1045",
+      year: 2026,
+      range: "full_year",
+    });
+    expect(file.flags.filter((f) => f.type === "employer_match_stopped")).toEqual([]);
+  });
+});
