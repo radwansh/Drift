@@ -6,7 +6,7 @@ import { sql } from "drizzle-orm";
 import { createTestDb, type TestDb } from "./pglite-neon";
 import { ensureUser } from "@/server/ensure-user";
 import { payrollPeriodsRouter } from "@/server/routers/payroll-periods";
-import { annualRouter } from "@/server/routers/annual";
+import { annualRouter, buildInsightPayload } from "@/server/routers/annual";
 import { comparisonsRouter } from "@/server/routers/comparisons";
 import { employeeFileRouter } from "@/server/routers/employee-file";
 import {
@@ -2004,5 +2004,167 @@ describe("PR 8.5: a scenario changes the future only", () => {
     const moved = formatted.periods.filter((r) => r.scenarioGross !== r.baselineGross);
     expect(moved).toHaveLength(1);
     expect(moved[0]!.kind).toBe("forecast");
+  });
+});
+
+/* ======================================================================== */
+/* PR 8.6 — a written read with no AI key, and every number in it checkable */
+/* ======================================================================== */
+
+/**
+ * Flatten every number in the payload: the numeric fields, and the numbers
+ * written inside its strings (the forecast assumptions carry counts and
+ * cadences in prose).
+ */
+function payloadNumbers(value: unknown, out: number[] = []): number[] {
+  if (typeof value === "number") {
+    if (Number.isFinite(value)) out.push(value);
+  } else if (Array.isArray(value)) {
+    for (const item of value) payloadNumbers(item, out);
+  } else if (value && typeof value === "object") {
+    for (const item of Object.values(value)) payloadNumbers(item, out);
+  }
+  return out;
+}
+
+describe("PR 8.6: the written read, with no AI key", () => {
+  /**
+   * **It could not reach a reader.** `getInsights` served the cache and
+   * nothing else, and only `generateInsights` could fill the cache — an
+   * editor-gated mutation behind a button disabled whenever no Anthropic key
+   * is configured. So every company without one saw the empty state forever,
+   * while `ruleBasedInsights` sat in `@saas/ai` needing nothing but the
+   * payload. There is no key in this test run, which is the case being fixed.
+   */
+  it("writes the bullets from the figures when no model is available", async () => {
+    const insights = await annualCaller(US_USER).getInsights({ year: 2026 });
+
+    expect(insights.canGenerate).toBe(false);
+    expect(insights.bullets.length).toBeGreaterThanOrEqual(4);
+    expect(insights.source).toBe("rules");
+    // Rule-based text is never labelled with a model name (finding U7).
+    expect(insights.model).toBeNull();
+  });
+
+  /**
+   * The review's three acceptance sentences, to the cent.
+   *
+   * The old text said the opposite of the first ("forecasts extend them
+   * rather than estimate missing actuals") and the wrong figure for the
+   * second: it summed income tax, employee social security and **every**
+   * employer cost into a statutory burden, so the US year counted 334,480.00
+   * of health insurance and 79,010.17 of 401(k) match as tax.
+   */
+  it("names the estimated period, the real tax figure and the commission schedule", async () => {
+    const { bullets } = await annualCaller(US_USER).getInsights({ year: 2026 });
+    const text = bullets.join(" ").replace(/\u00a0/g, " ");
+
+    // The 9-22 Aug register nobody uploaded, by date and by amount.
+    expect(text).toContain("22 Aug 2026");
+    expect(text).toContain("USD 125,138.76");
+    expect(text).toContain("estimated");
+    expect(text).not.toContain("rather than estimate missing actuals");
+
+    // Taxes and social security, PR 8.2's figure rather than every employer cost.
+    expect(text).toContain("Taxes and social security come to USD 913,891.25");
+    expect(text).toContain("USD 413,490.17");
+
+    // PR 8.1 schedules the commission; PR 8.6 is what says so.
+    expect(text).toContain("Commission is paid about every 2 periods");
+    expect(text).toContain("1 payment is projected");
+  });
+
+  /**
+   * **A complete year is not a forecast.** The rules read "2025 salaries are
+   * forecast at $2,368,178" for a US year with all 26 registers uploaded.
+   * 2025 is complete here, and 2026 is not.
+   */
+  it("calls a complete year actuals and a part year a projection", async () => {
+    const complete = await annualCaller(US_USER).getInsights({ year: 2025 });
+    const partial = await annualCaller(US_USER).getInsights({ year: 2026 });
+
+    expect(complete.bullets[0]).toContain("are uploaded, so these are actuals");
+    expect(complete.bullets.join(" ")).not.toContain("is forecast at");
+    expect(partial.bullets[0]).toContain("The full year is projected at");
+  });
+
+  /**
+   * **Every number in a bullet is a payload figure, printed.**
+   *
+   * Rounded to the precision it is printed at, which is the honest reading of
+   * "appears in the payload": the text may select and order facts, never
+   * compute new ones. The defect this closes is a total that existed in no
+   * field — 913,891.25 of tax plus 413,490.17 of benefits added into one
+   * figure the reader cannot find anywhere else on the page.
+   */
+  it("prints no number that is not in the payload", async () => {
+    const summary = await annualCaller(US_USER).getSummary({ year: 2026 });
+    const payload = buildInsightPayload(summary, "Review US");
+    const { bullets } = await annualCaller(US_USER).getInsights({ year: 2026 });
+
+    const numbers = payloadNumbers(payload);
+    // The assumptions carry counts and cadences in prose, and those are
+    // payload figures too.
+    for (const sentence of payload.assumptions) {
+      for (const match of sentence.matchAll(/-?\d[\d,]*(?:\.\d+)?/g)) {
+        numbers.push(Number(match[0].replace(/,/g, "")));
+      }
+    }
+
+    const unexplained: string[] = [];
+    for (const bullet of bullets) {
+      for (const match of bullet.matchAll(/-?\d[\d,]*(?:\.\d+)?/g)) {
+        const token = match[0].replace(/,/g, "");
+        const value = Number(token);
+        if (!Number.isFinite(value)) continue;
+        const decimals = (token.split(".")[1] ?? "").length;
+        const printed = (v: number) => Number(v.toFixed(decimals));
+        const found = numbers.some((v) => printed(v) === value || printed(Math.abs(v)) === value);
+        if (!found) unexplained.push(match[0]);
+      }
+    }
+
+    expect(unexplained).toEqual([]);
+  });
+
+  /**
+   * **And every money figure goes through `formatMoney`.** The rules printed
+   * `$2,368,178` and `A$…` through `style: "currency"` with no decimals, in a
+   * product whose every other figure is `USD 2,428,496.00`. The formatter is
+   * injected by the router, so there is one implementation on this path.
+   */
+  it("prints every money figure in the house style", async () => {
+    const { bullets } = await annualCaller(US_USER).getInsights({ year: 2026 });
+    const text = bullets.join(" ");
+
+    // No symbol anywhere, in any currency.
+    expect(text).not.toMatch(/[$£€¥]/);
+
+    const money = [...text.matchAll(/-?USD\u00a0[\d,]+(?:\.\d+)?/g)].map((m) => m[0]);
+    expect(money.length).toBeGreaterThan(3);
+    for (const token of money) {
+      const value = Number(token.replace(/USD\u00a0/, "").replace(/,/g, ""));
+      expect(token, `${token} is not formatMoney output`).toBe(formatMoney(value, "USD"));
+    }
+  });
+
+  /**
+   * The budget reached neither the workbook nor this text (review PR 8.3), so
+   * a board pack built from either could not say whether the year was on plan.
+   */
+  it("says where the year stands against a budget, once one is set", async () => {
+    await annualCaller(US_USER).setBudget({
+      year: 2026,
+      currency: "USD",
+      amount: 4_200_000,
+      basis: "employer_cost",
+    });
+    const { bullets } = await annualCaller(US_USER).getInsights({ year: 2026 });
+    const line = bullets.find((b) => b.includes("budget of"))!;
+
+    expect(line).toBeDefined();
+    expect(line.replace(/\u00a0/g, " ")).toContain("USD 4,200,000.00");
+    // The phased budget to this point: the figure PR 8.3 asserts.
+    expect(line.replace(/\u00a0/g, " ")).toContain("USD 3,715,384.62");
   });
 });

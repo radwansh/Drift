@@ -587,6 +587,8 @@ export function buildForecast(opts: ForecastOptions): ForecastResult {
    */
   interface IntermittentLine {
     cat: Category;
+    /** The register column, for the sentence that declares the schedule. */
+    key: string;
     /** The mean of the payments actually made — not of the periods seen. */
     amount: number;
     /** Median gap, in slots, between the uploads that paid it. */
@@ -629,7 +631,7 @@ export function buildForecast(opts: ForecastOptions): ForecastResult {
       if (line) {
         // Scheduled instead of levelled: its floor contribution is 0, and the
         // payments land in the slots the walk below picks.
-        intermittent.push(line);
+        intermittent.push({ ...line, key });
         continue;
       }
 
@@ -659,6 +661,8 @@ export function buildForecast(opts: ForecastOptions): ForecastResult {
    * other.
    */
   const scheduled: Partial<Record<Category, Map<number, number>>> = {};
+  /** What the walk placed, per column, for the sentence below. */
+  const placedByKey: { key: string; everyNSlots: number; payments: number }[] = [];
   if (intermittent.length > 0 && actualSlotIndexes) {
     const actualSet = new Set(actualSlotIndexes);
     const calendar = [
@@ -702,7 +706,33 @@ export function buildForecast(opts: ForecastOptions): ForecastResult {
         last = index;
         placed += 1;
       }
+      if (placed > 0) {
+        placedByKey.push({ key: line.key, everyNSlots: line.everyNSlots, payments: placed });
+      }
     }
+  }
+
+  /**
+   * **Say that the schedule happened** (review PR 8.6).
+   *
+   * PR 8.1 stopped smearing a fortnightly commission across every remaining
+   * period and started placing it in the periods it falls due in, which is a
+   * different year-end figure arrived at a different way — and nothing said
+   * so. A reader adding up the projected periods by hand finds one of them
+   * 9,509.80 above the others and no explanation on the page.
+   *
+   * One sentence per column, because two columns can have different
+   * cadences and a merged sentence would have to drop one of them. No
+   * amount: payroll-core has no currency, and the figures are already in the
+   * per-period rows for the UI to format.
+   */
+  for (const line of placedByKey) {
+    assumptions.push(
+      `${line.key} is paid about every ${line.everyNSlots} ` +
+        `${line.everyNSlots === 1 ? "period" : "periods"} rather than every period, so ` +
+        `${line.payments} ${line.payments === 1 ? "payment is" : "payments are"} projected ` +
+        `into the periods it falls due in rather than spread across all of them.`,
+    );
   }
 
   const windowRows = rows.slice(-3);

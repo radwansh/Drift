@@ -17,6 +17,12 @@ interface AnnualInsightsProps {
  * is never labelled with a model name** (finding U7, CLAUDE.md): a model badge
  * appears only when `source === "ai"`, and a "Rule-based" badge otherwise. The
  * two are different claims about where the sentences came from.
+ *
+ * **There is always something to read** (review PR 8.6). `getInsights` writes
+ * the bullets from the figures when there is no model text, so the panel no
+ * longer says "Insights need an Anthropic API key" to every company that has
+ * not configured one — which was every company. The Generate button stays
+ * disabled without a key, because there is nothing for it to spend.
  */
 export function AnnualInsights({ summary }: AnnualInsightsProps) {
   const utils = trpc.useUtils();
@@ -105,7 +111,7 @@ export function AnnualInsights({ summary }: AnnualInsightsProps) {
               </li>
             ))}
           </ul>
-          {generatedAt && (
+          {generatedAt ? (
             <p className="m-0 mt-3 text-xs leading-4 text-cv-ink-subtle">
               Generated{" "}
               {new Date(generatedAt).toLocaleString(undefined, {
@@ -114,16 +120,22 @@ export function AnnualInsights({ summary }: AnnualInsightsProps) {
               })}
               {source === "rules" && " · written from the figures, without a model"}
             </p>
+          ) : (
+            /* Written from the figures on this request, so there is no
+               generation time to show — but the reader still needs to know
+               where the sentences came from. */
+            <p className="m-0 mt-3 text-xs leading-4 text-cv-ink-subtle">
+              Written from the figures in your database, without a model.
+            </p>
           )}
         </>
       ) : (
         <p className="m-0 flex items-start gap-2 text-sm leading-5 text-cv-ink-muted">
           <Icon name="info" size={20} className="mt-0 flex-none text-cv-ink-subtle" />
-          {!aiEnabled
-            ? "AI is switched off for this company. A summary written from the figures is still available."
-            : canGenerate
-              ? "No insights yet. Generate writes a short read of this year's figures."
-              : "Insights need an Anthropic API key. Without one, a summary is written from the figures instead."}
+          {/* Since review PR 8.6 the server always writes bullets from the
+              figures, so the only way to reach this is a year with nothing
+              uploaded — which is what it now says. */}
+          Upload a period for {summary.year} and a written read of the figures appears here.
         </p>
       )}
 

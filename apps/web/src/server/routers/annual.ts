@@ -29,10 +29,12 @@ import {
 } from "@saas/payroll-core";
 import {
   generateAnnualInsights,
+  ruleBasedInsights,
   DEFAULT_MODEL,
   isAiAvailable,
   type AnnualInsightPayload,
 } from "@saas/ai";
+import { formatMoney } from "@/components/annual/annual-utils";
 import {
   memberProcedure,
   editorProcedure,
@@ -847,6 +849,12 @@ const METHOD_LABELS: Record<ForecastMethod, string> = {
  * was an unsorted slice of an object's keys, so which categories reached the
  * model depended on insertion order.
  */
+/** One component's share of gross, as a percentage. Null on a zero gross. */
+function shareOfGross(amount: number, gross: number): number | null {
+  if (gross <= 0) return null;
+  return Math.round((amount / gross) * 10_000) / 100;
+}
+
 export function buildInsightPayload(
   summary: AnnualSummary,
   companyName?: string,
@@ -872,6 +880,16 @@ export function buildInsightPayload(
       expected: summary.coverage.expected,
       missingLabels: summary.missingLabels,
     },
+    // The periods the engine filled in for itself, named so the text can say
+    // they are inside every total rather than denying that they exist.
+    estimatedPeriods: summary.periods
+      .filter((row) => row.kind === "estimated")
+      .map((row) => ({
+        label: row.label,
+        end: row.end,
+        gross: round(row.gross),
+        employerCost: round(row.employerCosts),
+      })),
     totals: {
       grossToDate: round(summary.bridge.actual.gross),
       netToDate: round(summary.bridge.actual.net),
@@ -890,10 +908,15 @@ export function buildInsightPayload(
       fullYearGross: round(summary.bridge.fullYear.gross),
       fullYearEmployerCost: round(summary.bridge.fullYear.totalEmploymentCost),
     },
+    // Review PR 8.6: the four figures PR 8.2 defined, so the written read
+    // cannot call a health premium a tax the way the old bullet did.
     statutory: {
       incomeTax: round(byCategory.income_tax ?? 0),
       socialSecurityEmployee: round(byCategory.social_security_employee ?? 0),
       employerOnCost: round(summary.statutory.employerOnCostTotal),
+      statutoryEmployer: round(summary.statutory.statutoryEmployerTotal),
+      taxesAndSocialSecurity: round(summary.statutory.taxesAndSocialSecurity),
+      benefitsAndRetirementEmployer: round(summary.statutory.benefitsAndRetirementEmployer),
     },
     categories: moneyCategories,
     departments: summary.departments
@@ -903,20 +926,53 @@ export function buildInsightPayload(
       fixed: round(summary.mix.fixed),
       variable: round(summary.mix.variable),
       overtime: round(byCategory.overtime ?? 0),
+      // Divided here, where the gross is, so no sentence has to.
+      variableSharePct: shareOfGross(summary.mix.variable, summary.bridge.actual.gross),
+      fixedSharePct: shareOfGross(summary.mix.fixed, summary.bridge.actual.gross),
     },
     yoy: {
       changePctGross: summary.yoy.changePct.gross,
       changePctNet: summary.yoy.changePct.net,
       likeForLikePeriods: summary.yoy.available ? summary.yoy.comparablePeriods : null,
     },
+    budget: summary.budget
+      ? {
+          amount: round(summary.budget.amount),
+          basis: summary.budget.basis,
+          toDate: round(summary.budget.toDate),
+          elapsedActual: round(summary.budget.elapsedActual),
+          varianceToDate: round(summary.budget.varianceToDate),
+          varianceToDatePct: summary.budget.varianceToDatePct,
+          varianceFullYear: round(summary.budget.varianceFullYear),
+          varianceFullYearPct: summary.budget.varianceFullYearPct,
+        }
+      : null,
+    assumptions: summary.assumptions,
+    oneOffsExcluded: {
+      total: round(summary.oneOffsExcluded.total),
+      byKey: summary.oneOffsExcluded.byKey.map((o) => ({ key: o.key, amount: round(o.amount) })),
+    },
   };
 }
+
+/**
+ * The money style for the written read (review PR 8.6).
+ *
+ * `@saas/ai` is pure and has no house style of its own, so the app passes
+ * `formatMoney` in — the same function the cards beside the bullets use, so
+ * the text cannot drift to "$2,368,178" while the panel says "USD 2,428,496.00".
+ */
+const INSIGHT_TEXT_OPTIONS = { formatMoney } as const;
 
 function insightCacheKey(payload: AnnualInsightPayload): string {
   return createHash("sha256").update(JSON.stringify(payload)).digest("hex");
 }
 
-const PROMPT_VERSION = "v1";
+// v2 since review PR 8.6 reworked the system prompt: the house money style,
+// the split employer costs, the estimated periods and the budget. The cache is
+// keyed on the data hash, so a v1 row is still served — the column is what
+// records which prompt wrote each one.
+const PROMPT_VERSION = "v2";
 
 /** How many cache rows to keep per company and year (step 29, finding B5). */
 const INSIGHT_CACHE_KEEP = 20;
@@ -1646,12 +1702,26 @@ export const annualRouter = router({
         orderBy: [desc(annualInsightCaches.generatedAt)],
       });
 
+      /**
+       * **No model text, so write it from the figures** (review PR 8.6).
+       *
+       * This returned an empty list, and the only thing that could fill the
+       * cache was `generateInsights` — an editor-gated mutation behind a
+       * button disabled whenever `isAiAvailable` is false. So every company
+       * without an Anthropic key saw "Insights need an Anthropic API key"
+       * and never a sentence, while `ruleBasedInsights` sat in `@saas/ai`
+       * needing nothing but this payload.
+       *
+       * Computed, not cached: it is deterministic in the payload and the
+       * payload is already in hand, so a cache row would only be another
+       * thing to invalidate. A query must not write in any case.
+       */
       if (!cached) {
         return {
-          bullets: [] as string[],
+          bullets: ruleBasedInsights(payload, INSIGHT_TEXT_OPTIONS),
           generatedAt: null,
-          model: null,
-          source: null,
+          model: null as string | null,
+          source: "rules" as "ai" | "rules",
           promptVersion: null,
           stale: true,
           canGenerate: isAiAvailable && aiEnabled,
@@ -1713,7 +1783,7 @@ export const annualRouter = router({
       const dataHash = insightCacheKey(payload);
       const method = input.forecastMethod ?? summary.forecastMethod;
 
-      const result = await generateAnnualInsights(payload);
+      const result = await generateAnnualInsights(payload, INSIGHT_TEXT_OPTIONS);
       const source = result.source;
       const bullets = result.bullets;
 

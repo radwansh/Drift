@@ -151,6 +151,12 @@ export interface AnnualSummaryOptions {
 
 export interface AnnualPeriodRow {
   label: string;
+  /**
+   * The slot's end date, ISO. On a weekly or bi-weekly cadence `label` is
+   * "BW17", which says nothing to a reader of a board pack — so the written
+   * insights name the period by this date instead (review PR 8.6).
+   */
+  end: string;
   kind: PeriodKind;
   gross: Money;
   net: Money;
@@ -827,6 +833,7 @@ export function computeSummary(opts: AnnualSummaryOptions): AnnualSummary {
     );
     return {
       label: slotLabelByIndex.get(actualSlots[i]?.index ?? -1) ?? p.periodEnd,
+      end: actualSlots[i]?.end ?? p.periodEnd,
       kind: "actual" as PeriodKind,
       gross: p.gross,
       net: p.net,
@@ -844,6 +851,7 @@ export function computeSummary(opts: AnnualSummaryOptions): AnnualSummary {
   for (const ep of forecast.perEstimated) {
     rows.push({
       label: ep.slot.label,
+      end: ep.slot.end,
       kind: "estimated",
       gross: ep.gross,
       net: ep.net,
@@ -861,6 +869,7 @@ export function computeSummary(opts: AnnualSummaryOptions): AnnualSummary {
     for (const slot of missing) {
       rows.push({
         label: slot.label,
+        end: slot.end,
         kind: "missing",
         gross: 0,
         net: 0,
@@ -876,6 +885,7 @@ export function computeSummary(opts: AnnualSummaryOptions): AnnualSummary {
   for (const fp of forecast.perPeriod) {
     rows.push({
       label: fp.slot.label,
+      end: fp.slot.end,
       kind: "forecast",
       gross: fp.gross,
       net: fp.net,
