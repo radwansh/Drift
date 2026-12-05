@@ -143,7 +143,7 @@ Reference implementation for every other screen: read `app/(main)/dashboard/page
   5. Processing: `DriftStrip size="lg" animate="scan"` with "Saving your payroll data…"; then
      `Notice tone="success"` "Upload complete" with "Open the dashboard", or `Notice tone="danger"`
      "Import failed" with Back and Try again. "The pay imported. These columns did not." is a warning.
-- **Keep:** every step's validation, `useUpload`, the AI mapping calls and the reconciliation gate.
+- **Keep:** every step's validation, the `checkData` and `ingest` mutations, the AI mapping calls and the reconciliation gate.
 
 ## 6. Annual salaries — `/annual-salaries`
 
