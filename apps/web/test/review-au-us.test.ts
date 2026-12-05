@@ -13,9 +13,14 @@ import {
   applyScenario,
   classifyComponent,
   costPerHeadForecast,
+  countWorkingDays,
+  flsaStatusOf,
   suggestColumnRole,
+  workingDayShare,
 } from "@saas/payroll-core";
 import { formatMoney } from "@/components/annual/annual-utils";
+import { statusSentence } from "@/components/employee-file/employee-file-text";
+import { listStatus } from "@/components/employee-file/employee-columns";
 
 /**
  * **A whole payroll year through the routers, the way a customer would.**
@@ -54,6 +59,13 @@ import { formatMoney } from "@/components/annual/annual-utils";
 const SAMPLES = path.resolve(import.meta.dirname, "../../../samples/au-construction-fy2027");
 
 /** July 2026 to June 2027, in order. The fiscal year starts in July. */
+/**
+ * Review PR 5.8: the day July's register was paid. Three days after the
+ * period end, which is an ordinary Australian monthly arrangement — and a
+ * Monday, so the seventh business day is a clean count.
+ */
+const AU_JULY_PAY_DATE = "2026-08-03";
+
 const AU_MONTHS = [
   { file: "payroll_2026_07_july.csv", start: "2026-07-01", end: "2026-07-31" },
   { file: "payroll_2026_08_august.csv", start: "2026-08-01", end: "2026-08-31" },
@@ -98,6 +110,16 @@ const auFlags: {
 
 /** The same three, for the US year. */
 const usPeriodIds: string[] = [];
+/**
+ * What each US register's `checkData` said, keyed by file (review PR 5.3).
+ *
+ * Filled in the same loop that ingests, and **before** each ingest — which
+ * is the order the wizard runs in and the order the check needs: every US
+ * statutory limit is annual, so the year-to-date figures it reads are the
+ * periods already landed. Running all 48 after the fact would hand every
+ * period the whole year's totals and report PO-0101 in January.
+ */
+const usChecks = new Map<string, CheckResult>();
 const usFlags: {
   pair: number;
   employeeId: string;
@@ -303,6 +325,16 @@ beforeAll(async () => {
       ...common,
       periodType: "monthly" as const,
       filename: path.basename(month.file),
+      /**
+       * **Review PR 5.8: July alone carries a pay date.**
+       *
+       * These registers have no pay-date column, so the wizard's field is the
+       * only route — and an admin who filled it in once and then stopped is
+       * the realistic case, not a theoretical one. It gives both states in one
+       * year: one period with a due date, eleven that read "not known" rather
+       * than counting from the period end.
+       */
+      payDate: month.file === AU_MONTHS[0]?.file ? AU_JULY_PAY_DATE : null,
     });
     periodIds.push(landed.periodId);
   }
@@ -611,6 +643,8 @@ describe("the US year, all 48 registers", () => {
         periodEnd: end!,
         ...usControlTotals(file),
       };
+      usChecks.set(file, await periodsCaller(US_USER).checkData(common));
+
       const landed = await periodsCaller(US_USER).ingest({
         ...common,
         periodType: "bi_weekly" as const,
@@ -646,14 +680,36 @@ describe("the US year, all 48 registers", () => {
   });
 
   /**
-   * **PR 3.3's acceptance.** 581 before, of which 479 said "fell 100.0%".
+   * **PR 3.3's acceptance, and then PR 5.7's.** 581 before, of which 479 said
+   * "fell 100.0%". PR 3.3 — base pay read with the company's own categories —
+   * took it to **six**. PR 5.7 takes those six to **none**, and that is its
+   * acceptance rather than a regression:
+   *
+   * All six were hours- or payout-driven. With `Regular Hours` mapped, the
+   * rate is `Regular Earnings ÷ Regular Hours` and none of this workforce's
+   * moves by more than 10%, so there is no rate movement to report; the final-
+   * pay cases are `leaving` life events (PR 6.4), which rewrite a pay-movement
+   * flag into a note that explains it.
+   *
+   * Exact, not `<=`, so a change in either direction has to be looked at.
    */
-  it("raises at most six base-pay warnings across the 47 comparisons", () => {
+  it("raises no base-pay warning across the 47 comparisons", () => {
     const base = usFlags.filter((f) => f.type === "base_rate_change");
-    // Exactly the figure the review predicted when it recomputed with
-    // "Regular Earnings" counted as base pay. Exact, not <=, so a change
-    // either way has to be looked at.
-    expect(base).toHaveLength(6);
+    expect(base).toEqual([]);
+  });
+
+  /**
+   * **PR 5.7's US acceptance.** Nobody's `Regular Earnings ÷ Regular Hours`
+   * moves beyond the tolerance in either year, so no rate flag either — and
+   * no duplicate-payment flag for PO-0402, whose 870.00 to 1,740.00 is exactly
+   * 2x because his first period was a half period.
+   */
+  it("raises no rate flag and no duplicate payment anywhere in the US year", () => {
+    expect(usFlags.filter((f) => f.type === "possible_duplicate_payment")).toEqual([]);
+
+    // Named so a future change shows which employee it broke for.
+    const his = usFlags.filter((f) => f.employeeId === "PO-0402");
+    expect(his.map((f) => f.type)).not.toContain("possible_duplicate_payment");
   });
 
   it("never says a base pay fell 100%", () => {
@@ -2167,4 +2223,1133 @@ describe("PR 8.6: the written read, with no AI key", () => {
     // The phased budget to this point: the figure PR 8.3 asserts.
     expect(line.replace(/\u00a0/g, " ")).toContain("USD 3,715,384.62");
   });
+});
+
+/**
+ * **Review PR 5.1: the country decides, and the currency is only the proxy.**
+ *
+ * Onboarding step 1 stores `companies.settings.country` and the two places
+ * that decide a jurisdiction ignored it. `checkData` selected
+ * `companies.currency_code` alone and handed `{ currencyCode }` to the Payday
+ * Super check, so `isAustralianCompany` — which reads `country` first and has
+ * always been right — fell through to the proxy every time. Every basis line
+ * on this Australian company's twelve months read "Clarivo has no country
+ * setting yet", and the two failures that follow are opposite and both real.
+ */
+describe("PR 5.1: the jurisdiction comes from the country the company chose", () => {
+  /** The company in this harness answered Australia in onboarding. */
+  it("states the stored country as the basis, every month", () => {
+    const bases = AU_MONTHS.map((m) => checks.get(m.file)!.paydaySuper?.basis);
+
+    expect(bases).toHaveLength(12);
+    for (const basis of bases) {
+      expect(basis).toBe("Based on this company being set to Australia.");
+    }
+    expect(bases.join(" ")).not.toContain("no country setting yet");
+  });
+
+  /**
+   * The failure that costs an employer money: `companies.currency_code` is
+   * `NOT NULL DEFAULT 'USD'`, so an Australian company that never set the
+   * currency got no super check at all and no sentence saying why.
+   */
+  it("runs the check for a company set to Australia that reports in USD", async () => {
+    const user = await ensureUser(ctx.db, "clerk_review_au_usd", {
+      email: "review-au-usd@example.test",
+    });
+    await ctx.db.execute(sql`
+      UPDATE companies
+         SET currency_code = 'USD',
+             settings = COALESCE(settings, '{}'::jsonb) || '{"country":"AU"}'::jsonb
+       WHERE id = ${user.companyId}
+    `);
+
+    const july = AU_MONTHS[0]!;
+    const check = await periodsCaller("clerk_review_au_usd").checkData({
+      rows: rows(july.file),
+      mappings: mappingsFor(july.file),
+      currencyCode: "USD",
+      periodStart: july.start,
+      periodEnd: july.end,
+      ...controlTotals(july.file),
+    });
+
+    expect(check.paydaySuper?.status).toBe("ran");
+    expect(check.paydaySuper?.basis).toBe("Based on this company being set to Australia.");
+    // The same July finding as the AUD company: QH-1008's legacy rate.
+    expect(check.paydaySuper?.totals.below).toBe(1);
+  });
+
+  /**
+   * And the other direction, which the proxy got wrong in the other way: a
+   * New Zealand company reporting in AUD is not subject to Payday Super, and
+   * the refusal says which signal closed the gate rather than telling an
+   * employer to set a currency that is already set.
+   */
+  it("does not run the check for a company set to New Zealand reporting in AUD", async () => {
+    const user = await ensureUser(ctx.db, "clerk_review_nz", {
+      email: "review-nz@example.test",
+    });
+    await ctx.db.execute(sql`
+      UPDATE companies
+         SET currency_code = 'AUD',
+             settings = COALESCE(settings, '{}'::jsonb) || '{"country":"NZ"}'::jsonb
+       WHERE id = ${user.companyId}
+    `);
+
+    const july = AU_MONTHS[0]!;
+    const check = await periodsCaller("clerk_review_nz").checkData({
+      rows: rows(july.file),
+      mappings: mappingsFor(july.file),
+      currencyCode: "AUD",
+      periodStart: july.start,
+      periodEnd: july.end,
+      ...controlTotals(july.file),
+    });
+
+    expect(check.paydaySuper?.status).toBe("not_australian");
+    expect(check.paydaySuper?.totals.below).toBe(0);
+    expect(check.paydaySuper?.basis).toContain("set to NZ, not Australia");
+    // It has a super column, so the loud warning fires — naming the country,
+    // not the currency, which is correct here.
+    expect(check.paydaySuper?.warnings[0]?.code).toBe("super_column_not_australian");
+    expect(check.paydaySuper?.warnings[0]?.message).toContain("set to NZ, not Australia");
+  });
+});
+
+/**
+ * **Review PR 5.6: a pay item that carries a place word is still pay.**
+ *
+ * `suggestColumnRole` mapped any header containing `site` to the Location
+ * dimension, so `Site Allowance` — a common Australian construction pay item —
+ * left earnings for a dimension. The money is still inside Gross Earnings, so
+ * the earnings no longer sum to gross and the upload is **refused**: the
+ * loudest possible way to lose a column, and the hardest to diagnose from the
+ * message.
+ */
+describe("PR 5.6: a Site Allowance column lands as an allowance", () => {
+  it("is accepted, inside earnings, and classified as an allowance", async () => {
+    const july = AU_MONTHS[0]!;
+    // The wizard asks the classifier first, and it must not claim this one.
+    expect(suggestColumnRole("Site Allowance", { australian: true })).toBeNull();
+    expect(classifyComponent("Site Allowance")).toBe("allowance");
+
+    // One employee is paid a site allowance, and it is inside gross and net the
+    // way a real register carries it.
+    const EXTRA = 150;
+    const num = (v: unknown) => Number(String(v ?? "").replace(/[^0-9.-]/g, "")) || 0;
+    const modified: Record<string, string>[] = rows(july.file).map((row, index) =>
+      index === 0
+        ? {
+            ...row,
+            "Site Allowance": EXTRA.toFixed(2),
+            "Gross Earnings": (num(row["Gross Earnings"]) + EXTRA).toFixed(2),
+            "Net Pay": (num(row["Net Pay"]) + EXTRA).toFixed(2),
+          }
+        : { ...row, "Site Allowance": "0.00" },
+    );
+
+    let gross = 0;
+    let net = 0;
+    for (const row of modified) {
+      gross += num(row["Gross Earnings"]);
+      net += num(row["Net Pay"]);
+    }
+
+    const check = await periodsCaller().checkData({
+      rows: modified,
+      mappings: [
+        ...mappingsFor(july.file),
+        { ...BASE, sourceColumn: "Site Allowance", mappedComponent: "Site Allowance" },
+      ],
+      currencyCode: "AUD",
+      periodStart: july.start,
+      periodEnd: july.end,
+      controlTotalGross: Math.round(gross * 100) / 100,
+      controlTotalNet: Math.round(net * 100) / 100,
+    });
+
+    expect(check.errors).toEqual([]);
+    expect(check.valid).toBe(true);
+    // It needs no answer from the admin: the classifier placed it.
+    expect(
+      (check.openQuestions ?? []).map((q: { componentKey?: string }) => q.componentKey),
+    ).not.toContain("Site Allowance");
+    expect(check.totalGross).toBeCloseTo(gross, 2);
+  });
+});
+
+/**
+ * **Review PR 5.2: paid after the termination date.**
+ *
+ * Nate Olsen (PO-0218) was terminated on 12 June 2026, inside the fortnight
+ * ending the 13th, and then paid twice more: 80 hours and USD 2,358.98 for
+ * 14-27 June, 72 hours and USD 2,503.17 for 28 June to 11 July. USD 4,862.15
+ * of gross and USD 3,674.47 of net left the account after the date on his own
+ * row, and nothing in the product said a word — not the upload check, not the
+ * comparison, not his Employee File.
+ *
+ * One rule in `termination-pay.ts` answers all three now, so the sentence a
+ * payroll manager reads is the same wherever they are standing.
+ */
+describe("PR 5.2: paid after the termination date", () => {
+  /** The two fortnights after the date, and nothing on the one containing it. */
+  it("raises a critical flag on each period after the date, and none before", async () => {
+    const { file } = await employeeFileCaller(US_USER).get({
+      externalId: "PO-0218",
+      year: 2026,
+      range: "full_year",
+    });
+
+    const after = file.flags.filter((f) => f.type === "paid_after_termination");
+    expect(after).toHaveLength(2);
+    expect(after.every((f) => f.severity === "critical")).toBe(true);
+
+    // Both figures are the register's own, and both print in the house style.
+    expect(after[0]?.description).toBe(
+      `Paid ${formatMoney(2358.98, "USD")} (80 regular hours) for 14\u201327 Jun 2026, ` +
+        "after the termination date of 12 Jun 2026.",
+    );
+    expect(after[1]?.description).toBe(
+      `Paid ${formatMoney(2503.17, "USD")} (72 regular hours) for 28 Jun \u2013 11 Jul 2026, ` +
+        "after the termination date of 12 Jun 2026.",
+    );
+
+    /**
+     * **Not the period that contains the date.** 31 May to 13 June is his final
+     * pay, and it carries the termination date on the row like every period
+     * after it: a rule that fired on the date alone would call the final pay an
+     * overpayment, which is the one thing it must never do.
+     */
+    const containing = file.slots.find((slot) =>
+      slot.runs.some((run) => run.periodStart <= "2026-06-12" && "2026-06-12" <= run.periodEnd),
+    );
+    expect(containing).toBeDefined();
+    expect(after.map((f) => f.slotIndex)).not.toContain(containing?.slot.index);
+  });
+
+  /**
+   * **The date outranks presence.** `Left <slot>` alone named the last
+   * fortnight he was wrongly paid for, and the date that makes those payments
+   * wrong was nowhere on the screen.
+   */
+  it("reads 'Left 12 Jun 2026' and names the period he was last paid in", async () => {
+    const { file } = await employeeFileCaller(US_USER).get({
+      externalId: "PO-0218",
+      year: 2026,
+      range: "full_year",
+    });
+
+    expect(file.presence.status.kind).toBe("left");
+    expect(file.presence.status.terminationDate).toBe("2026-06-12");
+
+    // The slot label is the register's, not this test's: the bi-weekly grid is
+    // anchored on the uploaded periods.
+    const lastPaid = [...file.slots].reverse().find((slot) => slot.gross !== null);
+    expect(file.presence.status.slotLabel).toBe(lastPaid?.slot.label);
+    expect(statusSentence(file.presence.status)).toBe(
+      `Left 12 Jun 2026 · last paid ${lastPaid?.slot.label}`,
+    );
+  });
+
+  /**
+   * **The final settlement is the period with the date in it**, not the last
+   * one paid. Taking the last paid slot excluded a fortnight nobody should
+   * have been paid for from K5-K8 and left his real final pay averaged in with
+   * eleven ordinary ones.
+   */
+  it("settles in the period containing the date, not the last one paid", async () => {
+    const { file } = await employeeFileCaller(US_USER).get({
+      externalId: "PO-0218",
+      year: 2026,
+      range: "full_year",
+    });
+
+    const containing = file.slots.find((slot) =>
+      slot.runs.some((run) => run.periodStart <= "2026-06-12" && "2026-06-12" <= run.periodEnd),
+    );
+    const lastPaid = [...file.slots].reverse().find((slot) => slot.gross !== null);
+
+    expect(file.presence.finalSettlementIndex).toBe(containing?.slot.index);
+    expect(file.presence.finalSettlementIndex).not.toBe(lastPaid?.slot.index);
+  });
+
+  /**
+   * The upload check raises it **before the period lands**, as a warning that
+   * does not block: the file is still the admin's to upload, and the figure is
+   * either money to recover or a date keyed wrongly.
+   */
+  it("warns at upload without refusing the file", async () => {
+    const file = "payroll_2026-06-14_to_2026-06-27.csv";
+    loadUs(file);
+
+    const check = await periodsCaller(US_USER).checkData({
+      rows: usRows(file),
+      mappings: usMappingsFor(file),
+      currencyCode: "USD",
+      periodStart: "2026-06-14",
+      periodEnd: "2026-06-27",
+      ...usControlTotals(file),
+    });
+
+    expect(check.valid).toBe(true);
+    expect(check.errors).toEqual([]);
+
+    const found = check.paidAfterTermination ?? [];
+    expect(found).toHaveLength(1);
+    expect(found[0]?.employeeId).toBe("PO-0218");
+    expect(found[0]?.severity).toBe("critical");
+    expect(found[0]?.description).toContain(
+      `Paid ${formatMoney(2358.98, "USD")} (80 regular hours)`,
+    );
+
+    // And the same sentence is in the warnings the modal shows, prefixed with
+    // the id, so it is read before anybody clicks Upload.
+    expect(
+      (check.warnings ?? []).some(
+        (w: { message: string }) =>
+          w.message.includes("PO-0218") && w.message.includes("after the termination date"),
+      ),
+    ).toBe(true);
+  });
+
+  /**
+   * **The Australian year's one leaver in range, where nothing is wrong.**
+   *
+   * Kieran Doyle's termination date is 11 June 2027 and his final pay is the
+   * June register, so there is no payment after the date and no flag — but the
+   * date is still what the status says, on the file and in the list, which
+   * disagreed about the same person while only the file had it.
+   */
+  it("names the date for an ordinary leaver, on the file and in the list", async () => {
+    const { file } = await employeeFileCaller().get({
+      externalId: "QH-1013",
+      year: 2026,
+      range: "ytd",
+    });
+
+    expect(file.presence.status.kind).toBe("left");
+    expect(file.presence.status.terminationDate).toBe("2027-06-11");
+    expect(statusSentence(file.presence.status)).toContain("Left 11 Jun 2027");
+    expect(file.flags.some((f) => f.type === "paid_after_termination")).toBe(false);
+
+    const list = await employeeFileCaller().list({
+      year: 2026,
+      range: "ytd",
+      scope: "everyone_on_record",
+      pageSize: 100,
+    });
+    const row = list.employees.find((e) => e.externalId === "QH-1013");
+    expect(row).toBeDefined();
+    expect(row?.terminationDate).toBe("2027-06-11");
+    expect(listStatus(row!).label).toBe("Left 11 Jun 2027");
+  });
+
+  /**
+   * **A recycled id is not a leaver.** QH-1018's earlier holder resigned on 18
+   * September 2026 and the register carries that date on every row of his
+   * spell, so reading it off the whole range would report Mia Fonoti — hired
+   * the following February and paid every month since — as having left.
+   */
+  it("does not read the previous holder's termination date as Mia's", async () => {
+    const { file } = await employeeFileCaller().get({
+      externalId: "QH-1018",
+      year: 2026,
+      range: "ytd",
+    });
+
+    expect(file.presence.status.terminationDate).toBeNull();
+    expect(file.presence.status.kind).not.toBe("left");
+    expect(file.flags.some((f) => f.type === "paid_after_termination")).toBe(false);
+  });
+});
+
+/**
+ * **Review PR 5.5: overtime paid to an employee marked Exempt.**
+ *
+ * U4: PO-0106 is FLSA Exempt and was paid overtime of 1,104.48 in each of the
+ * three periods ending 3, 17 and 31 October 2026 — 3,313.44 in all. Paying it
+ * is allowed (29 CFR 541.604(a)), so this is never a breach and never blocks
+ * an upload; it usually means the FLSA status or the pay item is wrong, and
+ * until now the register said "Exempt" in a column nothing read.
+ */
+describe("PR 5.5: overtime paid to an employee marked Exempt", () => {
+  /** The pair whose **current** period is the one ending on this date. */
+  const pairEnding = (end: string) => US_FILES.findIndex((f) => f.endsWith(`_to_${end}.csv`));
+
+  it("flags PO-0106 in those three periods and nowhere else", () => {
+    const exempt = usFlags.filter((f) => f.type === "exempt_overtime");
+
+    expect(exempt).toHaveLength(3);
+    expect([...new Set(exempt.map((f) => f.employeeId))]).toEqual(["PO-0106"]);
+    expect(exempt.every((f) => f.severity === "warning")).toBe(true);
+
+    expect(exempt.map((f) => f.pair).sort((a, b) => a - b)).toEqual(
+      ["2026-10-03", "2026-10-17", "2026-10-31"].map(pairEnding).sort((a, b) => a - b),
+    );
+  });
+
+  it("says it is allowed, and names the amount in the house style", () => {
+    const exempt = usFlags.filter((f) => f.type === "exempt_overtime");
+    expect(exempt[0]?.description).toBe(
+      `Overtime of ${formatMoney(1104.48, "USD")} paid to an employee marked Exempt. ` +
+        "This is allowed, but check the FLSA status and the pay item.",
+    );
+  });
+
+  /**
+   * The upload check raises the same sentence before the period lands, and
+   * does not refuse the file: there is nothing wrong with the arithmetic.
+   */
+  it("warns at upload without refusing the file", async () => {
+    const file = "payroll_2026-10-04_to_2026-10-17.csv";
+    loadUs(file);
+
+    const check = await periodsCaller(US_USER).checkData({
+      rows: usRows(file),
+      mappings: usMappingsFor(file),
+      currencyCode: "USD",
+      periodStart: "2026-10-04",
+      periodEnd: "2026-10-17",
+      ...usControlTotals(file),
+    });
+
+    expect(check.valid).toBe(true);
+    expect(check.errors).toEqual([]);
+
+    const found = check.exemptOvertime ?? [];
+    expect(found).toHaveLength(1);
+    expect(found[0]?.employeeId).toBe("PO-0106");
+    expect(found[0]?.overtime).toBeCloseTo(1104.48, 2);
+    expect(found[0]?.overtimeKeys).toEqual(["Overtime Earnings"]);
+  });
+
+  /**
+   * **The Australian year produces none of this.** There is no AU version of
+   * the rule, and no AU register carries an FLSA column — so the gate is the
+   * register rather than the country, and nothing had to be turned off.
+   */
+  it("raises nothing on the Australian year", async () => {
+    const july = AU_MONTHS[0]!;
+    const check = await periodsCaller().checkData({
+      rows: rows(july.file),
+      mappings: mappingsFor(july.file),
+      currencyCode: "AUD",
+      periodStart: july.start,
+      periodEnd: july.end,
+      ...controlTotals(july.file),
+    });
+
+    expect(check.exemptOvertime).toEqual([]);
+  });
+
+  /**
+   * **`Pay Type` is not an exemption** and `Exempt Status` is the same column
+   * under ADP's name. Salaried non-exempt staff are owed overtime, so reading
+   * `Salary` as an exemption would flag every salaried employee who worked an
+   * extra hour and miss the one case the rule exists for.
+   */
+  it("reads the FLSA column under either heading, and Pay Type as neither", () => {
+    expect(suggestColumnRole("FLSA Status", { australian: false })).toEqual({
+      kind: "dimension",
+      name: "FLSA Status",
+    });
+    expect(suggestColumnRole("Exempt Status", { australian: false })).toEqual({
+      kind: "dimension",
+      name: "FLSA Status",
+    });
+    expect(suggestColumnRole("Pay Type", { australian: false })).toEqual({
+      kind: "dimension",
+      name: "Pay Type",
+    });
+
+    expect(flsaStatusOf({ "Pay Type": "Salary" })).toBe("unknown");
+    expect(flsaStatusOf({ "FLSA Status": "Non-exempt" })).toBe("non_exempt");
+  });
+
+  /** Every period of his it touches, on the file page as well. */
+  it("flags the three periods on the Employee File too", async () => {
+    const { file } = await employeeFileCaller(US_USER).get({
+      externalId: "PO-0106",
+      year: 2026,
+      range: "full_year",
+    });
+
+    const exempt = file.flags.filter((f) => f.type === "exempt_overtime");
+    expect(exempt).toHaveLength(3);
+    expect(exempt.every((f) => f.severity === "warning")).toBe(true);
+  });
+});
+
+/**
+ * **Review PR 5.7: the Australian year, which has no hours column.**
+ *
+ * Xero's `Ordinary Hours` is a **money** column and the only quantities on
+ * these registers are `Overtime Hours` and `FTE`, so there is no rate to
+ * compute and the base-pay rule is what applies. It now says what it can — the
+ * FTE either side and whether leave is on the register — and the two planted
+ * mistakes it catches are no longer worded like noise.
+ */
+describe("PR 5.7: the Australian base-pay rule says what it can", () => {
+  /**
+   * **Mistake 5: a month's salary paid twice**, January to February 2027.
+   * 13,173.33 becomes 26,346.66, and the only flag was "Base pay rose 100.0%,
+   * from 13173.33 to 26346.66" — a warning among hundreds.
+   */
+  it("calls QH-1004's doubled salary a critical duplicate payment", () => {
+    const his = auFlags.filter((f) => f.employeeId === "QH-1004" && f.pair === 7);
+    const flag = his.find((f) => f.type === "possible_duplicate_payment");
+
+    expect(flag?.severity).toBe("critical");
+    expect(flag?.description).toContain("Possible duplicate payment");
+    expect(flag?.description).toContain("exactly 2x");
+    expect(flag?.description).toContain(formatMoney(26346.66, "AUD"));
+
+    // One account of the movement: the duplicate outranks the base-pay rule.
+    expect(his.map((f) => f.type)).not.toContain("base_rate_change");
+  });
+
+  /**
+   * **Mistake 4: a rate keyed 64.50 instead of 46.50**, October to November
+   * 2026. The figures are the register's own; "7656.999999999999" was the
+   * binary subtraction printed raw.
+   */
+  it("reads QH-1020's warning in money, with no raw float", () => {
+    const his = auFlags.filter((f) => f.employeeId === "QH-1020" && f.pair === 4);
+    const flag = his.find((f) => f.type === "base_rate_change");
+
+    expect(flag?.severity).toBe("warning");
+    expect(flag?.description).toContain(
+      `from ${formatMoney(7657, "AUD")} to ${formatMoney(10621, "AUD")}`,
+    );
+    expect(flag?.description).toContain("with FTE unchanged at 1.0");
+    // 10621 - 7657 is 2963.9999999999995 in binary, and 7656.999999999999
+    // is what the subtraction used to print.
+    expect(flag?.description).not.toMatch(/\d\.\d{3,}/);
+  });
+
+  /**
+   * **No duplicate flag anywhere else in the year.** Every other employee is
+   * paid the same month after month, which is exactly the series a median is
+   * taken over — so a rule that fired on it would fire on everybody.
+   */
+  it("raises the duplicate flag for nobody else", () => {
+    const duplicates = auFlags.filter((f) => f.type === "possible_duplicate_payment");
+    expect([...new Set(duplicates.map((f) => f.employeeId))]).toEqual(["QH-1004"]);
+  });
+
+  /**
+   * **And no rate flag at all**, because no AU register maps an hours quantity
+   * the rate could be computed from. The pairing answers null rather than
+   * dividing `Ordinary Hours` — which is money — by itself.
+   */
+  it("computes no hourly rate from an Australian register", () => {
+    const rates = auFlags.filter((f) => f.description.includes("Hourly rate"));
+    expect(rates).toEqual([]);
+  });
+});
+
+/**
+ * **Review PR 5.3: the US statutory checks.**
+ *
+ * U1, and the review's own summary of it: Social Security keeps being
+ * withheld and matched for the CEO, PO-0101, after he passes the 2026 wage
+ * base — and he passes it in the fortnight **nobody uploaded**. Clarivo had no
+ * US statutory checks at all, so 3,979.60 of over-withholding each side sat on
+ * the registers with nothing in the product looking at it.
+ *
+ * These assertions read `usChecks`, which is what `checkData` said about each
+ * register **before** it landed. That is the wizard's own order and the only
+ * one the checks mean anything in: year-to-date means the periods uploaded so
+ * far, not the whole year.
+ */
+describe("PR 5.3: the Social Security wage base, and the year nobody finished", () => {
+  type UsReport = NonNullable<CheckResult["usStatutory"]>;
+  type Finding = UsReport["findings"][number];
+
+  const reportFor = (file: string): UsReport => usChecks.get(file)!.usStatutory!;
+
+  /** Every finding of a code, in upload order, with the file that raised it. */
+  const found = (code: Finding["code"]) =>
+    US_FILES.flatMap((file) =>
+      reportFor(file)
+        .findings.filter((f) => f.code === code)
+        .map((f) => ({ file, ...f })),
+    );
+
+  const yearOf = (year: string) => US_FILES.filter((file) => reportFor(file).taxYear === year);
+
+  it("runs on all 48 registers, and says which country and which year", () => {
+    expect(US_FILES.filter((f) => reportFor(f).status === "ran")).toHaveLength(48);
+
+    // Review item 6: the panel carries a basis line, as the Payday Super
+    // report does, and item 4: it says the year was decided by period end.
+    const first = reportFor(US_FILES[0]!);
+    expect(first.basis).toBe("Based on this company being set to the United States.");
+    expect(first.yearNote).toContain("placed by its end date");
+    expect(first.yearNote).toContain("the pay date is what decides");
+  });
+
+  /**
+   * **The review's acceptance, to the period.** The first register over the
+   * base is the one ending 5 Sep 2026 — the fortnight *after* the missing one
+   * — and every register after it is over too, because a year-to-date total
+   * does not come back down.
+   */
+  it("flags PO-0101 in every uploaded 2026 period from the one ending 5 Sep", () => {
+    const his = found("social_security_over_maximum");
+
+    expect(his.map((f) => f.file)).toEqual([
+      "payroll_2026-08-23_to_2026-09-05.csv",
+      "payroll_2026-09-06_to_2026-09-19.csv",
+      "payroll_2026-09-20_to_2026-10-03.csv",
+      "payroll_2026-10-04_to_2026-10-17.csv",
+      "payroll_2026-10-18_to_2026-10-31.csv",
+      "payroll_2026-11-01_to_2026-11-14.csv",
+    ]);
+    expect([...new Set(his.map((f) => f.employeeId))]).toEqual(["PO-0101"]);
+    expect([...new Set(his.map((f) => f.severity))]).toEqual(["critical"]);
+  });
+
+  /**
+   * **USD 3,979.60, counted once.** `over` is the share of the excess this
+   * period added, so the six periods sum to the real figure visible in the
+   * uploaded registers (15,418.60 less the 11,439.00 maximum). The cumulative
+   * `overYearToDate` would sum to 13,835.40, which is the same money counted
+   * six times, and it is the figure a per-period total gets wrong.
+   */
+  it("puts USD 3,979.60 on the year, counting each period's share once", () => {
+    const his = found("social_security_over_maximum");
+    const over = his.reduce((sum, f) => sum + f.over, 0);
+
+    expect(Math.round(over * 100) / 100).toBe(3979.6);
+    expect(his[0]?.over).toBeCloseTo(632.2, 2);
+    expect(his[his.length - 1]?.overYearToDate).toBeCloseTo(3979.6, 2);
+  });
+
+  /**
+   * **The missing fortnight, named.** Every year-to-date figure Clarivo can
+   * compute from an incomplete year is a floor, so the sentence says "at
+   * least" — and it says *which* period is absent, because 9–22 Aug is where
+   * the base was actually crossed and that is the fact a payroll manager needs
+   * to go and look at.
+   */
+  it("names 9–22 Aug 2026 as the fortnight nobody uploaded", () => {
+    const first = found("social_security_over_maximum")[0]!;
+
+    expect(first.message).toBe(
+      `Social Security withheld this year in the uploaded periods is ${formatMoney(12_071.2, "USD")}, ` +
+        `above the 2026 maximum of ${formatMoney(11_439, "USD")} — at least ${formatMoney(632.2, "USD")} over. ` +
+        "The period 9–22 Aug 2026 is not uploaded and is the likely crossing point.",
+    );
+    expect(first.incomplete).toBe(true);
+    expect(reportFor(first.file).gaps).toEqual([{ start: "2026-08-09", end: "2026-08-22" }]);
+
+    // And it reaches the panel, as a warning rather than an error: the figures
+    // are the employer's own and the file is theirs to upload.
+    const check = usChecks.get(first.file)!;
+    expect(check.errors).toEqual([]);
+    expect(check.warnings.some((w) => w.message.includes(`PO-0101: ${first.message}`))).toBe(true);
+  });
+
+  /**
+   * **The employer's half is checked on its own** (review item 2), rather than
+   * assumed to match the employee's. On these registers the two do match,
+   * which is exactly why assuming it would never have been caught — and the
+   * money at stake is both halves, because the employer reclaims both.
+   */
+  it("checks the employer's own column, for the same 3,979.60", () => {
+    const employer = found("employer_social_security_over_maximum");
+
+    expect(employer).toHaveLength(6);
+    expect(Math.round(employer.reduce((sum, f) => sum + f.over, 0) * 100) / 100).toBe(3979.6);
+    expect(employer[0]?.message).toContain("Employer Social Security for this employee");
+    expect(employer[0]?.message).toContain("stops at the same wage base");
+
+    // Both halves on the one period, so `totals.over` is the period's money.
+    const report = reportFor("payroll_2026-11-01_to_2026-11-14.csv");
+    expect(report.totals.critical).toBe(2);
+    expect(report.totals.over).toBeCloseTo(1338.96, 2);
+  });
+
+  /**
+   * **Nobody is flagged in 2025, and PO-0101 is the reason the tolerance
+   * exists.** His 2025 Social Security totals 10,918.21 against a 10,918.20
+   * maximum: one cent, across 26 periods of per-period rounding. Half a cent a
+   * period is 0.13, so the cent is inside it — and a check without that
+   * tolerance would open the year with a critical finding about a cent.
+   */
+  it("flags nobody in the 2025 tax year, including PO-0101's cent", () => {
+    const files = yearOf("2025");
+    expect(files).toHaveLength(26);
+    for (const file of files) expect(reportFor(file).findings).toEqual([]);
+  });
+
+  /**
+   * **No 401(k) flag and no Additional Medicare flag in either year**, which is
+   * the rest of the review's acceptance. PO-0101's deferrals peak at 22,488.28
+   * in 2025 and 20,292.64 in 2026, inside both limits; and the generator
+   * withholds the 0.9% correctly once he passes 200,000, which shows up as his
+   * Medicare column standing above the employer's.
+   */
+  it("raises no deferral and no Additional Medicare finding anywhere", () => {
+    expect(found("elective_deferral_over_limit")).toEqual([]);
+    expect(found("additional_medicare_not_withheld")).toEqual([]);
+  });
+
+  /**
+   * **No cross-over, both directions** — the review's last acceptance line.
+   * The two checks gate on the company first, so an Australian year produces
+   * no US output and an American one produces no Payday Super output, with no
+   * register-shaped coincidence able to turn either on.
+   */
+  it("produces no Payday Super output for the US year", () => {
+    for (const file of US_FILES) {
+      expect(usChecks.get(file)!.paydaySuper?.status).toBe("not_australian");
+      expect(usChecks.get(file)!.paydaySuper?.employees).toEqual([]);
+    }
+  });
+
+  it("produces no US statutory output for the Australian year", () => {
+    for (const month of AU_MONTHS) {
+      const report = checks.get(month.file)!.usStatutory;
+      expect(report?.status).toBe("not_american");
+      expect(report?.findings).toEqual([]);
+      // And no warning either: the AU register carries no OASDI, Medicare or
+      // 401(k) column, so there is nothing a wrong jurisdiction would hide.
+      expect(report?.warnings).toEqual([]);
+      expect(report?.basis).toBe(
+        "Based on this company being set to Australia, not the United States.",
+      );
+    }
+  });
+});
+
+/**
+ * **Review PR 5.4: the employer match stopped while the employee kept
+ * deferring.**
+ *
+ * U3: PO-0104 defers 118.27 in five consecutive periods, 19 Apr to 27 Jun
+ * 2026, and the 401(k) match is 0.00 after months of a match. Nothing looked
+ * at it — the detector's `employer_contribution_missing` pairs **social
+ * security** and nothing else, which is a different rule for a different
+ * thing: a column that was never mapped, rather than a figure that went to
+ * zero in a company that was contributing a fortnight ago.
+ *
+ * The rule has two halves because one period of the gap looks different from
+ * the other four. Pairwise, only the period it stopped in has a non-zero
+ * previous match; the remaining four are zero on both sides and look
+ * ordinary. The Employee File's series is what sees those.
+ */
+describe("PR 5.4: the employer 401(k) match that stopped", () => {
+  /** The pair whose **current** period is the one ending on this date. */
+  const pairEnding = (end: string) => US_FILES.findIndex((f) => f.endsWith(`_to_${end}.csv`));
+
+  it("flags PO-0104 once in the comparison, in the period it stopped", () => {
+    const stopped = usFlags.filter((f) => f.type === "employer_match_stopped");
+
+    expect(stopped).toHaveLength(1);
+    expect(stopped[0]?.employeeId).toBe("PO-0104");
+    expect(stopped[0]?.severity).toBe("warning");
+    expect(stopped[0]?.pair).toBe(pairEnding("2026-05-02"));
+  });
+
+  it("names both figures in the house style, with no raw float", () => {
+    const flag = usFlags.find((f) => f.type === "employer_match_stopped");
+
+    expect(flag?.description).toBe(
+      `The employee is still deferring ${formatMoney(118.27, "USD")} to a retirement plan, ` +
+        `but the employer contribution has gone from ${formatMoney(122.27, "USD")} to ` +
+        `${formatMoney(0, "USD")}. Check the plan's match formula and the pay item.`,
+    );
+    expect(flag?.description).not.toMatch(/d.d{3,}/);
+  });
+
+  /**
+   * **All five periods**, which is the review's acceptance and the half the
+   * comparison cannot give. Four of them are zero on both sides, so a pairwise
+   * rule sees nothing in them at all.
+   */
+  it("flags all five periods on the Employee File", async () => {
+    const { file } = await employeeFileCaller(US_USER).get({
+      externalId: "PO-0104",
+      year: 2026,
+      range: "full_year",
+    });
+
+    const gaps = file.flags.filter((f) => f.type === "employer_match_stopped");
+    expect(gaps).toHaveLength(5);
+    expect(gaps.every((f) => f.severity === "warning")).toBe(true);
+    expect(gaps[0]?.description).toBe(
+      `The employee deferred ${formatMoney(118.27, "USD")} to a retirement plan in this ` +
+        "period with no employer contribution beside it, in a range where other periods have both.",
+    );
+  });
+
+  /**
+   * **Nobody else, in either year.** Twenty of the fifty US employees never
+   * defer at all, and a rule that fired on them would be a rule about
+   * somebody else's plan design — which is what the "other periods had both"
+   * condition is for.
+   */
+  it("flags nobody else in the US year, and nobody at all in the Australian one", async () => {
+    const stopped = usFlags.filter((f) => f.type === "employer_match_stopped");
+    expect([...new Set(stopped.map((f) => f.employeeId))]).toEqual(["PO-0104"]);
+
+    // No AU version of the pairing, and nothing to turn off: salary sacrifice
+    // is `other_deduction` and the compulsory guarantee is
+    // `social_security_employer`, so an Australian register pairs nothing.
+    expect(auFlags.filter((f) => f.type === "employer_match_stopped")).toEqual([]);
+
+    const { file } = await employeeFileCaller().get({
+      externalId: "QH-1045",
+      year: 2026,
+      range: "full_year",
+    });
+    expect(file.flags.filter((f) => f.type === "employer_match_stopped")).toEqual([]);
+  });
+});
+
+/**
+ * **Review PR 5.8: the Payday Super results are kept, and the pay date is
+ * recorded.**
+ *
+ * Only the wizard's `checkData` ran the check and nothing stored it, so the
+ * moment the modal closed the year's findings existed nowhere: no panel could
+ * read them, and re-opening the page showed nothing. And with no pay date
+ * there was no due date either — the spec's section 4.2 starts the clock on
+ * the day the employee is **paid**.
+ */
+describe("PR 5.8: the stored super position, and the pay date", () => {
+  const panel = () => annualCaller().getSuperCompliance({ year: 2026 });
+
+  /**
+   * The money, which is what the owner reads. The answer key puts the three
+   * super mistakes at AUD 11,312.46 together; the check calls 10,584.31
+   * outright and leaves 728.15 resting on whether leave loading counts towards
+   * qualifying earnings, which the ATO's draft guidance has not finalised.
+   *
+   * The two are kept apart all the way through — two columns on the check row,
+   * two totals here — because they are different claims. `exposure` is the sum,
+   * for the tile that asks "how much is at stake".
+   */
+  it("reports 10,584.31 certain plus up to 728.15, together 11,312.46", async () => {
+    const report = await panel();
+
+    expect(report.totals.shortfall).toBeCloseTo(10_584.31, 2);
+    expect(report.totals.uncertainShortfall).toBeCloseTo(728.15, 2);
+    expect(report.totals.exposure).toBeCloseTo(11_312.46, 2);
+  });
+
+  /**
+   * **It survives the page reload**, which is the whole point: these figures
+   * come from `payday_super_checks`, written at ingest, not from re-running the
+   * check on rows the browser happens to still hold.
+   */
+  it("still shows QH-1008's 57.50 in July, read back from the database", async () => {
+    const report = await panel();
+    const july = report.periods.find((p) => p.periodEnd === "2026-07-31");
+
+    expect(july?.status).toBe("ran");
+    expect(july?.financialYear).toBe("2026-27");
+    expect(july?.chargePercentage).toBe(12);
+
+    const his = report.findings.filter(
+      (f) => f.payrollPeriodId === july?.payrollPeriodId && f.employeeExternalId === "QH-1008",
+    );
+    expect(his).toHaveLength(1);
+    expect(his[0]?.shortfall).toBeCloseTo(57.5, 2);
+    expect(his[0]?.outcome).toBe("below");
+  });
+
+  /** Twelve periods checked, and every one of them actually ran. */
+  it("has a stored check for all twelve months and none unchecked", async () => {
+    const report = await panel();
+
+    expect(report.totals.periods).toBe(12);
+    expect(report.totals.ran).toBe(12);
+    expect(report.uncheckedPeriods).toBe(0);
+    expect(report.periods.map((p) => p.periodEnd)).toEqual(AU_MONTHS.map((m) => m.end));
+  });
+
+  /**
+   * **The per-month counts are the same ones `checkData` reported**, from the
+   * stored rows rather than the live check. If these two ever disagreed, one of
+   * them would be measuring a different register from the one that landed.
+   */
+  it("agrees with what the wizard showed, month by month", async () => {
+    const report = await panel();
+
+    expect(report.periods.map((p) => p.below)).toEqual([1, 2, 2, 2, 2, 2, 8, 31, 31, 27, 31, 31]);
+    expect(report.periods[6]?.uncertain).toBe(21);
+  });
+
+  /**
+   * **The due date, and the three things it refuses to say.** Counting Monday
+   * to Friday from Monday 3 August: 4, 5, 6, 7, 10, 11, 12 August. It is the
+   * **earliest** the window can close, because a whole-of-State public holiday
+   * moves it later and Clarivo has no holiday calendar — so the sentence says
+   * so, says "received by the fund", and never says anything was late.
+   */
+  it("counts seven business days from the pay date, and qualifies it", async () => {
+    const report = await panel();
+    const july = report.periods.find((p) => p.periodEnd === "2026-07-31");
+
+    expect(july?.payDate).toBe("2026-08-03");
+    expect(july?.due?.dueDate).toBe("2026-08-12");
+    expect(july?.due?.extendedDueDate).toBe("2026-08-31");
+    expect(july?.due?.message).toContain("at the earliest");
+    expect(july?.due?.message).toContain("received by the fund");
+    expect(july?.due?.message).not.toMatch(/paid late|overdue|breach/i);
+  });
+
+  /**
+   * **And no due date where no pay date was given**, which is eleven of the
+   * twelve here and every period uploaded before migration 0015. A date
+   * counted from the period end would be a confident wrong deadline.
+   */
+  it("reports no due date for the months with no pay date", async () => {
+    const report = await panel();
+
+    expect(report.periodsWithoutPayDate).toBe(11);
+    for (const period of report.periods) {
+      if (period.periodEnd === "2026-07-31") continue;
+      expect(period.payDate, `${period.periodEnd} has a pay date`).toBeNull();
+      expect(period.due, `${period.periodEnd} has a due date`).toBeNull();
+    }
+  });
+
+  /**
+   * **Every employee row the panel can open**, and only the three outcomes
+   * worth storing. An `at_or_above` row is the absence of a finding: it is
+   * counted on the check row, and a row a fortnight per employee to record
+   * that nothing happened would be the largest table in the product.
+   */
+  it("stores the below, uncertain and not-checkable rows and nothing else", async () => {
+    const report = await panel();
+
+    const outcomes = new Set(report.findings.map((f) => f.outcome));
+    expect([...outcomes].sort()).toEqual(["below", "uncertain"]);
+    expect(report.findings.filter((f) => f.outcome === "below")).toHaveLength(
+      report.periods.reduce((t, p) => t + p.below, 0),
+    );
+    expect(report.findings.filter((f) => f.outcome === "uncertain")).toHaveLength(21 + 1);
+
+    // The columns the answer rests on travel with it: "uncertain" without them
+    // is a figure nobody can act on.
+    const uncertain = report.findings.find((f) => f.outcome === "uncertain");
+    expect(uncertain?.uncertainKeys.length ?? 0).toBeGreaterThan(0);
+  });
+
+  /**
+   * **Nothing stored for a company the check does not run for.** The US year
+   * has 48 registers, no super column and no Australian anything, so its
+   * twelve checks record `no_super_column` and not one finding — which is not
+   * the same as a clean position, and reads differently on the panel.
+   */
+  it("stores the US year's checks as not run, with no findings", async () => {
+    const report = await annualCaller(US_USER).getSuperCompliance({ year: 2026 });
+
+    expect(report.findings).toEqual([]);
+    expect(report.totals.shortfall).toBe(0);
+    expect(report.totals.ran).toBe(0);
+    expect(report.totals.periods).toBeGreaterThan(0);
+    expect(new Set(report.periods.map((p) => p.status))).toEqual(new Set(["not_australian"]));
+  });
+});
+
+/**
+ * **Review PR 5.9: a joiner or a leaver paid for the whole period.**
+ *
+ * Every row in both years carries a hire and a termination date, and nothing
+ * compared the pay with the days employed. A starter or a leaver paid a full
+ * period is one of the commonest overpayments in payroll and the one every
+ * other rule here is blind to: for a joiner the amount is *lower* than a full
+ * period, so no movement test fires, and the register reconciles because the
+ * money really was paid.
+ *
+ * **The measure is working days, Monday to Friday.** Both sample years prorate
+ * on that basis and the arithmetic matches to the cent — 15 part periods in the
+ * Australian year, 11 across the 48 US registers, and the rule is silent on all
+ * 26. A calendar-day rule would raise three findings against the August 2026
+ * joiners alone, who started on a **Monday** and so worked every working day of
+ * the month.
+ *
+ * The rule has two halves because a joiner is invisible pairwise — there is no
+ * previous row at all — so `employee/flags.ts` owns the series half and
+ * `anomaly-detector.ts` the leaver half, both over `part-period.ts`'s one
+ * arithmetic and one sentence.
+ */
+describe("PR 5.9: a part period paid as a whole one", () => {
+  /** The distinct ids behind the Australian year's 15 part periods. */
+  const AU_PART_PERIOD_IDS = [
+    "QH-1013",
+    "QH-1018",
+    "QH-1024",
+    "QH-1026",
+    "QH-1031",
+    "QH-1045",
+    "QH-1046",
+    "QH-1047",
+    "QH-1048",
+    "QH-1049",
+    "QH-1050",
+    "QH-1051",
+    "QH-1052",
+    "QH-1053",
+  ] as const;
+
+  /**
+   * **The leaver half, across both years.** Eleven Australian comparisons and
+   * 47 US ones, every one of them with both period windows supplied, and not
+   * one finding — because every final pay in both registers is prorated.
+   */
+  it("says nothing about either year's comparisons", () => {
+    expect(auFlags.filter((f) => f.type === "part_period_overpaid")).toEqual([]);
+    expect(usFlags.filter((f) => f.type === "part_period_overpaid")).toEqual([]);
+  });
+
+  /**
+   * **The review's own reason, pinned.** The three August 2026 joiners started
+   * on Monday 3 August; the 1st and 2nd are a Saturday and a Sunday, so they
+   * were employed for all 21 of the month's working days. This is the
+   * assertion that stops the measure being quietly changed to calendar days:
+   * 29/31 would make their share 0.935 and raise three findings against a
+   * register that is right.
+   */
+  it("gives the August 2026 joiners a share of exactly 1", () => {
+    const august = { start: "2026-08-01", end: "2026-08-31" };
+    expect(countWorkingDays(august.start, august.end)).toBe(21);
+
+    const share = workingDayShare(august, { hireDate: "2026-08-03" });
+    expect(share?.employedDays).toBe(21);
+    expect(share?.periodDays).toBe(21);
+    expect(share?.share).toBe(1);
+  });
+
+  /**
+   * **The series half, over every part period in the Australian year.** Each
+   * id's whole file, so a flag raised on any slot of it would show up here —
+   * including QH-1018, whose two spells are a leaver in September 2026 and a
+   * different person hired on Monday 1 February 2027.
+   */
+  it("says nothing on the Employee File for any of the year's part periods", async () => {
+    for (const externalId of AU_PART_PERIOD_IDS) {
+      const { file } = await employeeFileCaller().get({
+        externalId,
+        year: 2026,
+        range: "full_year",
+      });
+      expect(
+        file.flags.filter((f) => f.type === "part_period_overpaid"),
+        `${externalId} raised a part-period flag`,
+      ).toEqual([]);
+    }
+  }, 120_000);
+
+  /**
+   * **A modified copy, which is the acceptance criterion.** Ella Whitford
+   * (QH-1048) was hired on 6 October 2026 and the register pays her
+   * 7,340.91 — `8,500.00 x 19/22`, where 8,500.00 is her November base. Paid
+   * the full 8,500.00 for that part month instead, the file states both figures
+   * and the days behind them.
+   *
+   * Its own company, with October and November alone: the point is the rule,
+   * not a second copy of the year. PAYG is held at the register's own figure
+   * and net moved with gross, so the modified October still reconciles and
+   * still passes the gate — a register the gate refused would prove nothing.
+   */
+  it("flags Ella Whitford's October when her base is a full period's", async () => {
+    const PART_USER = "clerk_review_part_period";
+    const user = await ensureUser(ctx.db, PART_USER, {
+      email: "review-part-period@example.test",
+    });
+    await ctx.db.execute(sql`
+      UPDATE companies
+         SET currency_code = 'AUD',
+             settings = COALESCE(settings, '{}'::jsonb) || '{"country":"AU"}'::jsonb
+       WHERE id = ${user.companyId}
+    `);
+    await annualCaller(PART_USER).setFiscalStartMonth({ month: 7 });
+
+    const october = AU_MONTHS[3]!;
+    const november = AU_MONTHS[4]!;
+    expect(october.start).toBe("2026-10-01");
+    expect(november.start).toBe("2026-11-01");
+
+    const num = (v: unknown) => Number(String(v ?? "").replace(/[^0-9.-]/g, "")) || 0;
+    const FULL_BASE = 8500;
+
+    // Her November base, in October. Net moves with gross so the row still
+    // balances; the super contribution moves with it so the Payday Super check
+    // has nothing to say about a change this test is not about.
+    const modified = rows(october.file).map((row) =>
+      row["Employee ID"] === "QH-1048"
+        ? {
+            ...row,
+            "Ordinary Hours": FULL_BASE.toFixed(2),
+            "Gross Earnings": FULL_BASE.toFixed(2),
+            "Net Pay": (FULL_BASE - num(row["PAYG Withholding"])).toFixed(2),
+            "Superannuation Guarantee Contribution": (FULL_BASE * 0.12).toFixed(2),
+          }
+        : row,
+    );
+
+    let gross = 0;
+    let net = 0;
+    for (const row of modified) {
+      gross += num(row["Gross Earnings"]);
+      net += num(row["Net Pay"]);
+    }
+
+    const octoberLanded = await periodsCaller(PART_USER).ingest({
+      rows: modified,
+      mappings: mappingsFor(october.file),
+      currencyCode: "AUD",
+      periodStart: october.start,
+      periodEnd: october.end,
+      controlTotalGross: Math.round(gross * 100) / 100,
+      controlTotalNet: Math.round(net * 100) / 100,
+      periodType: "monthly" as const,
+      filename: "october-modified.csv",
+      payDate: null,
+    });
+    expect(octoberLanded.periodId).toBeTruthy();
+
+    await periodsCaller(PART_USER).ingest({
+      rows: rows(november.file),
+      mappings: mappingsFor(november.file),
+      currencyCode: "AUD",
+      periodStart: november.start,
+      periodEnd: november.end,
+      ...controlTotals(november.file),
+      periodType: "monthly" as const,
+      filename: path.basename(november.file),
+      payDate: null,
+    });
+
+    const { file } = await employeeFileCaller(PART_USER).get({
+      externalId: "QH-1048",
+      year: 2026,
+      range: "full_year",
+    });
+
+    const flags = file.flags.filter((f) => f.type === "part_period_overpaid");
+    expect(flags).toHaveLength(1);
+    expect(flags[0]?.severity).toBe("warning");
+
+    // The whole sentence, in the house money style: the review's acceptance is
+    // the second half of it.
+    expect(flags[0]?.description).toBe(
+      "Hired 6 Oct 2026, so this period covers 19 of its 22 working days — but base pay is " +
+        `${formatMoney(8500, "AUD")}, which is a full period's: 19/22 working days = ` +
+        `${formatMoney(7340.91, "AUD")} expected; ${formatMoney(1159.09, "AUD")} over.`,
+    );
+
+    // On the October slot, not the November one it measured against.
+    const octoberSlot = file.slots.find((slot) =>
+      slot.runs.some((run) => run.periodStart === "2026-10-01"),
+    );
+    expect(flags[0]?.slotIndex).toBe(octoberSlot?.slot.index);
+  }, 120_000);
 });

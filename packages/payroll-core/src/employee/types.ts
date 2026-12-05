@@ -187,6 +187,18 @@ export interface EmployeeStatus {
   slotLabel: string | null;
   slotIndex: number | null;
   /**
+   * The termination date this range knows about (review PR 5.2), or null.
+   *
+   * `left` from presence alone can only ever mean "absent from the latest
+   * register", which is the period **after** the last payment — so a leaver
+   * read `Left BW14` with the date that explains it nowhere on the screen.
+   * Both facts are on the status now: `Left 12 Jun 2026 · last paid BW12`.
+   *
+   * Null on every other kind, and null for a leaver whose register maps no
+   * termination-date column, which is the case the slot label still covers.
+   */
+  terminationDate: string | null;
+  /**
    * Spec 7.12: the same id carrying a materially different name after a gap.
    * Detected and reported, never resolved — a recycled staff number is a
    * different person, and merging their year is worse than splitting it.

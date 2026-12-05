@@ -84,17 +84,22 @@ export type PaydaySuperStatus =
 
 export type PaydaySuperWarningCode =
   /**
-   * The register carries a superannuation column but the company currency is
-   * not AUD. Section 1.1: a silent no-op here is the worse failure of the two
-   * directions, because the employer with the real obligation gets nothing and
-   * never learns why.
+   * The register carries a superannuation column but Clarivo does not read the
+   * company as Australian. Section 1.1: a silent no-op here is the worse
+   * failure of the two directions, because the employer with the real
+   * obligation gets nothing and never learns why.
+   *
+   * Review PR 5.1 renamed this from `super_column_without_aud`: the gate is
+   * the country when one is stored and the currency only when none is, so a
+   * code naming the currency described one of the two reasons. The message
+   * carries `australianBasis`, which names whichever it was.
    */
-  | "super_column_without_aud"
+  | "super_column_not_australian"
   /**
-   * The company reports in AUD but nothing on the register is a super column,
-   * so the check cannot run. Normal, and not a breach.
+   * Clarivo reads the company as Australian but nothing on the register is a
+   * super column, so the check cannot run. Normal, and not a breach.
    */
-  | "aud_without_super_column";
+  | "australian_without_super_column";
 
 export interface PaydaySuperWarning {
   code: PaydaySuperWarningCode;
@@ -144,8 +149,20 @@ export interface PaydaySuperReport {
     qualifyingEarnings: number;
     expected: number;
     actual: number;
-    /** The sum of the positive shortfalls only. */
+    /** The sum of the positive shortfalls on `below` employees only. */
     shortfall: number;
+    /**
+     * The same sum over the `uncertain` ones (review PR 5.8).
+     *
+     * Kept apart from `shortfall` because it is a different claim: these are
+     * the employees whose answer flips on a column the register cannot settle,
+     * and `shortfall` is measured on the **high** basis, the one where every
+     * uncertain component counts — `docs/AU_PAYROLL_SPEC.md` section 5.5's
+     * default. So the pair reads "certain X, plus up to Y if leave loading
+     * counts", which is what the compliance panel says and is the only
+     * wording that does not resolve a question the ATO has not finalised.
+     */
+    uncertainShortfall: number;
     below: number;
     uncertain: number;
     atOrAbove: number;
@@ -259,6 +276,7 @@ export function runPaydaySuperCheck(input: PaydaySuperInput): PaydaySuperReport 
       expected: 0,
       actual: 0,
       shortfall: 0,
+      uncertainShortfall: 0,
       below: 0,
       uncertain: 0,
       atOrAbove: 0,
@@ -271,10 +289,11 @@ export function runPaydaySuperCheck(input: PaydaySuperInput): PaydaySuperReport 
     if (superKeys.length > 0) {
       // The worse of the two failures, so it is loud. Section 1.1.
       warnings.push({
-        code: "super_column_without_aud",
+        code: "super_column_not_australian",
         message:
-          `This register has a superannuation column (${superKeys.join(", ")}), but the company currency ` +
-          `is not ${AU_CURRENCY_CODE}. Set it to ${AU_CURRENCY_CODE} to enable the Payday Super check.`,
+          `This register has a superannuation column (${superKeys.join(", ")}), but Clarivo does not ` +
+          `read this company as Australian. ${basis} Set the country in Settings to enable the ` +
+          `Payday Super check.`,
       });
     }
     return empty(
@@ -285,7 +304,7 @@ export function runPaydaySuperCheck(input: PaydaySuperInput): PaydaySuperReport 
 
   if (superKeys.length === 0) {
     warnings.push({
-      code: "aud_without_super_column",
+      code: "australian_without_super_column",
       message:
         "This register has no employer superannuation column, so the 12% check could not be run. " +
         "Employer super is often paid from a separate process and does not appear on the pay register.",
@@ -521,6 +540,7 @@ export function runPaydaySuperCheck(input: PaydaySuperInput): PaydaySuperReport 
     expected: round(sum(counted.map((e) => e.expected))),
     actual: round(sum(counted.map((e) => e.actual))),
     shortfall: round(sum(below.map((e) => e.shortfall))),
+    uncertainShortfall: round(sum(uncertain.map((e) => Math.max(0, e.shortfall)))),
     below: below.length,
     uncertain: uncertain.length,
     atOrAbove: employees.filter((e) => e.outcome === "at_or_above").length,

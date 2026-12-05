@@ -9,6 +9,7 @@ import { aggregateResults, computeCompanyNotes } from "./aggregator";
 import { roundToMinorUnits, smallestUnit } from "./money";
 import { detectLifeEvent, lifeEventNote, type PeriodWindow } from "./life-events";
 import { minorUnits } from "./money";
+import { detectPaidAfterTermination } from "./termination-pay";
 
 export interface ComparisonResult {
   results: ComparisonOutput[];
@@ -120,6 +121,25 @@ export interface ComparisonOptions {
    * history only ever makes the result noisier, never quieter.
    */
   variablePayHistory?: Readonly<Record<string, readonly number[]>>;
+  /**
+   * **Base pay in the periods before the pair**, per employee id, newest
+   * first (review PR 5.7).
+   *
+   * Only the duplicate-payment rule reads it, as the sample for a median.
+   * See `AnomalyOptions.basePayHistory`: with no history the rule cannot
+   * reach its two samples and stays silent, which is the safe direction for
+   * an option a pure test will not pass.
+   */
+  basePayHistory?: Readonly<Record<string, readonly number[]>>;
+  /**
+   * How to print an amount in a flag. `apps/web` passes the same
+   * `formatMoney` the cards use, so a finding reads "USD 2,358.98" rather
+   * than "2358.98" (review PR 5.2; PR 7.2 extends it to the rest).
+   *
+   * Omitted, amounts print with two decimals and no code, which is what every
+   * flag did before.
+   */
+  formatMoney?: (amount: number) => string;
 }
 
 type AnomalyFlag = NonNullable<ComparisonOutput["anomalyFlags"]>[number];
@@ -144,24 +164,40 @@ type AnomalyFlag = NonNullable<ComparisonOutput["anomalyFlags"]>[number];
 function applyLifeEvent(
   flags: readonly AnomalyFlag[],
   event: ReturnType<typeof detectLifeEvent>,
-  previousPeriodLabel?: string,
+  current: EmployeeRecord | null,
+  opts: ComparisonOptions,
 ): AnomalyFlag[] {
   const extra: AnomalyFlag[] = [];
 
-  // Paid after the termination date had passed: either an overpayment to
-  // recover or a wrong date. Raised here because nothing else looks at the
-  // relationship between a date and a period window.
-  if (event.paidAfterTermination) {
+  /**
+   * Paid after the termination date had passed: either an overpayment to
+   * recover or a wrong date. Raised here because nothing else looks at the
+   * relationship between a date and a period window.
+   *
+   * **Review PR 5.2** moved the rule into `termination-pay.ts` so the upload
+   * check and the Employee File raise the same finding, and split the
+   * severity: critical when the payment includes time worked, a warning when
+   * every component on it is one a later run can legitimately carry. The old
+   * sentence named the raw ISO date and no amount at all, so the reader could
+   * not tell USD 4,862.15 of worked time from a leave payout.
+   */
+  const paidAfter =
+    current !== null && opts.currentPeriod !== undefined
+      ? detectPaidAfterTermination(current, opts.currentPeriod, {
+          formatMoney: opts.formatMoney,
+        })
+      : null;
+  if (paidAfter !== null) {
     extra.push({
       type: "paid_after_termination",
-      severity: "critical",
-      description: `Paid in this period although the termination date is ${event.terminationDate}, which is before it began.`,
+      severity: paidAfter.severity,
+      description: paidAfter.description,
     });
   }
 
   if (event.lifeEvent === null) return [...flags, ...extra];
 
-  const note = lifeEventNote(event, previousPeriodLabel);
+  const note = lifeEventNote(event, opts.previousPeriodLabel);
 
   const rewritten = flags.map((flag) => {
     if (flag.severity === "critical") return flag;
@@ -267,9 +303,16 @@ export function runComparison(
       decimals,
       categoryOf: opts.categoryOf,
       variablePayHistory: opts.variablePayHistory?.[comparisonOutput.employeeExternalId],
+      basePayHistory: opts.basePayHistory?.[comparisonOutput.employeeExternalId],
+      formatMoney: opts.formatMoney,
+      // The two windows, for the part-period rule's leaver half (review PR
+      // 5.9). The same pair `detectLifeEvent` already reads above, so a
+      // caller that supplies neither gets the quieter result from both.
+      currentPeriod: opts.currentPeriod,
+      previousPeriod: opts.previousPeriod,
     });
 
-    const anomalyFlags = applyLifeEvent(detected, event, opts.previousPeriodLabel);
+    const anomalyFlags = applyLifeEvent(detected, event, pair.current, opts);
 
     comparisonOutput.anomalyFlags = anomalyFlags.length > 0 ? anomalyFlags : null;
 

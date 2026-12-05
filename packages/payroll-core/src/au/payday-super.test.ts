@@ -56,17 +56,41 @@ describe("gate 1 — the company", () => {
    * here means the employer with the real obligation gets nothing and never
    * learns why. `companies.currency_code` defaults to `'USD'`, so this is the
    * likelier case in practice.
+   *
+   * Review PR 5.1: the warning names whichever signal closed the gate, by
+   * carrying `australianBasis`, and points at the country — which is the
+   * answer, where the currency was only ever the proxy.
    */
-  it("warns, loudly, when a super column meets a non-AUD currency", () => {
+  it("warns, loudly, when a super column meets a company it cannot read as Australian", () => {
     const report = run({ company: { currencyCode: "USD" } });
     expect(report.warnings).toEqual([
       {
-        code: "super_column_without_aud",
+        code: "super_column_not_australian",
         message:
-          "This register has a superannuation column (Superannuation Guarantee), but the company currency " +
-          "is not AUD. Set it to AUD to enable the Payday Super check.",
+          "This register has a superannuation column (Superannuation Guarantee), but Clarivo does not " +
+          "read this company as Australian. Based on this company reporting in USD rather than AUD. " +
+          "Set the country in Settings to enable the Payday Super check.",
       },
     ]);
+  });
+
+  /**
+   * The other direction, and the one the currency proxy got wrong: an
+   * Australian company that reports in USD. The country is stored, so it wins,
+   * and the check runs.
+   */
+  it("runs for a company set to Australia whatever it reports in", () => {
+    const report = run({ company: { country: "AU", currencyCode: "USD" } });
+    expect(report.status).toBe("ran");
+    expect(report.basis).toBe("Based on this company being set to Australia.");
+  });
+
+  /** And a New Zealand company reporting in AUD does not get it. */
+  it("does not run for a company set to another country, whatever it reports in", () => {
+    const report = run({ company: { country: "NZ", currencyCode: "AUD" } });
+    expect(report.status).toBe("not_australian");
+    expect(report.warnings[0]?.code).toBe("super_column_not_australian");
+    expect(report.warnings[0]?.message).toContain("set to NZ, not Australia");
   });
 
   it("states its basis even when it refuses, so a reader can correct it", () => {
@@ -114,7 +138,7 @@ describe("gate 2 — the register", () => {
     expect(report.status).toBe("no_super_column");
     expect(report.totals.below).toBe(0);
     expect(report.message).toContain("often paid from a separate process");
-    expect(report.warnings.map((w) => w.code)).toEqual(["aud_without_super_column"]);
+    expect(report.warnings.map((w) => w.code)).toEqual(["australian_without_super_column"]);
   });
 
   it("does not mistake an employer additional contribution for the guarantee", () => {
@@ -501,6 +525,7 @@ describe("tolerance and totals (spec 7.5)", () => {
       expected: 960,
       actual: 880,
       shortfall: 80,
+      uncertainShortfall: 0,
       below: 1,
       uncertain: 0,
       atOrAbove: 1,

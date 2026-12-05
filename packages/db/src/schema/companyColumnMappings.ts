@@ -28,6 +28,16 @@ export const companyColumnMappings = pgTable("company_column_mappings", {
    */
   snapshotField: varchar("snapshot_field", { length: 40 }),
   dimensionName: varchar("dimension_name", { length: 100 }),
+  /**
+   * Review PR 5.8, migration 0015: a third role, for a column that states a
+   * fact about the **period** rather than about a person. Closed set, today
+   * `pay_date` alone, with a CHECK and a zod enum at the edge.
+   *
+   * Not a member of `snapshotField`: that set is the column names on
+   * `employee_snapshots`, and a pay date is not one. Mutually exclusive with
+   * both columns above, enforced in the database — a column is one thing.
+   */
+  periodField: varchar("period_field", { length: 40 }),
   isAiSuggested: boolean("is_ai_suggested").default(false).notNull(),
   createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
 });

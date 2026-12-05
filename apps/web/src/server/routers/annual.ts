@@ -54,6 +54,9 @@ import {
 import { CategoryEnum } from "../categories";
 import { buildAnnualWorkbook, annualWorkbookSheets } from "../export/annual-workbook";
 import { limitInsightGeneration } from "../rate-limit";
+// Review PR 5.8: the stored Payday Super check, read back for the panel.
+import { readSuperCompliance, countPeriodsWithoutCheck } from "../payday-super";
+import { countryOfSettings } from "../company-jurisdiction";
 
 const PeriodTypeSchema = z.enum(["monthly", "weekly", "bi_monthly", "bi_weekly"]);
 const ForecastMethodSchema = z.enum(["run_rate", "average", "prior_year"]);
@@ -1254,6 +1257,80 @@ export const annualRouter = router({
       return {
         componentKey: input.componentKey,
         category: classifyComponentWithReason(input.componentKey).category,
+      };
+    }),
+
+  /**
+   * **The superannuation compliance panel** (review PR 5.8).
+   *
+   * Reads the checks `ingest` stored, for one fiscal year. Its own procedure
+   * rather than part of `getSummary`, because that one is asserted at exactly
+   * two batched round trips and a third would fail the test rather than
+   * quietly cost a request — and because this is a different question with a
+   * different cadence: it changes when a period lands, not when somebody
+   * changes the year selector.
+   *
+   * A `memberProcedure`. It names employees, which is the same exposure
+   * `comparisons.getById` already has for every signed-in member — the
+   * decision of 5 December 2026, which `CLAUDE.md` records. A viewer who can
+   * see the annual dashboard can see which employees the register shows short
+   * of 12%, which is the whole point of a compliance panel.
+   *
+   * **Three facts, kept apart.** The certain shortfall; what rests on whether
+   * leave loading counts towards qualifying earnings, which the ATO's draft
+   * guidance has not finalised; and the periods that have no stored check at
+   * all, which is every period uploaded before migration 0015. Reporting a
+   * clean position for an unchecked year would be a clean bill of health
+   * nobody earned.
+   */
+  getSuperCompliance: memberProcedure
+    .input(
+      z.object({
+        year: z.number().int().min(2000).max(2100),
+        currency: CurrencyCodeSchema.optional(),
+      }),
+    )
+    .query(async ({ ctx, input }) => {
+      const [companyRow] = await ctx.db
+        .select({ settings: companies.settings, currencyCode: companies.currencyCode })
+        .from(companies)
+        .where(eq(companies.id, ctx.companyId));
+
+      const settings = (companyRow?.settings ?? {}) as { fiscalStartMonth?: number };
+      // The country lives in `settings`, and `countryOfSettings` is the one
+      // reader of it — so an Australian company whose year starts in July gets
+      // a July year here without a second rule for it (review PR 5.1).
+      const fiscalStartMonth = resolveFiscalStartMonth(settings.fiscalStartMonth, {
+        country: countryOfSettings(companyRow?.settings),
+        currencyCode: companyRow?.currencyCode ?? null,
+      });
+      // The year boundary comes from `fiscal.ts`, like every other year rule.
+      const interval = fiscalYearInterval(input.year, fiscalStartMonth);
+      const scope = {
+        companyId: ctx.companyId,
+        from: interval.start,
+        to: interval.end,
+        currencyCode: input.currency?.toUpperCase(),
+      };
+
+      const [report, unchecked] = await Promise.all([
+        readSuperCompliance(ctx.db, scope),
+        countPeriodsWithoutCheck(ctx.db, scope),
+      ]);
+
+      return {
+        ...report,
+        year: input.year,
+        fiscalStartMonth,
+        from: interval.start,
+        to: interval.end,
+        currency: input.currency?.toUpperCase() ?? companyRow?.currencyCode ?? "USD",
+        /**
+         * Periods in range with no stored check. Not zero-shortfall: a period
+         * uploaded before 0015 was never checked, and saying nothing about it
+         * is the only honest answer. Re-uploading it fills it in.
+         */
+        uncheckedPeriods: unchecked,
       };
     }),
 

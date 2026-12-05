@@ -1,6 +1,12 @@
 import type { EmployeeRecord, ComparisonOutput } from "./types";
 import { smallestUnit, DEFAULT_MINOR_UNITS } from "./money";
 import { classifyComponent } from "./annual/classify";
+import { detectExemptOvertime } from "./us/exempt-overtime";
+import { detectMatchStopped } from "./us/retirement-match";
+import { hourlyRateMovement, type HourlyRateMovement } from "./hourly-rate";
+import { basePayOf, detectPartPeriodPay, workingDayShare } from "./part-period";
+import type { PeriodWindow } from "./life-events";
+import { classifyComponentWithReason } from "./annual/classify";
 import type { Category } from "./annual/types";
 
 /**
@@ -109,6 +115,57 @@ export interface AnomalyOptions {
    * direction for an option a pure test will not pass.
    */
   variablePayHistory?: readonly number[];
+  /**
+   * **This employee's base pay in the periods before the pair**, newest
+   * first — the `base_salary` total of each, from however many the caller
+   * has (review PR 5.7).
+   *
+   * Only the duplicate-payment rule reads it, and only as the sample for a
+   * median: a month's salary paid twice is 2x the median of the months
+   * before it, which is a fact about the series and not about the pair. The
+   * previous period's own base joins the sample here, so a caller supplies
+   * the periods **before** the pair and nothing else.
+   *
+   * **Two samples at least, or the rule does not fire.** PO-0402 goes from
+   * 870.00 to 1,740.00 — exactly 2x — because his first period was a half
+   * period, and his second is his first full one. With the pair itself
+   * supplying one sample, a caller with no history cannot reach two, so
+   * that period is skipped without the rule needing to know what a part
+   * period is. A period with no base pay at all is not a sample: it is an
+   * unpaid month, and callers leave it out.
+   */
+  basePayHistory?: readonly number[];
+  /**
+   * How a flag prints an amount. Injected, because this package has no
+   * currency: `apps/web` passes the same `formatMoney` every card uses.
+   *
+   * Only the exempt-overtime message reads it today (review PR 5.5). PR 7.2
+   * is the work of taking every other message through it; until then the
+   * rest print a raw number and this is the hook they will use.
+   */
+  formatMoney?: (amount: number) => string;
+  /**
+   * **The two periods' own windows**, as `ComparisonOptions` already carries
+   * them (review PR 5.9).
+   *
+   * Only the part-period rule reads them, and only for the **leaver** half:
+   * the current period holds a termination date, so the days employed can be
+   * counted inside it, and the previous period is the full one to measure
+   * against. The joiner half is not reachable from here at all — somebody
+   * hired this period has no previous row, so there is no pair — and lives in
+   * `employee/flags.ts`, where the whole series is in hand.
+   *
+   * Omitted, the rule does not run. A window is the measure itself here, not
+   * an adjustment to it, so guessing one from a period end would be inventing
+   * the denominator.
+   *
+   * There is no `holidays` option beside them, though `part-period.ts`
+   * accepts one: nothing in the product has a public-holiday calendar to
+   * supply, and an option no caller can fill reads as configuration that
+   * exists. The hole is stated once, where the counting happens.
+   */
+  currentPeriod?: PeriodWindow;
+  previousPeriod?: PeriodWindow;
 }
 
 /**
@@ -142,14 +199,154 @@ export function detectAnomalies(
   // defect as a continuing one, and the old guard returned early for both.
   checkImpossibleValues(flags, comparisonOutput, quantum);
 
+  /**
+   * **Overtime paid to an employee marked Exempt** (review PR 5.5), on the
+   * current period alone and so **before** the pair guard: a joiner's first
+   * period is the one most likely to carry the wrong FLSA status, and it has
+   * no previous row to pair with.
+   *
+   * The rule is `us/exempt-overtime.ts`'s, and it gates itself on the
+   * register carrying an FLSA column rather than on the company's country.
+   */
+  if (current) {
+    const exempt = detectExemptOvertime(current, {
+      categoryOf,
+      formatMoney: opts.formatMoney,
+    });
+    if (exempt) {
+      flags.push({
+        type: "exempt_overtime",
+        // A warning, never a breach: 29 CFR 541.604(a) allows it outright.
+        severity: "warning",
+        description: exempt.description,
+      });
+    }
+  }
+
   if (!current || !previous) {
     return flags;
   }
 
   checkNetChange(flags, comparisonOutput, tol, quantum, categoryOf, opts.variablePayHistory);
-  checkBaseRateChange(flags, comparisonOutput, tol, quantum, categoryOf);
+
+  /**
+   * **Review PR 5.7: the rate, the pay, or the duplicate — one of the three.**
+   *
+   * They are three accounts of the same movement, so raising more than one
+   * reports it twice. The order is by precision: a doubling the series
+   * explains outranks a rate move, and a rate move outranks base pay, which
+   * is the figure that cannot tell a rate from the hours behind it.
+   */
+  const rate = hourlyRateMovement(
+    comparisonOutput.currentComponents,
+    comparisonOutput.previousComponents,
+    categoryOf,
+  );
+  const money = opts.formatMoney ?? defaultMoney;
+
+  const duplicate = checkDuplicatePayment(
+    flags,
+    comparisonOutput,
+    current,
+    previous,
+    rate,
+    tol,
+    quantum,
+    categoryOf,
+    money,
+    opts.basePayHistory,
+  );
+
+  if (!duplicate) {
+    if (rate !== null) checkHourlyRateChange(flags, rate, tol, quantum, money);
+    else
+      checkBaseRateChange(
+        flags,
+        comparisonOutput,
+        current,
+        previous,
+        tol,
+        quantum,
+        categoryOf,
+        money,
+      );
+  }
   checkNewComponentWithValue(flags, comparisonOutput, quantum);
-  checkEmployerContributionMissing(flags, comparisonOutput, quantum, categoryOf);
+  checkEmployerContributionMissing(flags, comparisonOutput, quantum, categoryOf, money);
+
+  /**
+   * **The employer match stopped while the deferral continued** (review PR
+   * 5.4). `us/retirement-match.ts` owns the rule and the wording, so the
+   * Employee File says the same thing about the same employee.
+   *
+   * Deliberately beside `employer_contribution_missing` rather than folded
+   * into it: that rule is about a column that was **never mapped**, and this
+   * one about a figure that **went to zero** in a company that was
+   * contributing a fortnight ago. One is a mapping problem and the other is a
+   * payroll one, and a reader needs to know which.
+   */
+  const matchStopped = detectMatchStopped(
+    comparisonOutput.currentComponents,
+    comparisonOutput.previousComponents,
+    { categoryOf, formatMoney: opts.formatMoney, quantum },
+  );
+  if (matchStopped) {
+    flags.push({
+      type: "employer_match_stopped",
+      // A warning: a cap reached, a true-up, or an eligibility rule the
+      // register cannot show would each explain it.
+      severity: "warning",
+      description: matchStopped.description,
+    });
+  }
+
+  /**
+   * **A leaver paid for the whole period** (review PR 5.9).
+   *
+   * The half of the rule a pair can see: the termination date falls inside
+   * the current window, and the previous period is the full one to measure
+   * against. `part-period.ts` owns the arithmetic and the wording, so the
+   * Employee File's series half says the same thing about the same person.
+   *
+   * Two guards, both the quiet direction. The windows must be supplied — the
+   * count of working days *is* the measure, so there is nothing to infer from
+   * a period end. And the previous period must be a whole one itself: a
+   * person hired in it and gone in this one has no full period in the pair,
+   * and a share of a share is not a figure anybody should act on.
+   *
+   * It survives the life-event downgrade on purpose. That rewrites the
+   * **pay-movement** flags for a leaver, because leaving explains a movement;
+   * this flag is *about* the leaving, and "they left mid-period" is the
+   * premise of the finding rather than an excuse for it.
+   */
+  if (opts.currentPeriod && opts.previousPeriod) {
+    const previousIsWhole = workingDayShare(opts.previousPeriod, previous) === null;
+    if (previousIsWhole) {
+      const part = detectPartPeriodPay(
+        {
+          period: opts.currentPeriod,
+          components: current.components,
+          hireDate: current.hireDate,
+          terminationDate: current.terminationDate,
+          fullPeriodComponents: previous.components,
+        },
+        { categoryOf, formatMoney: opts.formatMoney, quantum },
+      );
+      // "hired" cannot reach here — a joiner has no previous row — but the
+      // reason is checked rather than assumed, because a period holding both
+      // dates would read as a hire and the next period is what that wants.
+      if (part !== null && part.reason === "left") {
+        flags.push({
+          type: "part_period_overpaid",
+          // A warning. A contractual notice period, a garden-leave
+          // arrangement or pay in lieu would each explain it, and none of
+          // the three is visible on a register.
+          severity: "warning",
+          description: part.description,
+        });
+      }
+    }
+  }
 
   return flags;
 }
@@ -301,17 +498,84 @@ function formatList(names: readonly string[]): string {
   return `${quoted.slice(0, -1).join(", ")} and ${quoted[quoted.length - 1]}`;
 }
 
+/** The detector's own two-decimal grouping, where no formatter is injected. */
+function defaultMoney(value: number): string {
+  return value.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+}
+
+/**
+ * An FTE as a payroll register writes it: "1.0", "0.5", "0.75".
+ *
+ * One decimal at least, because "FTE unchanged at 1" reads like a count of
+ * people; never rounded to one, because 0.75 is a real FTE and 0.8 is not it.
+ */
+function formatFte(value: number): string {
+  return Number.isInteger(value) ? value.toFixed(1) : String(value);
+}
+
+/** "80", "76.5" — never "80.00", because hours are not money. */
+function formatHours(value: number): string {
+  return String(Math.round(value * 100) / 100);
+}
+
+/**
+ * **A move in the hourly rate, on hours that explain nothing** (review PR 5.7).
+ *
+ * The rate comes from the earnings column that pairs with the hours column,
+ * never from total base — see `hourly-rate.ts` for why, and for the 780 US
+ * employee-pairs the other measure reports.
+ *
+ * `tol.minAbsolute` is deliberately **not** applied: it is a floor in the
+ * company's currency for a period's pay, and a rate is not a period's pay.
+ * A 100-unit floor would silence every rate move there is.
+ */
+function checkHourlyRateChange(
+  flags: AnomalyFlag[],
+  rate: HourlyRateMovement,
+  tol: AnomalyTolerances,
+  quantum: number,
+  money: (amount: number) => string,
+): void {
+  if (Math.abs(rate.currentRate - rate.previousRate) < quantum) return;
+  if (Math.abs(rate.changePct) < tol.baseChangePct) return;
+
+  const hours = rate.similarHours
+    ? `on similar hours (${formatHours(rate.currentHours)} against ` +
+      `${formatHours(rate.previousHours)})`
+    : `with hours moving from ${formatHours(rate.previousHours)} to ` +
+      `${formatHours(rate.currentHours)}`;
+
+  flags.push({
+    type: "base_rate_change",
+    severity: "warning",
+    description:
+      `Hourly rate ${rate.changePct > 0 ? "rose" : "fell"} ` +
+      `${Math.abs(rate.changePct).toFixed(1)}%, from ${money(rate.previousRate)} to ` +
+      `${money(rate.currentRate)}, ${hours}.`,
+  });
+}
+
 /**
  * A change to what someone is paid per period, which is the control a payroll
  * manager actually runs. There was no rule for it: a 40% base rise with
  * nothing else changed produced no flag of any kind.
+ *
+ * **Review PR 5.7: it says what it can.** Without an hours column this
+ * cannot tell a rate change from an hours change, so rather than implying a
+ * rate it names the two facts that would explain the movement without one —
+ * the FTE either side, and whether any leave is on the register. "Base pay
+ * rose 38.7%, from 7656.999999999999 to 10621" described a keying mistake
+ * exactly like noise.
  */
 function checkBaseRateChange(
   flags: AnomalyFlag[],
   comp: ComparisonOutput,
+  current: EmployeeRecord,
+  previous: EmployeeRecord,
   tol: AnomalyTolerances,
   quantum: number,
   categoryOf: (key: string) => Category,
+  money: (amount: number) => string,
 ): void {
   const previousBase = sumBase(comp.previousComponents, categoryOf);
   const currentBase = sumBase(comp.currentComponents, categoryOf);
@@ -323,13 +587,147 @@ function checkBaseRateChange(
   const pct = (Math.abs(delta) / Math.abs(previousBase)) * 100;
   if (pct < tol.baseChangePct) return;
 
+  const context = [fteClause(current.fte, previous.fte), leaveClause(comp, categoryOf)].filter(
+    (part): part is string => part !== null,
+  );
+
   flags.push({
     type: "base_rate_change",
     severity: "warning",
     description:
       `Base pay ${delta > 0 ? "rose" : "fell"} ${pct.toFixed(1)}%, ` +
-      `from ${previousBase} to ${currentBase}.`,
+      `from ${money(previousBase)} to ${money(currentBase)}` +
+      `${context.length > 0 ? `, with ${context.join(" and ")}` : ""}.`,
   });
+}
+
+/**
+ * "FTE unchanged at 1.0", "FTE moving from 1.0 to 0.5", or nothing.
+ *
+ * Without the leading "with": the caller joins the clauses it has and
+ * supplies one, so a message with only the leave clause does not read "with
+ * with" and one with both does not read "with ... and with ...".
+ */
+function fteClause(
+  current: number | null | undefined,
+  previous: number | null | undefined,
+): string | null {
+  if (current === null || current === undefined) return null;
+  if (previous === null || previous === undefined) return null;
+  // The same fixed epsilon `employee/changelog.ts` uses, and for the same
+  // reason: on JPY, KRW, VND and XAF the currency's smallest unit is 1, so a
+  // 1.0 to 0.5 change would never clear it.
+  if (Math.abs(current - previous) <= 0.001) {
+    return `FTE unchanged at ${formatFte(current)}`;
+  }
+  return `FTE moving from ${formatFte(previous)} to ${formatFte(current)}`;
+}
+
+/**
+ * Whether leave is on either register, which moves base pay on its own.
+ *
+ * The quantity side reads the `absence_days` **category**, so a company's own
+ * answer decides it. The money side reads the classifier's `paid-leave`
+ * **rule**, which a saved answer cannot yet override — `component_categories`
+ * stores a category and no rule until review PR 5.4 adds the column. A
+ * phrase, not a gate: it names what a reader should look at and suppresses
+ * nothing.
+ */
+function leaveClause(comp: ComparisonOutput, categoryOf: (key: string) => Category): string | null {
+  const named: string[] = [];
+  for (const components of [comp.currentComponents, comp.previousComponents]) {
+    for (const [key, value] of Object.entries(components)) {
+      if (value === null || value === 0) continue;
+      const leave =
+        categoryOf(key) === "absence_days" ||
+        classifyComponentWithReason(key).rule === "paid-leave";
+      if (leave && !named.includes(key)) named.push(key);
+    }
+  }
+  if (named.length === 0) return "no leave in either period";
+  return `${formatList(named)} on the register, which moves base pay on its own`;
+}
+
+/**
+ * **A month's salary paid twice** (review PR 5.7).
+ *
+ * AU mistake 5: QH-1004's February base is 26,346.66 against January's
+ * 13,173.33, and the only flag was "Base pay rose 100.0%, from 13173.33 to
+ * 26346.66" — a warning among hundreds, worded like every other movement.
+ *
+ * **An exact multiple of the median, not of the previous period.** The
+ * previous period can itself be a part period or a double, and a median over
+ * the series is what makes "exactly twice" mean twice the normal month. Two
+ * samples at least, which is also what skips an employee's first full period
+ * — see `AnomalyOptions.basePayHistory`.
+ *
+ * **Silent while something explains it.** A doubled FTE doubles the pay, and
+ * a doubled rate is a rate change: either way the figure is explained and
+ * this is the wrong account of it. Returns whether it fired, so the caller
+ * raises one flag for the movement rather than three.
+ */
+function checkDuplicatePayment(
+  flags: AnomalyFlag[],
+  comp: ComparisonOutput,
+  current: EmployeeRecord,
+  previous: EmployeeRecord,
+  rate: HourlyRateMovement | null,
+  tol: AnomalyTolerances,
+  quantum: number,
+  categoryOf: (key: string) => Category,
+  money: (amount: number) => string,
+  history: readonly number[] | undefined,
+): boolean {
+  const previousBase = sumBase(comp.previousComponents, categoryOf);
+  const currentBase = sumBase(comp.currentComponents, categoryOf);
+  if (previousBase <= 0 || currentBase <= 0) return false;
+
+  const sample = [previousBase, ...(history ?? []).filter((base) => base > 0)];
+  if (sample.length < 2) return false;
+
+  // An FTE change explains a multiple outright.
+  if (fteMoved(current.fte, previous.fte)) return false;
+  // So does a rate change, and that is the other rule's finding.
+  if (rate !== null && Math.abs(rate.changePct) >= tol.baseChangePct) return false;
+
+  const middle = median(sample);
+  if (middle <= 0) return false;
+
+  for (const multiple of [2, 3]) {
+    // The tolerance grows with the multiple, because so does the rounding:
+    // two halves of a cent are a cent.
+    if (Math.abs(currentBase - middle * multiple) > quantum * multiple) continue;
+
+    flags.push({
+      type: "possible_duplicate_payment",
+      // Critical: it is money out of the account, and the register cannot
+      // tell anybody whether it was meant.
+      severity: "critical",
+      description:
+        `Possible duplicate payment: base pay of ${money(currentBase)} is exactly ` +
+        `${multiple}x the median of ${money(middle)} across this employee's ` +
+        `${sample.length} earlier periods, with no FTE or rate change.`,
+    });
+    return true;
+  }
+
+  return false;
+}
+
+function fteMoved(
+  current: number | null | undefined,
+  previous: number | null | undefined,
+): boolean {
+  if (current === null || current === undefined) return false;
+  if (previous === null || previous === undefined) return false;
+  return Math.abs(current - previous) > 0.001;
+}
+
+function median(values: readonly number[]): number {
+  const sorted = [...values].sort((a, b) => a - b);
+  const middle = Math.floor(sorted.length / 2);
+  if (sorted.length % 2 === 1) return sorted[middle] ?? 0;
+  return ((sorted[middle - 1] ?? 0) + (sorted[middle] ?? 0)) / 2;
 }
 
 /**
@@ -388,6 +786,7 @@ function checkEmployerContributionMissing(
   comp: ComparisonOutput,
   quantum: number,
   categoryOf: (key: string) => Category,
+  money: (amount: number) => string,
 ): void {
   let employeeContribution = 0;
   let employerSeen = false;
@@ -405,7 +804,9 @@ function checkEmployerContributionMissing(
       type: "employer_contribution_missing",
       severity: "warning",
       description:
-        `Social security is deducted from the employee (${employeeContribution}) with no ` +
+        // Review PR 5.4: `${employeeContribution}` printed a raw float, so a
+        // routine 1104.4800000000002 reached the flag. Review PR 7.2's rule.
+        `Social security is deducted from the employee (${money(employeeContribution)}) with no ` +
         "employer contribution beside it. The employer column may not be mapped.",
     });
   }
@@ -421,15 +822,11 @@ function largestDriver(comp: ComparisonOutput) {
   return best && best.absoluteDiff !== null && best.absoluteDiff !== 0 ? best : null;
 }
 
-/** Total of every component the vocabulary reads as base salary. */
-function sumBase(
-  components: Record<string, number | null>,
-  categoryOf: (key: string) => Category,
-): number {
-  let total = 0;
-  for (const [key, value] of Object.entries(components)) {
-    if (value === null) continue;
-    if (categoryOf(key) === "base_salary") total += value;
-  }
-  return total;
-}
+/**
+ * Total of every component the vocabulary reads as base salary.
+ *
+ * One definition, in `part-period.ts` (review PR 5.9): a rule that compares
+ * base pay across two periods and a rule that compares it against a share of
+ * one period have to mean the same thing by "base pay".
+ */
+const sumBase = basePayOf;

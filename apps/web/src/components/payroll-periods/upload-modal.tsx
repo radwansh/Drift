@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useCallback, useRef, useMemo } from "react";
+import { useState, useCallback, useEffect, useRef, useMemo } from "react";
 import { trpc, type RouterOutputs } from "@/lib/trpc";
 import type { EmployeeRecord } from "@saas/payroll-core";
 import * as XLSX from "xlsx";
@@ -29,6 +29,7 @@ import {
   isAustralianCompany,
   suggestColumnRole,
   type Category,
+  type PeriodField,
   type SnapshotField,
 } from "@saas/payroll-core";
 import { uploadQuestions, type UploadQuestion } from "./upload-questions";
@@ -69,6 +70,8 @@ interface ColumnMappingState {
   /** Step 9: what the column records when it is not a pay component. */
   snapshotField: SnapshotField | null;
   dimensionName: string | null;
+  /** Review PR 5.8: the column holds the period's pay date. */
+  periodField: PeriodField | null;
   /** Step 11b: the category chosen for a column the classifier cannot place. */
   resolvedCategory: Category | null;
 }
@@ -141,9 +144,44 @@ function parseControlTotal(text: string): number | null {
   return Number.isFinite(value) ? value : null;
 }
 
-/** Step 9: a column recorded as a date, an FTE or a dimension is not pay. */
+/**
+ * Review PR 5.8: a calendar date plus n days, in UTC.
+ *
+ * UTC because these are dates with no time and no zone: stepping one through
+ * a local-time `Date` puts it a day out for half the year, and a pay date a
+ * day out is a due date a day out.
+ */
+function addDays(date: string, days: number): string {
+  const parsed = Date.parse(`${date}T00:00:00Z`);
+  if (Number.isNaN(parsed)) return date;
+  return new Date(parsed + days * 86_400_000).toISOString().slice(0, 10);
+}
+
+/** Review PR 5.8: where the proposed pay date came from, in one line. */
+function payDateHintText(
+  hint: { lagDays: number | null; from: string | null } | null,
+  proposed: string | null,
+): string {
+  const what =
+    "The day employees were paid, which starts the superannuation clock. Leave it blank if you do not know it.";
+  if (proposed === null) return what;
+  if (hint?.lagDays === null || hint === null) {
+    return `${what} Proposed as the period end; no earlier upload has a pay date to learn your usual gap from.`;
+  }
+  const days = hint.lagDays;
+  const gap =
+    days === 0
+      ? "your last upload was paid on its period end"
+      : `your last upload was paid ${days} ${days === 1 ? "day" : "days"} after its period end`;
+  return `${what} Proposed from ${gap}.`;
+}
+
+/**
+ * Step 9: a column recorded as a date, an FTE or a dimension is not pay —
+ * and review PR 5.8's pay date is not pay either.
+ */
 function hasRecordRole(m: ColumnMappingState): boolean {
-  return m.snapshotField !== null || m.dimensionName !== null;
+  return m.snapshotField !== null || m.dimensionName !== null || m.periodField !== null;
 }
 
 /**
@@ -322,6 +360,13 @@ export function UploadModal({ open, onOpenChange }: UploadModalProps) {
    * jurisdiction means.
    */
   const companyQuery = trpc.settings.getCompany.useQuery(undefined, { enabled: open });
+  /**
+   * Review PR 5.8: this company's usual gap between the period end and the
+   * day it pays, learnt from its own last upload. There is no setting for it.
+   */
+  const payDateHint = trpc.payrollPeriods.payDateHint.useQuery(undefined, {
+    enabled: open,
+  });
   const australian = isAustralianCompany(companyQuery.data ?? null);
   const [importError, setImportError] = useState<string | null>(null);
   const [importResult, setImportResult] = useState<{
@@ -335,6 +380,10 @@ export function UploadModal({ open, onOpenChange }: UploadModalProps) {
       target: string;
       problem: { code: string; samples: string[] };
     }[];
+    /** Review PR 5.8: the pay date that was stored, and where it came from. */
+    payDate: string | null;
+    payDateSource: "column" | "entered" | null;
+    payDateDistinct: number;
   } | null>(null);
   const [step, setStep] = useState(1);
   const [fileName, setFileName] = useState<string | null>(null);
@@ -344,6 +393,15 @@ export function UploadModal({ open, onOpenChange }: UploadModalProps) {
   const [selectedYear, setSelectedYear] = useState("");
   const [dateFrom, setDateFrom] = useState("");
   const [dateTo, setDateTo] = useState("");
+  /**
+   * Review PR 5.8: the QE day. Empty means "not known", which is a real
+   * answer and what every period uploaded before 0015 has.
+   *
+   * `payDateEdited` is what stops the proposal from overwriting a date the
+   * admin typed when they then change the period end.
+   */
+  const [payDate, setPayDate] = useState("");
+  const [payDateEdited, setPayDateEdited] = useState(false);
   const [mappings, setMappings] = useState<ColumnMappingState[]>([]);
   const [validating, setValidating] = useState(false);
   const [processing, setProcessing] = useState(false);
@@ -391,6 +449,9 @@ export function UploadModal({ open, onOpenChange }: UploadModalProps) {
       const role = isIdent ? null : suggestColumnRole(trimmed, { australian: isAustralian });
       const snapshotField = role?.kind === "snapshotField" ? role.field : null;
       const dimensionName = role?.kind === "dimension" ? role.name : null;
+      // Review PR 5.8: a `Pay Date` column is recognised rather than left for
+      // the admin to find among forty headings.
+      const periodField = role?.kind === "periodField" ? role.field : null;
       return {
         sourceColumn: trimmed,
         mappedComponent: isIdent || role !== null ? "" : trimmed,
@@ -401,6 +462,7 @@ export function UploadModal({ open, onOpenChange }: UploadModalProps) {
         isNetSalary: ident.isNetSalary ?? false,
         snapshotField,
         dimensionName,
+        periodField,
         resolvedCategory: null,
       };
     });
@@ -549,6 +611,36 @@ export function UploadModal({ open, onOpenChange }: UploadModalProps) {
   };
 
   /**
+   * **Review PR 5.8: what to propose as the pay date.**
+   *
+   * The period end plus this company's own usual lag, from `payDateHint`. A
+   * fifth empty date box is a box nobody fills in, and with nothing stored
+   * there is no due date and the whole super panel reads "not known".
+   *
+   * Null until the period end is known, and null while the hint is in flight —
+   * proposing the period end and then moving it under the admin would be
+   * worse than proposing nothing for a moment. With no earlier pay date to
+   * learn from the lag is 0, which is the period end itself, and the hint
+   * below says that is a guess rather than this company's habit.
+   */
+  const proposedPayDate = (() => {
+    const end = periodRange().to;
+    if (!end || payDateHint.isPending) return null;
+    return addDays(end, payDateHint.data?.lagDays ?? 0);
+  })();
+
+  /**
+   * Fill the box from the proposal, once, and never over a typed date.
+   *
+   * Changing the period end re-proposes, because the lag is measured from it
+   * — but only while the admin has not touched the field themselves.
+   */
+  useEffect(() => {
+    if (payDateEdited || proposedPayDate === null) return;
+    setPayDate(proposedPayDate);
+  }, [payDateEdited, proposedPayDate]);
+
+  /**
    * The real import. Separate from `handleNextStep` because "Try again" on a
    * failure runs it while `step` is already 5.
    */
@@ -565,6 +657,10 @@ export function UploadModal({ open, onOpenChange }: UploadModalProps) {
         periodType,
         periodStart: effectiveFrom,
         periodEnd: effectiveTo,
+        // Review PR 5.8. Empty is sent as null rather than as the period end:
+        // the two dates are different facts, and a confident wrong QE day
+        // would produce a confident wrong due date.
+        payDate: payDate || null,
         currencyCode: "USD",
         filename: fileName ?? "unknown",
         controlTotalGross: parseControlTotal(controlGross),
@@ -577,6 +673,9 @@ export function UploadModal({ open, onOpenChange }: UploadModalProps) {
         totalNet: result.totalNet,
         warnings: result.warnings.length,
         columnIssues: result.columnIssues,
+        payDate: result.payDate,
+        payDateSource: result.payDateSource,
+        payDateDistinct: result.payDateDistinct,
       });
 
       await utils.payrollPeriods.list.invalidate();
@@ -684,6 +783,8 @@ export function UploadModal({ open, onOpenChange }: UploadModalProps) {
     setSelectedYear("");
     setDateFrom("");
     setDateTo("");
+    setPayDate("");
+    setPayDateEdited(false);
     setMappings([]);
     setValidating(false);
     setProcessing(false);
@@ -985,6 +1086,26 @@ export function UploadModal({ open, onOpenChange }: UploadModalProps) {
                   />
                 </div>
               )}
+
+              {/*
+                Review PR 5.8. The QE day: `docs/AU_PAYROLL_SPEC.md` section 4.2
+                starts the superannuation clock on the day the employee is paid,
+                which is neither the period end nor the day the run was
+                processed. Optional — blank is stored as "not known", and the
+                compliance panel says so rather than showing a date it worked
+                out from the wrong day.
+              */}
+              <TextField
+                label="Pay date"
+                type="date"
+                value={payDate}
+                max={periodRange().to ? addDays(periodRange().to, 60) : undefined}
+                onChange={(e) => {
+                  setPayDate(e.target.value);
+                  setPayDateEdited(true);
+                }}
+                hint={payDateHintText(payDateHint.data ?? null, proposedPayDate)}
+              />
             </div>
           )}
 
@@ -1305,6 +1426,30 @@ export function UploadModal({ open, onOpenChange }: UploadModalProps) {
                         }`
                       : "Your payroll period has been saved."}
                   </Notice>
+
+                  {/*
+                    Review PR 5.8. Said here rather than left to be discovered on
+                    the compliance panel a week later: which date starts the
+                    superannuation clock for this period, and — where the
+                    register's own column held more than one — that the earliest
+                    was taken.
+                  */}
+                  {importResult && importResult.payDateDistinct > 1 && (
+                    <Notice tone="warning" title="More than one pay date on the register">
+                      The pay-date column holds {importResult.payDateDistinct} different dates.
+                      The earliest, {importResult.payDate}, is stored for the period: it is the
+                      earliest the seven-business-day window can close, so meeting it meets
+                      every later one. Clarivo holds one pay date per period.
+                    </Notice>
+                  )}
+
+                  {importResult && importResult.payDate === null && (
+                    <Notice tone="info" title="No pay date recorded">
+                      The superannuation due date is counted from the day the employee is paid,
+                      which is not the period end — so this period shows no due date. Map a
+                      pay-date column, or enter it on the next upload.
+                    </Notice>
+                  )}
 
                   {/*
                     Step 9. A column the reader refused leaves its field empty,

@@ -136,6 +136,12 @@ function parse(l: Layout): ParsedFile {
     if (role.kind === "snapshotField") {
       roles[header] = role.field;
       snapshotColumns[role.field] = header;
+    } else if (role.kind === "periodField") {
+      // Review PR 5.8: a fact about the period, so it is not a snapshot
+      // column and not a component. The AU fixtures carry no pay-date column
+      // today; this branch is here so adding one cannot silently become a
+      // component key.
+      roles[header] = `period:${role.field}`;
     } else {
       roles[header] = `dimension:${role.name}`;
     }

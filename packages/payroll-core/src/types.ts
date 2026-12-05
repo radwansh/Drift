@@ -22,6 +22,25 @@ export interface EmployeeRecord {
    */
   hireDate?: string | null;
   terminationDate?: string | null;
+  /**
+   * `employee_snapshots.dimensions` — the register's own categorical
+   * columns, by the name the admin accepted in the wizard (review PR 5.5).
+   *
+   * Here because one rule needs it: an FLSA status is a fact about the
+   * person on that row, not about the money, and `Exempt` sat in a column
+   * nothing read. Absent for a caller that has none, which is every
+   * non-US register and every pure test that does not care.
+   */
+  dimensions?: Readonly<Record<string, string>>;
+  /**
+   * `employee_snapshots.fte` (review PR 5.7).
+   *
+   * A base-pay movement that an FTE change explains is the payroll working:
+   * the message says so rather than leaving the reader to find out, and the
+   * duplicate-payment rule will not fire while it moved. May legitimately
+   * exceed 1 — some registers express overtime as FTE.
+   */
+  fte?: number | null;
 }
 
 /** The five statuses. A stored column, and what every consumer switches on. */

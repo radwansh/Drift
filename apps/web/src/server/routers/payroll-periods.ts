@@ -1,9 +1,8 @@
 import { z } from "zod";
 import { TRPCError } from "@trpc/server";
-import { eq, and, desc, like, sql } from "drizzle-orm";
+import { eq, and, desc, like, sql, isNotNull } from "drizzle-orm";
 import {
   annualAuditLog,
-  companies,
   componentCategories,
   payrollPeriods,
   uploadSessions,
@@ -17,6 +16,8 @@ import {
   roundToMinorUnits,
   EARNING_CATEGORIES,
   EMPLOYEE_DEDUCTION_CATEGORIES,
+  isUsCompany,
+  usStatutoryKeysOf,
   type Category,
 } from "@saas/payroll-core";
 import {
@@ -30,7 +31,9 @@ import {
 import { parseRows } from "../parse-rows";
 import { explainsSchemaDrift } from "../schema-drift";
 import { CategoryEnum } from "../categories";
-import { validateRows } from "../upload/validate";
+import { companyJurisdiction } from "../company-jurisdiction";
+import { readUsYearToDate } from "../us-statutory";
+import { isComponentMapping, validateRows } from "../upload/validate";
 import { processUpload } from "../upload/processor";
 
 const PeriodType = z.enum(["monthly", "weekly", "bi_monthly", "bi_weekly"]);
@@ -212,6 +215,57 @@ export const payrollPeriodsRouter = router({
   }),
 
   /**
+   * **Review PR 5.8: what to propose as the pay date.**
+   *
+   * The wizard asks for the QE day — the day the employees were paid, which
+   * `docs/AU_PAYROLL_SPEC.md` section 4.2 starts the Payday Super clock on —
+   * and an empty date box on a fifth field is a field nobody fills in. So the
+   * proposal is the period end plus **this company's own usual lag**, learnt
+   * from the most recent period that has a pay date: there is no setting for
+   * it, and inventing one would ask the same question in a different place.
+   *
+   * `lagDays` is null until a first pay date exists, and then the wizard
+   * proposes the period end itself and says that it has nothing to learn from.
+   * A proposal is not an answer: the field stays editable and may be cleared,
+   * because "not known" is a real answer and every period uploaded before this
+   * migration has it.
+   *
+   * One indexed select of one row.
+   */
+  payDateHint: memberProcedure.query(async ({ ctx }) => {
+    const [latest] = await ctx.db
+      .select({
+        periodEnd: payrollPeriods.periodEnd,
+        payDate: payrollPeriods.payDate,
+      })
+      .from(payrollPeriods)
+      .where(
+        and(
+          eq(payrollPeriods.companyId, ctx.companyId),
+          isNotNull(payrollPeriods.payDate),
+        ),
+      )
+      .orderBy(desc(payrollPeriods.periodEnd))
+      .limit(1);
+
+    if (!latest?.payDate) return { lagDays: null, from: null };
+
+    // Both are `date` columns, so neon-http hands them back as strings and
+    // the difference is taken in UTC — a local-time `Date` puts a calendar
+    // date a day out for half the year.
+    const end = Date.parse(`${latest.periodEnd}T00:00:00Z`);
+    const paid = Date.parse(`${latest.payDate}T00:00:00Z`);
+    if (Number.isNaN(end) || Number.isNaN(paid)) return { lagDays: null, from: null };
+
+    const lagDays = Math.round((paid - end) / 86_400_000);
+    // A negative lag is a pay date before the period it pays for, which
+    // happens (a Christmas run paid early) but is not a usual lag to propose.
+    return lagDays >= 0
+      ? { lagDays, from: latest.periodEnd }
+      : { lagDays: null, from: latest.periodEnd };
+  }),
+
+  /**
    * Step 4: the Data check panel's contents, run server-side.
    *
    * The wizard's step 4 is headed "Validation Summary" and reported
@@ -243,13 +297,47 @@ export const payrollPeriodsRouter = router({
       }),
     )
     .mutation(async ({ ctx, input }) => {
-      // The **company's** currency, not the period's: section 1.2 of
-      // `docs/AU_PAYROLL_SPEC.md`. `input.currencyCode` is what the admin
+      // The **company's** country and currency, not the period's: section 1.2
+      // of `docs/AU_PAYROLL_SPEC.md`. `input.currencyCode` is what the admin
       // chose for this upload, and the two can disagree.
-      const [companyRow] = await ctx.db
-        .select({ currencyCode: companies.currencyCode })
-        .from(companies)
-        .where(eq(companies.id, ctx.companyId));
+      //
+      // Review PR 5.1: this used to select the currency alone, so the check
+      // never saw the country onboarding had stored and every basis line read
+      // "Clarivo has no country setting yet". Same statement, same cost.
+      const jurisdiction = await companyJurisdiction(ctx.db, ctx.companyId);
+      const answered = await answeredCategories(ctx.db, ctx.companyId, input.mappings);
+
+      /**
+       * **Review PR 5.3: the year-to-date figures the US statutory checks
+       * need**, in one query and only when they can be used.
+       *
+       * Three conditions, each of which makes the query pointless rather than
+       * merely wasteful: the caller has to have sent the period's dates (the
+       * limits are annual and the year comes from the period end); the company
+       * has to read as American (gate 1); and the register has to carry a
+       * column a US statutory rule claimed (gate 2, decided inside
+       * `readUsYearToDate` off the same key lists it sums). Outside those,
+       * `checkData` costs exactly what it did before.
+       *
+       * **The check itself still runs**, with no prior figures. That is the
+       * difference that matters: a register carrying OASDI columns on a
+       * company Clarivo does not read as American is the loud half of a
+       * wrong-jurisdiction match, and skipping the call to save a query it
+       * would not have spent anyway is how that warning goes silent.
+       */
+      const usKeys = usStatutoryKeysOf(
+        input.mappings.filter(isComponentMapping).map((m) => m.mappedComponent),
+        answered,
+      );
+      const usYearToDate =
+        input.periodStart && input.periodEnd && isUsCompany(jurisdiction)
+          ? await readUsYearToDate(ctx.db, {
+              companyId: ctx.companyId,
+              currencyCode: input.currencyCode,
+              period: { start: input.periodStart, end: input.periodEnd },
+              keys: usKeys,
+            })
+          : null;
 
       const validation = validateRows(input.rows, input.mappings, {
         currencyCode: input.currencyCode,
@@ -257,12 +345,31 @@ export const payrollPeriodsRouter = router({
           gross: input.controlTotalGross,
           net: input.controlTotalNet,
         },
-        answeredCategories: await answeredCategories(ctx.db, ctx.companyId, input.mappings),
+        answeredCategories: answered,
+        // Review PR 5.2: the window every date-against-period check needs.
+        // Not gated on jurisdiction — being paid after a termination date is
+        // not an Australian question, and a US register is where it was found.
+        period:
+          input.periodStart && input.periodEnd
+            ? { start: input.periodStart, end: input.periodEnd }
+            : undefined,
         paydaySuper:
           input.periodStart && input.periodEnd
             ? {
-                company: { currencyCode: companyRow?.currencyCode ?? null },
+                company: jurisdiction ?? { country: null, currencyCode: null },
                 period: { start: input.periodStart, end: input.periodEnd },
+              }
+            : undefined,
+        // Review PR 5.3. The dates are the only requirement: the two gates
+        // live inside `runUsStatutoryCheck`, and the prior figures are absent
+        // exactly where there was no query worth spending.
+        usStatutory:
+          input.periodStart && input.periodEnd
+            ? {
+                company: jurisdiction ?? { country: null, currencyCode: null },
+                period: { start: input.periodStart, end: input.periodEnd },
+                priorYearToDate: usYearToDate?.priorYearToDate,
+                uploadedPeriods: usYearToDate?.uploadedPeriods,
               }
             : undefined,
       });
@@ -281,6 +388,12 @@ export const payrollPeriodsRouter = router({
         controlTotalsMissing: validation.controlTotalsMissing,
         openQuestions: validation.openQuestions,
         paydaySuper: validation.paydaySuper,
+        // Review PR 5.2: raised before the period lands, never blocking it.
+        paidAfterTermination: validation.paidAfterTermination,
+        exemptOvertime: validation.exemptOvertime,
+        // Review PR 5.3: shown on the panel the way the Payday Super report is,
+        // with its own basis line and the note about which year it measured.
+        usStatutory: validation.usStatutory,
       };
     }),
 
@@ -310,6 +423,20 @@ export const payrollPeriodsRouter = router({
         filename: z.string().min(1).max(500),
         uploadSessionId: z.string().uuid().optional(),
         /**
+         * **Review PR 5.8: the QE day** — the day the employees were paid.
+         * `docs/AU_PAYROLL_SPEC.md` section 4.2 starts the Payday Super clock
+         * on it, and it is neither `periodEnd` nor the day the run was
+         * processed.
+         *
+         * Nullish, and null is stored as null: "not known" is a real answer,
+         * it is what every period uploaded before 0015 has, and a default of
+         * the period end would put a confident wrong due date on all of them.
+         * A mapped pay-date column on the register wins over this, because
+         * mapping it is itself a deliberate answer and the register is the
+         * evidence.
+         */
+        payDate: ISO_DATE.nullish(),
+        /**
          * Step 4: the totals printed on the export the admin uploaded, for the
          * reconciliation to tick the computed figures against. Optional, because
          * an upload that supplies none is still valid — the check reports "not
@@ -337,13 +464,38 @@ export const payrollPeriodsRouter = router({
       // a guarantee, and these rows arrive from the client. Step 4's gate lives
       // inside this call, so a register that does not reconcile never becomes a
       // period — the throw is before `processUpload`, and nothing is written.
+      /**
+       * **Review PR 5.8: the checks run at ingest too, and their result is
+       * kept.**
+       *
+       * Only `checkData` ran the Payday Super check, so the year's findings
+       * lived for as long as the admin left the modal open. Here they are
+       * computed on the same rows the period is written from — the register,
+       * not a re-read of it — and `processUpload` stores them inside its own
+       * guarded block, before the period is marked `ready`.
+       *
+       * Two extra queries at ingest, which is a write of twenty thousand rows
+       * and has no round-trip budget to spend. `period` is passed as well so
+       * the dates the super check needs are there; everything either option
+       * adds is a **warning**, never an error, so nothing about which
+       * registers are accepted changes.
+       */
+      const jurisdiction = await companyJurisdiction(ctx.db, ctx.companyId);
+      const answered = await answeredCategories(ctx.db, ctx.companyId, input.mappings);
+      const period = { start: input.periodStart, end: input.periodEnd };
+
       const validation = validateRows(input.rows, input.mappings, {
         currencyCode: input.currencyCode,
         controlTotals: {
           gross: input.controlTotalGross,
           net: input.controlTotalNet,
         },
-        answeredCategories: await answeredCategories(ctx.db, ctx.companyId, input.mappings),
+        answeredCategories: answered,
+        period,
+        paydaySuper: {
+          company: jurisdiction ?? { country: null, currencyCode: null },
+          period,
+        },
       });
       if (!validation.valid) {
         throw new TRPCError({
@@ -367,6 +519,10 @@ export const payrollPeriodsRouter = router({
           uploadSessionId: input.uploadSessionId,
           controlTotalGross: input.controlTotalGross,
           controlTotalNet: input.controlTotalNet,
+          // Review PR 5.8. The column wins over the typed date inside
+          // `processUpload`, which is where both are in one place.
+          payDate: input.payDate ?? null,
+          paydaySuper: validation.paydaySuper,
         });
 
         // Step 11b: after the period exists, not before. A choice saved for an
@@ -382,6 +538,12 @@ export const payrollPeriodsRouter = router({
           // rather than the breaches.
           reconciliation: validation.reconciliation,
           controlTotalsMissing: validation.controlTotalsMissing,
+          // Review PR 5.8: which pay date was stored and where it came from,
+          // so the wizard can say so rather than leaving the admin to find out
+          // from the compliance panel a week later.
+          payDate: result.payDate,
+          payDateSource: result.payDateSource,
+          payDateDistinct: result.payDateDistinct,
         };
       } catch (cause) {
         console.error("payrollPeriods.ingest failed:", cause);
