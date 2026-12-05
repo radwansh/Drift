@@ -16,6 +16,8 @@ import {
   suggestColumnRole,
 } from "@saas/payroll-core";
 import { formatMoney } from "@/components/annual/annual-utils";
+import { statusSentence } from "@/components/employee-file/employee-file-text";
+import { listStatus } from "@/components/employee-file/employee-columns";
 
 /**
  * **A whole payroll year through the routers, the way a customer would.**
@@ -2282,7 +2284,7 @@ describe("PR 5.6: a Site Allowance column lands as an allowance", () => {
     // way a real register carries it.
     const EXTRA = 150;
     const num = (v: unknown) => Number(String(v ?? "").replace(/[^0-9.-]/g, "")) || 0;
-    const modified = rows(july.file).map((row, index) =>
+    const modified: Record<string, string>[] = rows(july.file).map((row, index) =>
       index === 0
         ? {
             ...row,
@@ -2320,5 +2322,189 @@ describe("PR 5.6: a Site Allowance column lands as an allowance", () => {
       "Site Allowance",
     );
     expect(check.totalGross).toBeCloseTo(gross, 2);
+  });
+});
+
+/**
+ * **Review PR 5.2: paid after the termination date.**
+ *
+ * Nate Olsen (PO-0218) was terminated on 12 June 2026, inside the fortnight
+ * ending the 13th, and then paid twice more: 80 hours and USD 2,358.98 for
+ * 14-27 June, 72 hours and USD 2,503.17 for 28 June to 11 July. USD 4,862.15
+ * of gross and USD 3,674.47 of net left the account after the date on his own
+ * row, and nothing in the product said a word — not the upload check, not the
+ * comparison, not his Employee File.
+ *
+ * One rule in `termination-pay.ts` answers all three now, so the sentence a
+ * payroll manager reads is the same wherever they are standing.
+ */
+describe("PR 5.2: paid after the termination date", () => {
+  /** The two fortnights after the date, and nothing on the one containing it. */
+  it("raises a critical flag on each period after the date, and none before", async () => {
+    const { file } = await employeeFileCaller(US_USER).get({
+      externalId: "PO-0218",
+      year: 2026,
+      range: "full_year",
+    });
+
+    const after = file.flags.filter((f) => f.type === "paid_after_termination");
+    expect(after).toHaveLength(2);
+    expect(after.every((f) => f.severity === "critical")).toBe(true);
+
+    // Both figures are the register's own, and both print in the house style.
+    expect(after[0]?.description).toBe(
+      `Paid ${formatMoney(2358.98, "USD")} (80 regular hours) for 14\u201327 Jun 2026, ` +
+        "after the termination date of 12 Jun 2026.",
+    );
+    expect(after[1]?.description).toBe(
+      `Paid ${formatMoney(2503.17, "USD")} (72 regular hours) for 28 Jun \u2013 11 Jul 2026, ` +
+        "after the termination date of 12 Jun 2026.",
+    );
+
+    /**
+     * **Not the period that contains the date.** 31 May to 13 June is his final
+     * pay, and it carries the termination date on the row like every period
+     * after it: a rule that fired on the date alone would call the final pay an
+     * overpayment, which is the one thing it must never do.
+     */
+    const containing = file.slots.find((slot) =>
+      slot.runs.some((run) => run.periodStart <= "2026-06-12" && "2026-06-12" <= run.periodEnd),
+    );
+    expect(containing).toBeDefined();
+    expect(after.map((f) => f.slotIndex)).not.toContain(containing?.slot.index);
+  });
+
+  /**
+   * **The date outranks presence.** `Left <slot>` alone named the last
+   * fortnight he was wrongly paid for, and the date that makes those payments
+   * wrong was nowhere on the screen.
+   */
+  it("reads 'Left 12 Jun 2026' and names the period he was last paid in", async () => {
+    const { file } = await employeeFileCaller(US_USER).get({
+      externalId: "PO-0218",
+      year: 2026,
+      range: "full_year",
+    });
+
+    expect(file.presence.status.kind).toBe("left");
+    expect(file.presence.status.terminationDate).toBe("2026-06-12");
+
+    // The slot label is the register's, not this test's: the bi-weekly grid is
+    // anchored on the uploaded periods.
+    const lastPaid = [...file.slots].reverse().find((slot) => slot.gross !== null);
+    expect(file.presence.status.slotLabel).toBe(lastPaid?.slot.label);
+    expect(statusSentence(file.presence.status)).toBe(
+      `Left 12 Jun 2026 · last paid ${lastPaid?.slot.label}`,
+    );
+  });
+
+  /**
+   * **The final settlement is the period with the date in it**, not the last
+   * one paid. Taking the last paid slot excluded a fortnight nobody should
+   * have been paid for from K5-K8 and left his real final pay averaged in with
+   * eleven ordinary ones.
+   */
+  it("settles in the period containing the date, not the last one paid", async () => {
+    const { file } = await employeeFileCaller(US_USER).get({
+      externalId: "PO-0218",
+      year: 2026,
+      range: "full_year",
+    });
+
+    const containing = file.slots.find((slot) =>
+      slot.runs.some((run) => run.periodStart <= "2026-06-12" && "2026-06-12" <= run.periodEnd),
+    );
+    const lastPaid = [...file.slots].reverse().find((slot) => slot.gross !== null);
+
+    expect(file.presence.finalSettlementIndex).toBe(containing?.slot.index);
+    expect(file.presence.finalSettlementIndex).not.toBe(lastPaid?.slot.index);
+  });
+
+  /**
+   * The upload check raises it **before the period lands**, as a warning that
+   * does not block: the file is still the admin's to upload, and the figure is
+   * either money to recover or a date keyed wrongly.
+   */
+  it("warns at upload without refusing the file", async () => {
+    const file = "payroll_2026-06-14_to_2026-06-27.csv";
+    loadUs(file);
+
+    const check = await periodsCaller(US_USER).checkData({
+      rows: usRows(file),
+      mappings: usMappingsFor(file),
+      currencyCode: "USD",
+      periodStart: "2026-06-14",
+      periodEnd: "2026-06-27",
+      ...usControlTotals(file),
+    });
+
+    expect(check.valid).toBe(true);
+    expect(check.errors).toEqual([]);
+
+    const found = check.paidAfterTermination ?? [];
+    expect(found).toHaveLength(1);
+    expect(found[0]?.employeeId).toBe("PO-0218");
+    expect(found[0]?.severity).toBe("critical");
+    expect(found[0]?.description).toContain(
+      `Paid ${formatMoney(2358.98, "USD")} (80 regular hours)`,
+    );
+
+    // And the same sentence is in the warnings the modal shows, prefixed with
+    // the id, so it is read before anybody clicks Upload.
+    expect(
+      (check.warnings ?? []).some(
+        (w: { message: string }) => w.message.includes("PO-0218") && w.message.includes("after the termination date"),
+      ),
+    ).toBe(true);
+  });
+
+  /**
+   * **The Australian year's one leaver in range, where nothing is wrong.**
+   *
+   * Kieran Doyle's termination date is 11 June 2027 and his final pay is the
+   * June register, so there is no payment after the date and no flag — but the
+   * date is still what the status says, on the file and in the list, which
+   * disagreed about the same person while only the file had it.
+   */
+  it("names the date for an ordinary leaver, on the file and in the list", async () => {
+    const { file } = await employeeFileCaller().get({
+      externalId: "QH-1013",
+      year: 2026,
+      range: "ytd",
+    });
+
+    expect(file.presence.status.kind).toBe("left");
+    expect(file.presence.status.terminationDate).toBe("2027-06-11");
+    expect(statusSentence(file.presence.status)).toContain("Left 11 Jun 2027");
+    expect(file.flags.some((f) => f.type === "paid_after_termination")).toBe(false);
+
+    const list = await employeeFileCaller().list({
+      year: 2026,
+      range: "ytd",
+      scope: "everyone_on_record",
+      pageSize: 100,
+    });
+    const row = list.employees.find((e) => e.externalId === "QH-1013");
+    expect(row).toBeDefined();
+    expect(row?.terminationDate).toBe("2027-06-11");
+    expect(listStatus(row!).label).toBe("Left 11 Jun 2027");
+  });
+
+  /**
+   * **A recycled id is not a leaver.** QH-1018's earlier holder resigned on 18
+   * September 2026 and the register carries that date on every row of his
+   * spell, so reading it off the whole range would report Mia Fonoti — hired
+   * the following February and paid every month since — as having left.
+   */
+  it("does not read the previous holder's termination date as Mia's", async () => {
+    const { file } = await employeeFileCaller().get({
+      externalId: "QH-1018",
+      year: 2026,
+      range: "ytd",
+    });
+
+    expect(file.presence.status.terminationDate).toBeNull();
+    expect(file.presence.status.kind).not.toBe("left");
+    expect(file.flags.some((f) => f.type === "paid_after_termination")).toBe(false);
   });
 });

@@ -7,6 +7,7 @@ import {
   buildEmployeeFile,
   type EmployeeSnapshotRow,
 } from "@saas/payroll-core";
+import { formatMoney } from "@/components/annual/annual-utils";
 import { payDetailProcedure, router, type MemberContext } from "../trpc";
 import { parseRows, Numeric, IntLike, toIsoDate } from "../parse-rows";
 import {
@@ -728,6 +729,7 @@ export const employeeFileRouter = router({
             tolerances: scope.tolerances,
             supersededUploads: scope.supersededCount,
             slotsPerYear: scope.slotsPerYear,
+            formatMoney: (amount) => formatMoney(amount, scope.currency),
           }),
           knownToCompany: true,
         };
@@ -836,6 +838,9 @@ export const employeeFileRouter = router({
           tolerances: scope.tolerances,
           supersededUploads: scope.supersededCount,
           slotsPerYear: scope.slotsPerYear,
+          // Review PR 5.2: a flag's amounts print the way every card prints
+          // them — "USD 2,358.98", never "2358.98".
+          formatMoney: (amount) => formatMoney(amount, scope.currency),
         }),
         knownToCompany: true,
       };

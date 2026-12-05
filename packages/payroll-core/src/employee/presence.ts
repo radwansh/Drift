@@ -98,6 +98,61 @@ function withinSlot(date: string | null, slot: EmployeeSlotRow): boolean {
 }
 
 /**
+ * Whether a date falls inside a slot's **real** period window.
+ *
+ * The runs carry each uploaded period's own start and end; `slot.slot` is the
+ * calendar grid point `assignSlot` put it on, and the two are not the same
+ * window. A 26th-to-25th payroll's June slot covers 26 May to 25 June, so
+ * asking the calendar window whether it contains 12 June answers a different
+ * question from the one "the period that contains the termination date" asks.
+ *
+ * The slot window is the fallback for a slot with no runs, which no paid slot
+ * has — `withinSlot` is still what the hire-date tests use, where the slot is
+ * the unit being labelled rather than a window being searched.
+ */
+function periodContains(date: string | null, slot: EmployeeSlotRow): boolean {
+  if (!date) return false;
+  if (slot.runs.length === 0) return withinSlot(date, slot);
+  return slot.runs.some((run) => date >= run.periodStart && date <= run.periodEnd);
+}
+
+/**
+ * The termination date this range **knows about** (review PR 5.2): the latest
+ * one carried by a paid slot in the last presence span, on or before the end
+ * of R.
+ *
+ * **Restricted to the last span** because a register carries the termination
+ * date on every row of the spell it ends, so a rehire's first spell would
+ * report one for somebody working today. `buildEmployeeFile` passes a single
+ * spell, where the restriction is a no-op by construction; the guard is for a
+ * direct caller holding a whole range.
+ *
+ * **Bounded by the end of R** because notice is given before it takes effect:
+ * a date after the range is somebody employed throughout it, and calling them
+ * a leaver is wrong by however long the notice is.
+ */
+function terminationDateOf(
+  slots: readonly EmployeeSlotRow[],
+  spans: readonly PresenceSpan[],
+): string | null {
+  const span = spans[spans.length - 1];
+  if (!span) return null;
+
+  const rangeEnd = slots[slots.length - 1]?.slot.end;
+  let latest: string | null = null;
+
+  for (const slot of paidSlots(slots)) {
+    if (slot.slot.index < span.fromIndex) continue;
+    const date = slot.terminationDate;
+    if (date === null) continue;
+    if (rangeEnd !== undefined && date > rangeEnd) continue;
+    if (latest === null || date > latest) latest = date;
+  }
+
+  return latest;
+}
+
+/**
  * Status per spec 3.1/3.2, always naming the slot it is derived from.
  *
  * `left` outranks `joined`: somebody who joined in March and left in June is a
@@ -109,8 +164,9 @@ function statusOf(
   slots: readonly EmployeeSlotRow[],
   spans: readonly PresenceSpan[],
   idMayBeReused: boolean,
+  terminationDate: string | null,
 ): EmployeeStatus {
-  const base = { idMayBeReused, idMayHaveChanged: false };
+  const base = { idMayBeReused, idMayHaveChanged: false, terminationDate };
   const paid = paidSlots(slots);
   const covered = coveredSlots(slots);
 
@@ -121,6 +177,28 @@ function statusOf(
 
   if (!lastPaid || !firstPaid) {
     return { kind: "not_paid_in_range", slotLabel: null, slotIndex: null, ...base };
+  }
+
+  /**
+   * **A termination date outranks presence** (review PR 5.2).
+   *
+   * Presence can only say "absent from the latest register", which is the
+   * period *after* the final pay: US PO-0218 was terminated on 12 June and
+   * then paid for 80 hours in the fortnight after it and 72 in the one after
+   * that, so the file read `Left BW16` — the last fortnight he was wrongly
+   * paid for — and the date that makes those payments wrong appeared nowhere.
+   * Both facts are the answer, so the status carries both.
+   *
+   * Ahead of `rehired` as well, because `terminationDateOf` only ever reads
+   * the last span: a date there ends the latest spell whatever came before.
+   */
+  if (terminationDate !== null) {
+    return {
+      kind: "left",
+      slotLabel: lastPaid.slot.label,
+      slotIndex: lastPaid.slot.index,
+      ...base,
+    };
   }
 
   if (spans.length >= 2) {
@@ -162,20 +240,33 @@ function oneOffKeys(slot: EmployeeSlotRow): string[] {
 }
 
 /**
- * Spec 7.6: the last paid slot is a final settlement when any of
- *   (a) `termination_date` falls within the slot window,
+ * Spec 7.6: the final settlement is the period that **contains the termination
+ * date**; failing that, the last paid slot when either
  *   (b) a component whose classifier rule is a one-off earning is present, or
  *   (c) the employee does not appear in the next **covered** slot.
  *
  * It is excluded from K5-K8 and from any "largest increase" ranking, because a
  * month carrying severance, notice and a leave payout reads as a 300% pay rise.
+ *
+ * **(a) is the period with the date in it, not the last one paid** (review PR
+ * 5.2). They are the same period whenever the payroll is right, and when they
+ * are not, the difference is the whole finding: PO-0218's last paid slot is a
+ * fortnight he should not have been paid for at all, so excluding it from the
+ * averages hid the overpayment and left his real final pay averaged in with
+ * eleven ordinary ones.
  */
 function finalSettlementOf(
   slots: readonly EmployeeSlotRow[],
+  terminationDate: string | null,
 ): { index: number | null; keys: string[] } {
   const paid = paidSlots(slots);
   const last = paid[paid.length - 1];
   if (!last) return { index: null, keys: [] };
+
+  const settlement = paid.find((slot) => periodContains(terminationDate, slot));
+  if (settlement) {
+    return { index: settlement.slot.index, keys: oneOffKeys(settlement) };
+  }
 
   const keys = oneOffKeys(last);
 
@@ -185,9 +276,7 @@ function finalSettlementOf(
   const nextCovered = coveredSlots(slots).find((s) => s.slot.index > last.slot.index);
   const absentFromNextCovered = nextCovered !== undefined && nextCovered.kind === "not_paid";
 
-  const terminated = withinSlot(last.terminationDate, last);
-
-  if (terminated || keys.length > 0 || absentFromNextCovered) {
+  if (keys.length > 0 || absentFromNextCovered) {
     return { index: last.slot.index, keys };
   }
 
@@ -292,8 +381,12 @@ export function buildPresence(opts: {
     }
   }
 
-  const status = statusOf(slots, spans, idMayBeReused);
-  const settlement = finalSettlementOf(slots);
+  // One definition of the date, read by the status and by the settlement, so
+  // the two cannot name different periods for the same departure.
+  const terminationDate = terminationDateOf(slots, spans);
+
+  const status = statusOf(slots, spans, idMayBeReused, terminationDate);
+  const settlement = finalSettlementOf(slots, terminationDate);
 
   // Tenure only when `hire_date` is mapped, and never across a gap.
   //

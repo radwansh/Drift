@@ -22,6 +22,7 @@ import {
 import type { Category, ComparisonOutput, EmployeeRecord } from "@saas/payroll-core";
 import { memberProcedure, payDetailProcedure, router, PAY_DETAIL_ROLES } from "../trpc";
 import { CategoryEnum } from "../categories";
+import { formatMoney } from "@/components/annual/annual-utils";
 import { parseRows } from "../parse-rows";
 import { formatPeriodLabel } from "@/lib/date";
 import {
@@ -299,6 +300,9 @@ export const comparisonsRouter = router({
             // aggregator, so base pay is what this company says it is.
             categoryOf,
             variablePayHistory,
+            // Review PR 5.2: a flag's amounts print the way every card
+            // prints them — `USD 2,358.98`, never `2358.98`.
+            formatMoney: (amount) => formatMoney(amount, currency),
           },
         );
 

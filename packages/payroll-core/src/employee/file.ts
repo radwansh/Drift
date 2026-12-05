@@ -2,6 +2,7 @@ import type { Category, ExpectedSlot, PeriodType } from "../annual/types";
 import { classifyComponent, ambiguityFor } from "../annual/classify";
 import type { AnomalyTolerances } from "../anomaly-detector";
 import { minorUnits } from "../money";
+import { formatDayMonthYear } from "../date-text";
 import { buildChangeLog } from "./changelog";
 import {
   currentSpell as currentSpellOf,
@@ -22,29 +23,16 @@ import type {
   EmployeeTieOuts,
 } from "./types";
 
-/** "2026-09-18" as "18 Sep 2026", for a message a payroll admin reads. */
-const MONTHS = [
-  "Jan",
-  "Feb",
-  "Mar",
-  "Apr",
-  "May",
-  "Jun",
-  "Jul",
-  "Aug",
-  "Sep",
-  "Oct",
-  "Nov",
-  "Dec",
-] as const;
-
+/**
+ * "2026-09-18" as "18 Sep 2026", for a message a payroll admin reads.
+ *
+ * The month table moved to `src/date-text.ts` in review PR 5.2, because the
+ * termination-pay finding prints the same fragment and two tables would drift.
+ * The name and the null handling stay, so every caller here is unaffected.
+ */
 export function formatSpellDate(date: string | null): string {
   if (date === null) return "an unknown date";
-  const [year, month, day] = date.split("-");
-  if (!year || !month || !day) return date;
-  const name = MONTHS[Number(month) - 1];
-  if (!name) return date;
-  return `${Number(day)} ${name} ${year}`;
+  return formatDayMonthYear(date) ?? date;
 }
 
 /**
@@ -211,6 +199,12 @@ export interface BuildEmployeeFileOptions {
   supersededUploads: number;
   /** A full year's slot count for this cadence. See `BuildEmployeeKpisOptions`. */
   slotsPerYear: number;
+  /**
+   * How a flag prints an amount, from the caller that knows the currency
+   * (review PR 5.2). Absent, amounts print at two decimals with no code,
+   * which is what a pure test wants and what a screen must not show.
+   */
+  formatMoney?: (amount: number) => string;
 }
 
 export function buildEmployeeFile(opts: BuildEmployeeFileOptions): EmployeeFileResult {
@@ -225,6 +219,7 @@ export function buildEmployeeFile(opts: BuildEmployeeFileOptions): EmployeeFileR
     tolerances,
     supersededUploads,
     slotsPerYear,
+    formatMoney,
   } = opts;
 
   // Per block, so a KWD block keeps three decimals and a JPY block none. Every
@@ -303,6 +298,7 @@ export function buildEmployeeFile(opts: BuildEmployeeFileOptions): EmployeeFileR
     decimals,
     savedCategories,
     tolerances,
+    formatMoney,
   });
 
   // The id-reuse flag is the one thing that must look across the boundary: it

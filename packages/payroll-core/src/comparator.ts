@@ -9,6 +9,7 @@ import { aggregateResults, computeCompanyNotes } from "./aggregator";
 import { roundToMinorUnits, smallestUnit } from "./money";
 import { detectLifeEvent, lifeEventNote, type PeriodWindow } from "./life-events";
 import { minorUnits } from "./money";
+import { detectPaidAfterTermination } from "./termination-pay";
 
 export interface ComparisonResult {
   results: ComparisonOutput[];
@@ -120,6 +121,15 @@ export interface ComparisonOptions {
    * history only ever makes the result noisier, never quieter.
    */
   variablePayHistory?: Readonly<Record<string, readonly number[]>>;
+  /**
+   * How to print an amount in a flag. `apps/web` passes the same
+   * `formatMoney` the cards use, so a finding reads "USD 2,358.98" rather
+   * than "2358.98" (review PR 5.2; PR 7.2 extends it to the rest).
+   *
+   * Omitted, amounts print with two decimals and no code, which is what every
+   * flag did before.
+   */
+  formatMoney?: (amount: number) => string;
 }
 
 type AnomalyFlag = NonNullable<ComparisonOutput["anomalyFlags"]>[number];
@@ -144,24 +154,40 @@ type AnomalyFlag = NonNullable<ComparisonOutput["anomalyFlags"]>[number];
 function applyLifeEvent(
   flags: readonly AnomalyFlag[],
   event: ReturnType<typeof detectLifeEvent>,
-  previousPeriodLabel?: string,
+  current: EmployeeRecord | null,
+  opts: ComparisonOptions,
 ): AnomalyFlag[] {
   const extra: AnomalyFlag[] = [];
 
-  // Paid after the termination date had passed: either an overpayment to
-  // recover or a wrong date. Raised here because nothing else looks at the
-  // relationship between a date and a period window.
-  if (event.paidAfterTermination) {
+  /**
+   * Paid after the termination date had passed: either an overpayment to
+   * recover or a wrong date. Raised here because nothing else looks at the
+   * relationship between a date and a period window.
+   *
+   * **Review PR 5.2** moved the rule into `termination-pay.ts` so the upload
+   * check and the Employee File raise the same finding, and split the
+   * severity: critical when the payment includes time worked, a warning when
+   * every component on it is one a later run can legitimately carry. The old
+   * sentence named the raw ISO date and no amount at all, so the reader could
+   * not tell USD 4,862.15 of worked time from a leave payout.
+   */
+  const paidAfter =
+    current !== null && opts.currentPeriod !== undefined
+      ? detectPaidAfterTermination(current, opts.currentPeriod, {
+          formatMoney: opts.formatMoney,
+        })
+      : null;
+  if (paidAfter !== null) {
     extra.push({
       type: "paid_after_termination",
-      severity: "critical",
-      description: `Paid in this period although the termination date is ${event.terminationDate}, which is before it began.`,
+      severity: paidAfter.severity,
+      description: paidAfter.description,
     });
   }
 
   if (event.lifeEvent === null) return [...flags, ...extra];
 
-  const note = lifeEventNote(event, previousPeriodLabel);
+  const note = lifeEventNote(event, opts.previousPeriodLabel);
 
   const rewritten = flags.map((flag) => {
     if (flag.severity === "critical") return flag;
@@ -269,7 +295,7 @@ export function runComparison(
       variablePayHistory: opts.variablePayHistory?.[comparisonOutput.employeeExternalId],
     });
 
-    const anomalyFlags = applyLifeEvent(detected, event, opts.previousPeriodLabel);
+    const anomalyFlags = applyLifeEvent(detected, event, pair.current, opts);
 
     comparisonOutput.anomalyFlags = anomalyFlags.length > 0 ? anomalyFlags : null;
 

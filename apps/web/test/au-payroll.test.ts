@@ -203,12 +203,19 @@ describe("the data check carries the Payday Super report", () => {
   });
 
   /**
-   * Section 1.2: the proxy is the **company's** currency, not the period's.
+   * Section 1.2: the jurisdiction is the **company's**, not the period's.
    * `payroll_periods.currency_code` is a second field and the two can disagree;
    * a per-period read would turn the check on and off between periods of one
    * year.
+   *
+   * **Review PR 5.1 changed what settles it, and this is the test that says
+   * so.** The country the company chose at onboarding decides; the currency is
+   * only the fallback for a company that has not set one. This company has no
+   * country and reports in USD, so the check still does not run — same outcome
+   * as before, reached by reading the company rather than the upload, and the
+   * sentence now points at the setting that would actually turn it on.
    */
-  it("reads the company's currency, not the one chosen for the upload", async () => {
+  it("reads the company's own jurisdiction, not the one chosen for the upload", async () => {
     const user = await ensureUser(ctx.db, "clerk_au_period", { email: "auperiod@gate.test" });
     await setCurrency(user.companyId, "USD");
 
@@ -222,12 +229,14 @@ describe("the data check carries the Payday Super report", () => {
 
     expect(check.paydaySuper?.status).toBe("not_australian");
     // And the miss is loud, because this is the likelier direction to be wrong
-    // in: `companies.currency_code` defaults to USD.
+    // in: no country is set and `companies.currency_code` defaults to USD.
     expect(check.warnings.map((w) => w.message)).toEqual([
       "This register has a superannuation column (Superannuation Guarantee Contribution), " +
-        "but the company currency is not AUD. Set it to AUD to enable the Payday Super check.",
+        "but Clarivo does not read this company as Australian. Based on this company " +
+        "reporting in USD rather than AUD. Set the country in Settings to enable the " +
+        "Payday Super check.",
     ]);
-    // Still only a warning: the upload is not blocked over a currency setting.
+    // Still only a warning: the upload is not blocked over a company setting.
     expect(check.valid).toBe(true);
   });
 

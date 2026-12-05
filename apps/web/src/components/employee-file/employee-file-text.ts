@@ -1,9 +1,10 @@
-import type {
-  ChangeLogKind,
-  EmployeeCoverage,
-  EmployeeSlotKind,
-  EmployeeStatus,
-  KpiSuppression,
+import {
+  formatDayMonthYear,
+  type ChangeLogKind,
+  type EmployeeCoverage,
+  type EmployeeSlotKind,
+  type EmployeeStatus,
+  type KpiSuppression,
 } from "@saas/payroll-core";
 import { formatMoney, formatRatio } from "@/components/annual/annual-utils";
 
@@ -179,14 +180,31 @@ export function scopeForRange(
   return range === "full_year" || range === "previous_year" ? "full_year_actual" : "to_date";
 }
 
-/** The file's employment status, always naming the slot it came from. */
+/**
+ * The file's employment status, always naming the slot it came from.
+ *
+ * **A leaver's date and their last paid period are two facts, and the badge
+ * carries both** (review PR 5.2). `Left BW16` alone was the period after the
+ * one that mattered: PO-0218 was terminated on 12 June and then paid for two
+ * more fortnights, so the badge named the last of the wrong payments and the
+ * date that makes them wrong appeared nowhere on the screen.
+ *
+ * Where no termination-date column is mapped there is no date to print, and
+ * the slot label on its own is still the honest answer.
+ */
 export function statusSentence(status: EmployeeStatus): string {
   const slot = status.slotLabel;
   switch (status.kind) {
     case "active":
       return slot ? `Active · paid ${slot}` : "Active";
-    case "left":
-      return slot ? `Left ${slot}` : "Left";
+    case "left": {
+      const date =
+        status.terminationDate === null
+          ? null
+          : (formatDayMonthYear(status.terminationDate) ?? status.terminationDate);
+      if (date === null) return slot ? `Left ${slot}` : "Left";
+      return slot ? `Left ${date} · last paid ${slot}` : `Left ${date}`;
+    }
     case "joined":
       return slot ? `Joined ${slot}` : "Joined";
     case "rehired":

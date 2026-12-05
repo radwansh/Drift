@@ -259,6 +259,13 @@ export const payrollPeriodsRouter = router({
           net: input.controlTotalNet,
         },
         answeredCategories: await answeredCategories(ctx.db, ctx.companyId, input.mappings),
+        // Review PR 5.2: the window every date-against-period check needs.
+        // Not gated on jurisdiction — being paid after a termination date is
+        // not an Australian question, and a US register is where it was found.
+        period:
+          input.periodStart && input.periodEnd
+            ? { start: input.periodStart, end: input.periodEnd }
+            : undefined,
         paydaySuper:
           input.periodStart && input.periodEnd
             ? {
@@ -282,6 +289,8 @@ export const payrollPeriodsRouter = router({
         controlTotalsMissing: validation.controlTotalsMissing,
         openQuestions: validation.openQuestions,
         paydaySuper: validation.paydaySuper,
+        // Review PR 5.2: raised before the period lands, never blocking it.
+        paidAfterTermination: validation.paidAfterTermination,
       };
     }),
 

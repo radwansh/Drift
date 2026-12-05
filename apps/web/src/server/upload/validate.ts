@@ -6,6 +6,8 @@ import {
   openQuestionsFor,
   unplacedQuestionsFor,
   readColumnValues,
+  readDateColumn,
+  detectPaidAfterTermination,
   minorUnits,
   isSnapshotField,
   CATEGORY_LABELS,
@@ -15,10 +17,12 @@ import {
   type OpenQuestion,
   type PaydaySuperReport,
   type ReconcileRow,
+  type TerminationPayFinding,
   type ReconciliationReport,
   type ControlTotals,
   type ControlTotalCheck,
 } from "@saas/payroll-core";
+import { formatMoney } from "@/components/annual/annual-utils";
 
 interface Mapping {
   sourceColumn: string;
@@ -95,6 +99,28 @@ interface ValidationResult {
    * The headline and any wrong-jurisdiction notice go in `warnings`.
    */
   paydaySuper: PaydaySuperReport | null;
+  /**
+   * Rows paid in a period that **begins after** their termination date
+   * (review PR 5.2).
+   *
+   * **Never an error**, for the same reason the Payday Super report is not:
+   * it says what the register shows. US PO-0218 was paid for 80 hours in the
+   * fortnight after his termination date and for 72 in the one after that,
+   * and the admin should see that before the period lands rather than find it
+   * in a comparison a week later — but the file is still theirs to upload.
+   *
+   * Empty when no termination-date column is mapped, or when the caller sent
+   * no period: the rule needs both, and guessing either is how a final pay
+   * gets reported as an overpayment.
+   */
+  paidAfterTermination: PaidAfterTerminationRow[];
+}
+
+export interface PaidAfterTerminationRow extends TerminationPayFinding {
+  /** The register's own employee id, or `row N` when none is mapped. */
+  employeeId: string;
+  /** The spreadsheet row, counting the header, as every other warning does. */
+  row: number;
 }
 
 export interface ValidateOptions {
@@ -131,6 +157,15 @@ export interface ValidateOptions {
     company: JurisdictionCompany;
     period: { start: string; end: string };
   };
+  /**
+   * The period being uploaded, for every check that compares a date on a row
+   * with the window it was paid in (review PR 5.2).
+   *
+   * Separate from `paydaySuper.period`, which gates on jurisdiction as well:
+   * being paid after a termination date is not an Australian question, and a
+   * US register is where it was found. Absent, the check does not run.
+   */
+  period?: { start: string; end: string };
 }
 
 export function validateRows(
@@ -314,6 +349,52 @@ export function validateRows(
         answeredCategories: options.answeredCategories,
       })
     : null;
+
+  /**
+   * **Paid after the termination date** (review PR 5.2), before the period
+   * lands rather than after.
+   *
+   * The rule is `termination-pay.ts`'s, so this says exactly what the
+   * comparison and the Employee File say about the same row. The amount goes
+   * through the same `formatMoney` the screens use, so the admin reads
+   * "USD 2,358.98" here and on every other surface.
+   *
+   * It rides on `registerRows`, which needs a gross and a net column — the
+   * same pair the reconciliation needs, and the upload has nothing to check
+   * without them.
+   */
+  const paidAfterTermination: PaidAfterTerminationRow[] = [];
+  const terminationMapping = mappings.find((m) => m.snapshotField === "termination_date");
+  if (options.period && terminationMapping && registerRows) {
+    const dates = readDateColumn(
+      rows.map((row) => row[terminationMapping.sourceColumn]),
+    ).values;
+    const money = (amount: number) => formatMoney(amount, options.currencyCode ?? "USD");
+
+    for (const [index, register] of registerRows.entries()) {
+      const finding = detectPaidAfterTermination(
+        {
+          grossSalary: register.gross,
+          terminationDate: dates[index] ?? null,
+          components: register.components,
+        },
+        options.period,
+        { formatMoney: money },
+      );
+      if (finding === null) continue;
+
+      paidAfterTermination.push({
+        ...finding,
+        employeeId: register.employeeId,
+        row: index + 2,
+      });
+      warnings.push({
+        row: index + 2,
+        message: `${register.employeeId}: ${finding.description}`,
+        severity: "warning",
+      });
+    }
+  }
 
   /**
    * Review 3.2, point 4: while a money column is unplaced, the arithmetic is
@@ -514,6 +595,7 @@ export function validateRows(
     openQuestions,
     textColumns,
     paydaySuper,
+    paidAfterTermination,
   };
 }
 

@@ -11,7 +11,8 @@ import { resolveEmployeeCategory } from "./file";
 import { diffComponents } from "../differ";
 import { calculateDelta } from "../delta-calculator";
 import { paidSlots, gapLabelsBetween } from "./slots";
-import type { EmployeeFlag, EmployeeSlotRow } from "./types";
+import { detectPaidAfterTermination, type TerminationPayRow } from "../termination-pay";
+import type { EmployeeFlag, EmployeeSlotRow, EmployeeSnapshotRow } from "./types";
 
 /**
  * Reconciliation breaches and anomaly flags, by reuse (step C4).
@@ -81,6 +82,44 @@ export function reconcileEmployeeRange(opts: {
     decimals: opts.decimals,
     answeredCategories: opts.savedCategories,
   });
+}
+
+/**
+ * One **uploaded period's** rows summed, as `detectPaidAfterTermination` wants
+ * them.
+ *
+ * Per period and not per slot, because the rule is a date-against-window test
+ * and the slot's window is the calendar grid point rather than what anybody
+ * was paid for. Duplicate rows are summed, which is the Employee File's answer
+ * everywhere else and the figure that ties to the register.
+ *
+ * A blank cell stays **null, never 0**: `detectPaidAfterTermination` skips
+ * null, and a key read as 0 would be listed as a component of the payment
+ * (spec 7.14).
+ */
+function periodRowOf(rows: readonly EmployeeSnapshotRow[]): TerminationPayRow {
+  let grossSalary = 0;
+  let terminationDate: string | null = null;
+  const components: Record<string, number | null> = {};
+
+  for (const row of rows) {
+    grossSalary += row.gross;
+    if (
+      row.terminationDate !== null &&
+      (terminationDate === null || row.terminationDate > terminationDate)
+    ) {
+      terminationDate = row.terminationDate;
+    }
+    for (const [key, value] of Object.entries(row.components)) {
+      if (value === null) {
+        if (!(key in components)) components[key] = null;
+        continue;
+      }
+      components[key] = (components[key] ?? 0) + value;
+    }
+  }
+
+  return { grossSalary, terminationDate, components };
 }
 
 /** An `EmployeeRecord`, as the anomaly detector wants one, from a slot. */
@@ -174,6 +213,12 @@ export interface BuildEmployeeFlagsOptions {
   savedCategories?: Readonly<Record<string, Category>>;
   /** From `companies.settings`. Absent falls back to `DEFAULT_TOLERANCES`. */
   tolerances?: Partial<AnomalyTolerances>;
+  /**
+   * How a flag prints an amount. Injected, because this package has no
+   * currency: `apps/web` passes the same `formatMoney` every card uses, so
+   * the flag reads "USD 2,358.98" rather than "2358.98" (review PR 5.2).
+   */
+  formatMoney?: (amount: number) => string;
 }
 
 export function buildEmployeeFlags(opts: BuildEmployeeFlagsOptions): EmployeeFlagsResult {
@@ -221,6 +266,48 @@ export function buildEmployeeFlags(opts: BuildEmployeeFlagsOptions): EmployeeFla
       difference: null,
       spansGap: false,
     });
+  }
+
+  /**
+   * **Paid after the termination date** (review PR 5.2), per uploaded period.
+   *
+   * The rule is `termination-pay.ts`'s, so the Employee File says exactly what
+   * the upload check said before the period landed and what the comparison
+   * says about the same row. Nothing here was raising it at all: the
+   * reconciliation checks two identities and `detectAnomalies` checks
+   * movements, and neither has ever looked at a date.
+   *
+   * The window is each **run's** own `periodStart`/`periodEnd`, never the
+   * slot's: a 26th-to-25th payroll's slot window is not the window anybody
+   * was paid for, and the whole rule is a date against a window. Two uploads
+   * merged onto one slot are two payments and raise two flags.
+   *
+   * A `duplicate` slot is **not** skipped the way the pairwise checks below
+   * skip it. They skip it because summing two rows reads as a doubling; this
+   * compares a date with a window, and the sum is the money that left.
+   */
+  for (const slot of paidSlots(slots)) {
+    for (const run of slot.runs) {
+      const finding = detectPaidAfterTermination(
+        periodRowOf(slot.rows.filter((row) => row.payrollPeriodId === run.periodId)),
+        { start: run.periodStart, end: run.periodEnd },
+        { formatMoney: opts.formatMoney },
+      );
+      if (finding === null) continue;
+
+      flags.push({
+        type: "paid_after_termination",
+        severity: finding.severity,
+        description: finding.description,
+        source: "anomaly",
+        slotLabel: slot.slot.label,
+        slotIndex: slot.slot.index,
+        expected: null,
+        actual: null,
+        difference: null,
+        spansGap: false,
+      });
+    }
   }
 
   const tolerances: AnomalyTolerances = { ...DEFAULT_TOLERANCES, ...opts.tolerances };
