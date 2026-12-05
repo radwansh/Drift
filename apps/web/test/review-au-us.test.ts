@@ -649,14 +649,38 @@ describe("the US year, all 48 registers", () => {
   });
 
   /**
-   * **PR 3.3's acceptance.** 581 before, of which 479 said "fell 100.0%".
+   * **PR 3.3's acceptance, and then PR 5.7's.** 581 before, of which 479 said
+   * "fell 100.0%". PR 3.3 — base pay read with the company's own categories —
+   * took it to **six**. PR 5.7 takes those six to **none**, and that is its
+   * acceptance rather than a regression:
+   *
+   * All six were hours- or payout-driven. With `Regular Hours` mapped, the
+   * rate is `Regular Earnings ÷ Regular Hours` and none of this workforce's
+   * moves by more than 10%, so there is no rate movement to report; the final-
+   * pay cases are `leaving` life events (PR 6.4), which rewrite a pay-movement
+   * flag into a note that explains it.
+   *
+   * Exact, not `<=`, so a change in either direction has to be looked at.
    */
-  it("raises at most six base-pay warnings across the 47 comparisons", () => {
+  it("raises no base-pay warning across the 47 comparisons", () => {
     const base = usFlags.filter((f) => f.type === "base_rate_change");
-    // Exactly the figure the review predicted when it recomputed with
-    // "Regular Earnings" counted as base pay. Exact, not <=, so a change
-    // either way has to be looked at.
-    expect(base).toHaveLength(6);
+    expect(base).toEqual([]);
+  });
+
+  /**
+   * **PR 5.7's US acceptance.** Nobody's `Regular Earnings ÷ Regular Hours`
+   * moves beyond the tolerance in either year, so no rate flag either — and
+   * no duplicate-payment flag for PO-0402, whose 870.00 to 1,740.00 is exactly
+   * 2x because his first period was a half period.
+   */
+  it("raises no rate flag and no duplicate payment anywhere in the US year", () => {
+    expect(
+      usFlags.filter((f) => f.type === "possible_duplicate_payment"),
+    ).toEqual([]);
+
+    // Named so a future change shows which employee it broke for.
+    const his = usFlags.filter((f) => f.employeeId === "PO-0402");
+    expect(his.map((f) => f.type)).not.toContain("possible_duplicate_payment");
   });
 
   it("never says a base pay fell 100%", () => {
@@ -2624,5 +2648,75 @@ describe("PR 5.5: overtime paid to an employee marked Exempt", () => {
     const exempt = file.flags.filter((f) => f.type === "exempt_overtime");
     expect(exempt).toHaveLength(3);
     expect(exempt.every((f) => f.severity === "warning")).toBe(true);
+  });
+});
+
+/**
+ * **Review PR 5.7: the Australian year, which has no hours column.**
+ *
+ * Xero's `Ordinary Hours` is a **money** column and the only quantities on
+ * these registers are `Overtime Hours` and `FTE`, so there is no rate to
+ * compute and the base-pay rule is what applies. It now says what it can — the
+ * FTE either side and whether leave is on the register — and the two planted
+ * mistakes it catches are no longer worded like noise.
+ */
+describe("PR 5.7: the Australian base-pay rule says what it can", () => {
+  /**
+   * **Mistake 5: a month's salary paid twice**, January to February 2027.
+   * 13,173.33 becomes 26,346.66, and the only flag was "Base pay rose 100.0%,
+   * from 13173.33 to 26346.66" — a warning among hundreds.
+   */
+  it("calls QH-1004's doubled salary a critical duplicate payment", () => {
+    const his = auFlags.filter((f) => f.employeeId === "QH-1004" && f.pair === 7);
+    const flag = his.find((f) => f.type === "possible_duplicate_payment");
+
+    expect(flag?.severity).toBe("critical");
+    expect(flag?.description).toContain("Possible duplicate payment");
+    expect(flag?.description).toContain("exactly 2x");
+    expect(flag?.description).toContain(formatMoney(26346.66, "AUD"));
+
+    // One account of the movement: the duplicate outranks the base-pay rule.
+    expect(his.map((f) => f.type)).not.toContain("base_rate_change");
+  });
+
+  /**
+   * **Mistake 4: a rate keyed 64.50 instead of 46.50**, October to November
+   * 2026. The figures are the register's own; "7656.999999999999" was the
+   * binary subtraction printed raw.
+   */
+  it("reads QH-1020's warning in money, with no raw float", () => {
+    const his = auFlags.filter((f) => f.employeeId === "QH-1020" && f.pair === 4);
+    const flag = his.find((f) => f.type === "base_rate_change");
+
+    expect(flag?.severity).toBe("warning");
+    expect(flag?.description).toContain(
+      `from ${formatMoney(7657, "AUD")} to ${formatMoney(10621, "AUD")}`,
+    );
+    expect(flag?.description).toContain("with FTE unchanged at 1.0");
+    // 10621 - 7657 is 2963.9999999999995 in binary, and 7656.999999999999
+    // is what the subtraction used to print.
+    expect(flag?.description).not.toMatch(/\d\.\d{3,}/);
+  });
+
+  /**
+   * **No duplicate flag anywhere else in the year.** Every other employee is
+   * paid the same month after month, which is exactly the series a median is
+   * taken over — so a rule that fired on it would fire on everybody.
+   */
+  it("raises the duplicate flag for nobody else", () => {
+    const duplicates = auFlags.filter(
+      (f) => f.type === "possible_duplicate_payment",
+    );
+    expect([...new Set(duplicates.map((f) => f.employeeId))]).toEqual(["QH-1004"]);
+  });
+
+  /**
+   * **And no rate flag at all**, because no AU register maps an hours quantity
+   * the rate could be computed from. The pairing answers null rather than
+   * dividing `Ordinary Hours` — which is money — by itself.
+   */
+  it("computes no hourly rate from an Australian register", () => {
+    const rates = auFlags.filter((f) => f.description.includes("Hourly rate"));
+    expect(rates).toEqual([]);
   });
 });

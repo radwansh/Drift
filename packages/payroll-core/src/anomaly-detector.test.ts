@@ -436,3 +436,207 @@ describe("categoryOf: the company's own answer for what a component is", () => {
     expect(honoured.map((f) => f.description).join(" ")).not.toContain("100.0%");
   });
 });
+
+/**
+ * **Review PR 5.7: tell a rate change from an hours change, and name a
+ * doubled payment.**
+ *
+ * The rule compared base **pay**, so for hourly staff an hours change and a
+ * mistyped rate looked identical, and the two real Australian mistakes it does
+ * catch were worded like noise: "Base pay rose 38.7%, from 7656.999999999999
+ * to 10621" for a rate keyed 64.50 instead of 46.50, and "Base pay rose
+ * 100.0%" for a month's salary paid twice.
+ */
+describe("PR 5.7: the rate, the pay, or the duplicate", () => {
+  const hourly = (hours: number, earnings: number, extra: Record<string, number> = {}) => ({
+    "Regular Hours": hours,
+    "Regular Earnings": earnings,
+    ...extra,
+  });
+
+  const pair = (current: Record<string, number>, previous: Record<string, number>) =>
+    makeComparison({ currentComponents: current, previousComponents: previous });
+
+  /** With an hours column, the rate is what is reported — not the pay. */
+  it("reports a rate move on similar hours, naming both rates", () => {
+    const current = hourly(80, 2528);
+    const previous = hourly(80, 2080);
+    const flags = detectAnomalies(
+      rec(current, 2528, 2000),
+      rec(previous, 2080, 1700),
+      pair(current, previous),
+    );
+
+    const flag = flags.find((f) => f.type === "base_rate_change");
+    expect(flag?.description).toBe(
+      "Hourly rate rose 21.5%, from 26.00 to 31.60, on similar hours (80 against 80).",
+    );
+  });
+
+  /**
+   * **The acceptance that matters most.** PO-0313's final period is half PTO:
+   * base ÷ regular hours reads 52.67 an hour against a real 31.60, a 66.7%
+   * "rise" on a period where nothing about the rate changed. 780 US
+   * employee-pairs read that way.
+   */
+  it("says nothing when only the hours moved", () => {
+    const current = hourly(72, 2275.2, { "PTO Pay": 1516.8 });
+    const previous = hourly(80, 2528, { "PTO Pay": 0 });
+    const flags = detectAnomalies(
+      rec(current, 3792, 3000),
+      rec(previous, 2528, 2000),
+      pair(current, previous),
+    );
+
+    expect(types(flags)).not.toContain("base_rate_change");
+  });
+
+  /**
+   * Without an hours column the base-pay rule stays, and says the two things
+   * that would explain the movement without a rate: the FTE and the leave.
+   */
+  it("keeps the base-pay rule where there are no hours, with the FTE and the leave", () => {
+    const current = { "Ordinary Hours": 10621 };
+    const previous = { "Ordinary Hours": 7657 };
+    const flags = detectAnomalies(
+      { ...rec(current, 10621, 8000), fte: 1 },
+      { ...rec(previous, 7657, 6000), fte: 1 },
+      pair(current, previous),
+    );
+
+    const flag = flags.find((f) => f.type === "base_rate_change");
+    expect(flag?.description).toBe(
+      "Base pay rose 38.7%, from 7,657.00 to 10,621.00, with FTE unchanged at 1.0 and " +
+        "no leave in either period.",
+    );
+    // No raw float: 10621 - 7657 is 2963.9999999999995 in binary.
+    expect(flag?.description).not.toMatch(/\d{6,}/);
+  });
+
+  it("names an FTE change rather than implying a rate", () => {
+    const current = { Salary: 2500 };
+    const previous = { Salary: 5000 };
+    const flags = detectAnomalies(
+      { ...rec(current, 2500, 2000), fte: 0.5 },
+      { ...rec(previous, 5000, 4000), fte: 1 },
+      pair(current, previous),
+    );
+
+    expect(flags.find((f) => f.type === "base_rate_change")?.description).toContain(
+      "with FTE moving from 1.0 to 0.5",
+    );
+  });
+
+  it("prints the amounts through the formatter it was given", () => {
+    const current = { Salary: 7000 };
+    const previous = { Salary: 5000 };
+    const flags = detectAnomalies(
+      rec(current, 7000, 6000),
+      rec(previous, 5000, 4000),
+      pair(current, previous),
+      { formatMoney: (amount) => `AUD ${amount.toFixed(2)}` },
+    );
+
+    expect(flags.find((f) => f.type === "base_rate_change")?.description).toContain(
+      "from AUD 5000.00 to AUD 7000.00",
+    );
+  });
+
+  /**
+   * **AU mistake 5: a month's salary paid twice.** 13,173.33 becomes
+   * 26,346.66, which is exactly twice the median of the months before it.
+   */
+  it("raises a critical duplicate payment for an exact doubling", () => {
+    const current = { Salary: 26346.66 };
+    const previous = { Salary: 13173.33 };
+    const flags = detectAnomalies(
+      { ...rec(current, 26346.66, 20000), fte: 1 },
+      { ...rec(previous, 13173.33, 10000), fte: 1 },
+      pair(current, previous),
+      { basePayHistory: [13173.33, 13173.33, 13173.33] },
+    );
+
+    const flag = flags.find((f) => f.type === "possible_duplicate_payment");
+    expect(flag?.severity).toBe("critical");
+    expect(flag?.description).toBe(
+      "Possible duplicate payment: base pay of 26,346.66 is exactly 2x the median of " +
+        "13,173.33 across this employee's 4 earlier periods, with no FTE or rate change.",
+    );
+
+    // One account of the movement, not two: the duplicate outranks the
+    // base-pay rule, which would also have fired at 100%.
+    expect(types(flags)).not.toContain("base_rate_change");
+  });
+
+  it("finds a trebling too", () => {
+    const current = { Salary: 15000 };
+    const previous = { Salary: 5000 };
+    const flags = detectAnomalies(
+      rec(current, 15000, 12000),
+      rec(previous, 5000, 4000),
+      pair(current, previous),
+      { basePayHistory: [5000, 5000] },
+    );
+    expect(flags.find((f) => f.type === "possible_duplicate_payment")?.description).toContain(
+      "exactly 3x",
+    );
+  });
+
+  /**
+   * **PO-0402's first full period.** He goes from 870.00 to 1,740.00 — exactly
+   * 2x — because his first period was a half period. With the pair supplying
+   * one sample and no history behind it, the rule cannot reach two samples and
+   * stays silent, without needing to know what a part period is.
+   */
+  it("skips an employee's first full period", () => {
+    const current = { Salary: 1740 };
+    const previous = { Salary: 870 };
+    const flags = detectAnomalies(
+      rec(current, 1740, 1500),
+      rec(previous, 870, 800),
+      pair(current, previous),
+    );
+    expect(types(flags)).not.toContain("possible_duplicate_payment");
+    // The base-pay rule still has its say, because nothing more precise did.
+    expect(types(flags)).toContain("base_rate_change");
+  });
+
+  it("stays silent when a doubled FTE explains the doubling", () => {
+    const current = { Salary: 10000 };
+    const previous = { Salary: 5000 };
+    const flags = detectAnomalies(
+      { ...rec(current, 10000, 8000), fte: 1 },
+      { ...rec(previous, 5000, 4000), fte: 0.5 },
+      pair(current, previous),
+      { basePayHistory: [5000, 5000] },
+    );
+    expect(types(flags)).not.toContain("possible_duplicate_payment");
+  });
+
+  it("stays silent when the hourly rate doubled, which is the other rule", () => {
+    const current = hourly(80, 5000);
+    const previous = hourly(80, 2500);
+    const flags = detectAnomalies(
+      rec(current, 5000, 4000),
+      rec(previous, 2500, 2000),
+      pair(current, previous),
+      { basePayHistory: [2500, 2500] },
+    );
+    expect(types(flags)).not.toContain("possible_duplicate_payment");
+    expect(flags.find((f) => f.type === "base_rate_change")?.description).toContain(
+      "Hourly rate rose 100.0%",
+    );
+  });
+
+  it("does not call an ordinary rise a duplicate", () => {
+    const current = { Salary: 5500 };
+    const previous = { Salary: 5000 };
+    const flags = detectAnomalies(
+      rec(current, 5500, 4500),
+      rec(previous, 5000, 4000),
+      pair(current, previous),
+      { basePayHistory: [5000, 5000, 5000] },
+    );
+    expect(types(flags)).not.toContain("possible_duplicate_payment");
+  });
+});

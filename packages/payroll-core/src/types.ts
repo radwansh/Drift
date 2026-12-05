@@ -32,6 +32,15 @@ export interface EmployeeRecord {
    * non-US register and every pure test that does not care.
    */
   dimensions?: Readonly<Record<string, string>>;
+  /**
+   * `employee_snapshots.fte` (review PR 5.7).
+   *
+   * A base-pay movement that an FTE change explains is the payroll working:
+   * the message says so rather than leaving the reader to find out, and the
+   * duplicate-payment rule will not fire while it moved. May legitimately
+   * exceed 1 — some registers express overtime as FTE.
+   */
+  fte?: number | null;
 }
 
 /** The five statuses. A stored column, and what every consumer switches on. */

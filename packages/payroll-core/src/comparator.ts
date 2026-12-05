@@ -122,6 +122,16 @@ export interface ComparisonOptions {
    */
   variablePayHistory?: Readonly<Record<string, readonly number[]>>;
   /**
+   * **Base pay in the periods before the pair**, per employee id, newest
+   * first (review PR 5.7).
+   *
+   * Only the duplicate-payment rule reads it, as the sample for a median.
+   * See `AnomalyOptions.basePayHistory`: with no history the rule cannot
+   * reach its two samples and stays silent, which is the safe direction for
+   * an option a pure test will not pass.
+   */
+  basePayHistory?: Readonly<Record<string, readonly number[]>>;
+  /**
    * How to print an amount in a flag. `apps/web` passes the same
    * `formatMoney` the cards use, so a finding reads "USD 2,358.98" rather
    * than "2358.98" (review PR 5.2; PR 7.2 extends it to the rest).
@@ -293,6 +303,7 @@ export function runComparison(
       decimals,
       categoryOf: opts.categoryOf,
       variablePayHistory: opts.variablePayHistory?.[comparisonOutput.employeeExternalId],
+      basePayHistory: opts.basePayHistory?.[comparisonOutput.employeeExternalId],
       formatMoney: opts.formatMoney,
     });
 
