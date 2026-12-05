@@ -214,6 +214,9 @@ export const comparisonsRouter = router({
           // than "departed" in the month after.
           hireDate: s.hireDate,
           terminationDate: s.terminationDate,
+          // Review PR 5.5: the register's categorical columns, for the one
+          // rule that reads a fact about the person rather than the money.
+          dimensions: (s.dimensions ?? {}) as Record<string, string>,
         }));
 
       const [run] = await ctx.db

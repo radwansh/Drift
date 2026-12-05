@@ -8,6 +8,8 @@ import {
   readColumnValues,
   readDateColumn,
   detectPaidAfterTermination,
+  detectExemptOvertime,
+  classifyComponent,
   minorUnits,
   isSnapshotField,
   CATEGORY_LABELS,
@@ -18,6 +20,7 @@ import {
   type PaydaySuperReport,
   type ReconcileRow,
   type TerminationPayFinding,
+  type ExemptOvertimeFinding,
   type ReconciliationReport,
   type ControlTotals,
   type ControlTotalCheck,
@@ -114,6 +117,25 @@ interface ValidationResult {
    * gets reported as an overpayment.
    */
   paidAfterTermination: PaidAfterTerminationRow[];
+  /**
+   * Rows marked FLSA Exempt that carry overtime (review PR 5.5).
+   *
+   * **Never an error**: 29 CFR 541.604(a) allows an exempt employee to be
+   * paid extra compensation above the guaranteed salary without losing the
+   * exemption. It is still worth a look, because it usually means the FLSA
+   * status or the pay item is wrong, and PO-0106's three October periods
+   * carried 1,104.48 each in a column nothing read.
+   *
+   * Empty when no FLSA column is mapped, which is every non-US register.
+   */
+  exemptOvertime: ExemptOvertimeRow[];
+}
+
+export interface ExemptOvertimeRow extends ExemptOvertimeFinding {
+  /** The register's own employee id, or `row N` when none is mapped. */
+  employeeId: string;
+  /** The spreadsheet row, counting the header, as every other warning does. */
+  row: number;
 }
 
 export interface PaidAfterTerminationRow extends TerminationPayFinding {
@@ -397,6 +419,55 @@ export function validateRows(
   }
 
   /**
+   * **Overtime on a row marked Exempt** (review PR 5.5), before the period
+   * lands rather than after.
+   *
+   * The rule is `us/exempt-overtime.ts`'s, so this says exactly what the
+   * comparison and the Employee File say about the same row. It gates itself
+   * on an FLSA column being mapped, so there is nothing to skip for a
+   * register that carries none.
+   */
+  const exemptOvertime: ExemptOvertimeRow[] = [];
+  // Every dimension, not a guess at which one is the FLSA column:
+  // `flsaStatusOf` matches on the name the admin accepted, which may be
+  // `Exempt Status` or `FLSA Classification` rather than the proposed one.
+  const dimensionMappings = mappings.filter(
+    (m) => m.dimensionName !== null && m.dimensionName !== undefined && m.dimensionName.trim().length > 0,
+  );
+  if (registerRows && dimensionMappings.length > 0) {
+    const money = (amount: number) => formatMoney(amount, options.currencyCode ?? "USD");
+    // The admin's answer first, the built-in vocabulary second — the
+    // `saved ?? classifyComponent` order every other engine uses.
+    const categoryOf = (key: string): Category =>
+      options.answeredCategories?.[key] ?? classifyComponent(key);
+
+    for (const [index, register] of registerRows.entries()) {
+      const source = rows[index];
+      if (source === undefined) continue;
+
+      const dimensions: Record<string, string> = {};
+      for (const m of dimensionMappings) {
+        const value = source[m.sourceColumn];
+        if (value === null || value === undefined) continue;
+        dimensions[m.dimensionName!.trim()] = String(value).trim();
+      }
+
+      const finding = detectExemptOvertime(
+        { dimensions, components: register.components },
+        { categoryOf, formatMoney: money },
+      );
+      if (finding === null) continue;
+
+      exemptOvertime.push({ ...finding, employeeId: register.employeeId, row: index + 2 });
+      warnings.push({
+        row: index + 2,
+        message: `${register.employeeId}: ${finding.description}`,
+        severity: "warning",
+      });
+    }
+  }
+
+  /**
    * Review 3.2, point 4: while a money column is unplaced, the arithmetic is
    * **not checkable**, so it is not reported as wrong.
    *
@@ -596,6 +667,7 @@ export function validateRows(
     textColumns,
     paydaySuper,
     paidAfterTermination,
+    exemptOvertime,
   };
 }
 

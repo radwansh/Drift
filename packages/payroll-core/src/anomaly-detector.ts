@@ -1,6 +1,7 @@
 import type { EmployeeRecord, ComparisonOutput } from "./types";
 import { smallestUnit, DEFAULT_MINOR_UNITS } from "./money";
 import { classifyComponent } from "./annual/classify";
+import { detectExemptOvertime } from "./us/exempt-overtime";
 import type { Category } from "./annual/types";
 
 /**
@@ -109,6 +110,15 @@ export interface AnomalyOptions {
    * direction for an option a pure test will not pass.
    */
   variablePayHistory?: readonly number[];
+  /**
+   * How a flag prints an amount. Injected, because this package has no
+   * currency: `apps/web` passes the same `formatMoney` every card uses.
+   *
+   * Only the exempt-overtime message reads it today (review PR 5.5). PR 7.2
+   * is the work of taking every other message through it; until then the
+   * rest print a raw number and this is the hook they will use.
+   */
+  formatMoney?: (amount: number) => string;
 }
 
 /**
@@ -141,6 +151,30 @@ export function detectAnomalies(
   // caught for a joiner too — a new employee with net above gross is the same
   // defect as a continuing one, and the old guard returned early for both.
   checkImpossibleValues(flags, comparisonOutput, quantum);
+
+  /**
+   * **Overtime paid to an employee marked Exempt** (review PR 5.5), on the
+   * current period alone and so **before** the pair guard: a joiner's first
+   * period is the one most likely to carry the wrong FLSA status, and it has
+   * no previous row to pair with.
+   *
+   * The rule is `us/exempt-overtime.ts`'s, and it gates itself on the
+   * register carrying an FLSA column rather than on the company's country.
+   */
+  if (current) {
+    const exempt = detectExemptOvertime(current, {
+      categoryOf,
+      formatMoney: opts.formatMoney,
+    });
+    if (exempt) {
+      flags.push({
+        type: "exempt_overtime",
+        // A warning, never a breach: 29 CFR 541.604(a) allows it outright.
+        severity: "warning",
+        description: exempt.description,
+      });
+    }
+  }
 
   if (!current || !previous) {
     return flags;

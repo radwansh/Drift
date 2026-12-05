@@ -291,6 +291,7 @@ export const payrollPeriodsRouter = router({
         paydaySuper: validation.paydaySuper,
         // Review PR 5.2: raised before the period lands, never blocking it.
         paidAfterTermination: validation.paidAfterTermination,
+        exemptOvertime: validation.exemptOvertime,
       };
     }),
 

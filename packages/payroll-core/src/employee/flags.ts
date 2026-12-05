@@ -12,6 +12,7 @@ import { diffComponents } from "../differ";
 import { calculateDelta } from "../delta-calculator";
 import { paidSlots, gapLabelsBetween } from "./slots";
 import { detectPaidAfterTermination, type TerminationPayRow } from "../termination-pay";
+import { detectExemptOvertime } from "../us/exempt-overtime";
 import type { EmployeeFlag, EmployeeSlotRow, EmployeeSnapshotRow } from "./types";
 
 /**
@@ -308,6 +309,35 @@ export function buildEmployeeFlags(opts: BuildEmployeeFlagsOptions): EmployeeFla
         spansGap: false,
       });
     }
+  }
+
+  /**
+   * **Overtime paid to an employee marked Exempt** (review PR 5.5), per slot.
+   *
+   * Per slot rather than per run, because unlike the termination rule this
+   * one asks nothing about a window: a duplicate slot's summed overtime is
+   * the money that was paid, which is the figure the file reports
+   * everywhere else.
+   */
+  for (const slot of paidSlots(slots)) {
+    const exempt = detectExemptOvertime(
+      { dimensions: slot.dimensions, components: componentsOf(slot) },
+      { categoryOf: resolveEmployeeCategory(savedCategories), formatMoney: opts.formatMoney },
+    );
+    if (exempt === null) continue;
+
+    flags.push({
+      type: "exempt_overtime",
+      severity: "warning",
+      description: exempt.description,
+      source: "anomaly",
+      slotLabel: slot.slot.label,
+      slotIndex: slot.slot.index,
+      expected: null,
+      actual: null,
+      difference: null,
+      spansGap: false,
+    });
   }
 
   const tolerances: AnomalyTolerances = { ...DEFAULT_TOLERANCES, ...opts.tolerances };

@@ -13,6 +13,7 @@ import {
   applyScenario,
   classifyComponent,
   costPerHeadForecast,
+  flsaStatusOf,
   suggestColumnRole,
 } from "@saas/payroll-core";
 import { formatMoney } from "@/components/annual/annual-utils";
@@ -2506,5 +2507,122 @@ describe("PR 5.2: paid after the termination date", () => {
     expect(file.presence.status.terminationDate).toBeNull();
     expect(file.presence.status.kind).not.toBe("left");
     expect(file.flags.some((f) => f.type === "paid_after_termination")).toBe(false);
+  });
+});
+
+/**
+ * **Review PR 5.5: overtime paid to an employee marked Exempt.**
+ *
+ * U4: PO-0106 is FLSA Exempt and was paid overtime of 1,104.48 in each of the
+ * three periods ending 3, 17 and 31 October 2026 — 3,313.44 in all. Paying it
+ * is allowed (29 CFR 541.604(a)), so this is never a breach and never blocks
+ * an upload; it usually means the FLSA status or the pay item is wrong, and
+ * until now the register said "Exempt" in a column nothing read.
+ */
+describe("PR 5.5: overtime paid to an employee marked Exempt", () => {
+  /** The pair whose **current** period is the one ending on this date. */
+  const pairEnding = (end: string) => US_FILES.findIndex((f) => f.endsWith(`_to_${end}.csv`));
+
+  it("flags PO-0106 in those three periods and nowhere else", () => {
+    const exempt = usFlags.filter((f) => f.type === "exempt_overtime");
+
+    expect(exempt).toHaveLength(3);
+    expect([...new Set(exempt.map((f) => f.employeeId))]).toEqual(["PO-0106"]);
+    expect(exempt.every((f) => f.severity === "warning")).toBe(true);
+
+    expect(exempt.map((f) => f.pair).sort((a, b) => a - b)).toEqual(
+      ["2026-10-03", "2026-10-17", "2026-10-31"].map(pairEnding).sort((a, b) => a - b),
+    );
+  });
+
+  it("says it is allowed, and names the amount in the house style", () => {
+    const exempt = usFlags.filter((f) => f.type === "exempt_overtime");
+    expect(exempt[0]?.description).toBe(
+      `Overtime of ${formatMoney(1104.48, "USD")} paid to an employee marked Exempt. ` +
+        "This is allowed, but check the FLSA status and the pay item.",
+    );
+  });
+
+  /**
+   * The upload check raises the same sentence before the period lands, and
+   * does not refuse the file: there is nothing wrong with the arithmetic.
+   */
+  it("warns at upload without refusing the file", async () => {
+    const file = "payroll_2026-10-04_to_2026-10-17.csv";
+    loadUs(file);
+
+    const check = await periodsCaller(US_USER).checkData({
+      rows: usRows(file),
+      mappings: usMappingsFor(file),
+      currencyCode: "USD",
+      periodStart: "2026-10-04",
+      periodEnd: "2026-10-17",
+      ...usControlTotals(file),
+    });
+
+    expect(check.valid).toBe(true);
+    expect(check.errors).toEqual([]);
+
+    const found = check.exemptOvertime ?? [];
+    expect(found).toHaveLength(1);
+    expect(found[0]?.employeeId).toBe("PO-0106");
+    expect(found[0]?.overtime).toBeCloseTo(1104.48, 2);
+    expect(found[0]?.overtimeKeys).toEqual(["Overtime Earnings"]);
+  });
+
+  /**
+   * **The Australian year produces none of this.** There is no AU version of
+   * the rule, and no AU register carries an FLSA column — so the gate is the
+   * register rather than the country, and nothing had to be turned off.
+   */
+  it("raises nothing on the Australian year", async () => {
+    const july = AU_MONTHS[0]!;
+    const check = await periodsCaller().checkData({
+      rows: rows(july.file),
+      mappings: mappingsFor(july.file),
+      currencyCode: "AUD",
+      periodStart: july.start,
+      periodEnd: july.end,
+      ...controlTotals(july.file),
+    });
+
+    expect(check.exemptOvertime).toEqual([]);
+  });
+
+  /**
+   * **`Pay Type` is not an exemption** and `Exempt Status` is the same column
+   * under ADP's name. Salaried non-exempt staff are owed overtime, so reading
+   * `Salary` as an exemption would flag every salaried employee who worked an
+   * extra hour and miss the one case the rule exists for.
+   */
+  it("reads the FLSA column under either heading, and Pay Type as neither", () => {
+    expect(suggestColumnRole("FLSA Status", { australian: false })).toEqual({
+      kind: "dimension",
+      name: "FLSA Status",
+    });
+    expect(suggestColumnRole("Exempt Status", { australian: false })).toEqual({
+      kind: "dimension",
+      name: "FLSA Status",
+    });
+    expect(suggestColumnRole("Pay Type", { australian: false })).toEqual({
+      kind: "dimension",
+      name: "Pay Type",
+    });
+
+    expect(flsaStatusOf({ "Pay Type": "Salary" })).toBe("unknown");
+    expect(flsaStatusOf({ "FLSA Status": "Non-exempt" })).toBe("non_exempt");
+  });
+
+  /** Every period of his it touches, on the file page as well. */
+  it("flags the three periods on the Employee File too", async () => {
+    const { file } = await employeeFileCaller(US_USER).get({
+      externalId: "PO-0106",
+      year: 2026,
+      range: "full_year",
+    });
+
+    const exempt = file.flags.filter((f) => f.type === "exempt_overtime");
+    expect(exempt).toHaveLength(3);
+    expect(exempt.every((f) => f.severity === "warning")).toBe(true);
   });
 });

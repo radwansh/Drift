@@ -459,6 +459,9 @@ const ROLE_RULES: readonly RoleRule[] = [
    * out of the money as well, for the admin who maps one as a component anyway.
    */
   { words: ["flsa"], role: { kind: "dimension", name: "FLSA Status" } },
+  // The same column under the name ADP and Paychex print. One dimension
+  // name for both, so `flsaStatusOf` finds it whichever heading arrived.
+  { words: ["exempt", "status"], role: { kind: "dimension", name: "FLSA Status" } },
   { words: ["work", "state"], role: { kind: "dimension", name: "Work State" } },
   { words: ["pay", "frequency"], role: { kind: "dimension", name: "Pay Frequency" } },
   { words: ["pay", "type"], role: { kind: "dimension", name: "Pay Type" } },

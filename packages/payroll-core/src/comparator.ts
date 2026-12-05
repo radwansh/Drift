@@ -293,6 +293,7 @@ export function runComparison(
       decimals,
       categoryOf: opts.categoryOf,
       variablePayHistory: opts.variablePayHistory?.[comparisonOutput.employeeExternalId],
+      formatMoney: opts.formatMoney,
     });
 
     const anomalyFlags = applyLifeEvent(detected, event, pair.current, opts);
