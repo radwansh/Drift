@@ -27,18 +27,40 @@ interface AnnualScenarioProps {
  */
 export function AnnualScenario({ summary }: AnnualScenarioProps) {
   const [people, setPeople] = useState(0);
-  const [fromSlot, setFromSlot] = useState(1);
   const [increasePct, setIncreasePct] = useState(0);
   const [bonusPerHead, setBonusPerHead] = useState(0);
-  const [bonusSlot, setBonusSlot] = useState(12);
+  const [pickedFrom, setPickedFrom] = useState<number | null>(null);
+  const [pickedBonus, setPickedBonus] = useState<number | null>(null);
 
-  const projectedSlots = useMemo(
+  const currency = summary.currency;
+
+  /**
+   * The periods a scenario can actually change (review PR 8.5).
+   *
+   * This filtered `kind !== "actual"`, which offered `estimated` and `missing`
+   * slots as well — and both are in the **past**: a period the company ran that
+   * nobody uploaded. `applyScenario` now changes `forecast` slots only, so
+   * listing the others would invite a choice that silently does nothing.
+   */
+  const forecastSlots = useMemo(
     () =>
       summary.periods
         .map((p, i) => ({ index: i + 1, label: p.label, kind: p.kind }))
-        .filter((p) => p.kind !== "actual"),
+        .filter((p) => p.kind === "forecast"),
     [summary],
   );
+
+  /**
+   * The defaults were the literal slots 1 and 12, which on a bi-weekly year are
+   * both long past — so the two dropdowns opened on a period that is not in
+   * their own list and `<SelectValue>` rendered blank. A choice that is no
+   * longer in range (the year switched under it) falls back the same way.
+   */
+  const inRange = (value: number | null) =>
+    value !== null && forecastSlots.some((s) => s.index === value) ? value : null;
+  const fromSlot = inRange(pickedFrom) ?? forecastSlots[0]?.index ?? 1;
+  const bonusSlot =
+    inRange(pickedBonus) ?? forecastSlots[forecastSlots.length - 1]?.index ?? fromSlot;
 
   const scenario: Scenario = useMemo(
     () => ({
@@ -51,12 +73,16 @@ export function AnnualScenario({ summary }: AnnualScenarioProps) {
     [people, fromSlot, increasePct, bonusPerHead, bonusSlot],
   );
 
-  const result = useMemo(() => applyScenario(summary, scenario), [summary, scenario]);
+  // The money formatter goes in rather than being decided in `payroll-core`,
+  // which has no currency: the bonus in the assumption line printed raw.
+  const result = useMemo(
+    () => applyScenario(summary, scenario, { formatMoney: (n) => formatMoney(n, currency) }),
+    [summary, scenario, currency],
+  );
   const perHead = costPerHeadForecast(summary);
-  const currency = summary.currency;
   const hasScenario = result.assumptions.length > 0;
 
-  if (projectedSlots.length === 0) return null;
+  if (forecastSlots.length === 0) return null;
 
   return (
     <Panel
@@ -67,9 +93,9 @@ export function AnnualScenario({ summary }: AnnualScenarioProps) {
           Scenario planner
         </span>
       }
-      description={`Applies changes to the ${projectedSlots.length} remaining ${
-        projectedSlots.length === 1 ? "period" : "periods"
-      } only; actuals are never changed. Cost per head in the next projected period is ${formatMoney(
+      description={`Applies changes to the ${forecastSlots.length} remaining ${
+        forecastSlots.length === 1 ? "period" : "periods"
+      } only; a period that has already happened is never changed. Cost per head in the next forecast period is ${formatMoney(
         perHead,
         currency,
       )}, excluding one-offs.`}
@@ -93,12 +119,12 @@ export function AnnualScenario({ summary }: AnnualScenarioProps) {
             >
               From period
             </label>
-            <Select value={String(fromSlot)} onValueChange={(v) => setFromSlot(Number(v))}>
+            <Select value={String(fromSlot)} onValueChange={(v) => setPickedFrom(Number(v))}>
               <SelectTrigger id="scenario-from">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                {projectedSlots.map((s) => (
+                {forecastSlots.map((s) => (
                   <SelectItem key={s.index} value={String(s.index)}>
                     {s.label}
                   </SelectItem>
@@ -130,12 +156,12 @@ export function AnnualScenario({ summary }: AnnualScenarioProps) {
               value={bonusPerHead}
               onChange={(e) => setBonusPerHead(Number(e.target.value) || 0)}
             />
-            <Select value={String(bonusSlot)} onValueChange={(v) => setBonusSlot(Number(v))}>
+            <Select value={String(bonusSlot)} onValueChange={(v) => setPickedBonus(Number(v))}>
               <SelectTrigger aria-label="Bonus period">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                {projectedSlots.map((s) => (
+                {forecastSlots.map((s) => (
                   <SelectItem key={s.index} value={String(s.index)}>
                     {s.label}
                   </SelectItem>

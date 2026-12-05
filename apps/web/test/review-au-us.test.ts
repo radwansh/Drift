@@ -9,7 +9,13 @@ import { payrollPeriodsRouter } from "@/server/routers/payroll-periods";
 import { annualRouter } from "@/server/routers/annual";
 import { comparisonsRouter } from "@/server/routers/comparisons";
 import { employeeFileRouter } from "@/server/routers/employee-file";
-import { classifyComponent, suggestColumnRole } from "@saas/payroll-core";
+import {
+  applyScenario,
+  classifyComponent,
+  costPerHeadForecast,
+  suggestColumnRole,
+} from "@saas/payroll-core";
+import { formatMoney } from "@/components/annual/annual-utils";
 
 /**
  * **A whole payroll year through the routers, the way a customer would.**
@@ -1872,5 +1878,131 @@ describe("PR 8.4: cost per head is a whole-year figure against a whole-year peer
     expect(yoyRows.map((r) => (r as unknown[])[0])).toContain(
       "Total employment cost (like for like)",
     );
+  });
+});
+
+/* ======================================================================== */
+/* PR 8.5 — a scenario changes the future, and prints its amounts           */
+/* ======================================================================== */
+
+describe("PR 8.5: a scenario changes the future only", () => {
+  /**
+   * **The slot it was changing had already happened.** `scenario.ts` treated
+   * `estimated` and `missing` as changeable alongside `forecast`, and both are
+   * *past* slots: `estimated` is a period the company ran that nobody uploaded.
+   * US 2026 is 26 bi-weekly slots — 22 actual, the 9-22 Aug register estimated
+   * at slot 17, and three forecast — so "+2 people from period 17" charged two
+   * hires to August as well, a decision taken in December changing what August
+   * cost. It reported 23,723.95 of extra gross where the three periods a hire
+   * can actually start in come to 17,903.54.
+   */
+  it("leaves the estimated period alone and charges the three forecast ones", async () => {
+    const summary = await annualCaller(US_USER).getSummary({ year: 2026 });
+    const result = applyScenario(summary, {
+      headcountChange: { fromSlotIndex: 17, people: 2 },
+    });
+
+    // Slot 17 is the register nobody uploaded, and it is past.
+    expect(summary.periods[16]!.kind).toBe("estimated");
+    const august = result.periods[16]!;
+    expect(august.scenarioGross).toBe(august.baselineGross);
+
+    const moved = result.periods.filter((r) => r.scenarioGross !== r.baselineGross);
+    expect(moved).toHaveLength(3);
+    expect(moved.every((r) => r.kind === "forecast")).toBe(true);
+    expect(result.difference.gross).toBeCloseTo(17_903.54, 2);
+
+    // What it used to charge: the same hires again, in August.
+    const estimated = summary.periods[16]!;
+    const toAugust = 2 * (estimated.gross / estimated.headcount!);
+    expect(toAugust).toBeCloseTo(5_820.41, 2);
+    expect(result.difference.gross + toAugust).toBeCloseTo(23_723.95, 2);
+  });
+
+  /**
+   * **The review's figure is two of the three, and the third is PR 8.1.** It
+   * gives "the three forecast periods each rise by 5,820.41", which is two
+   * heads at the recurring rate of 2,910.20 — and that is exactly what BW24
+   * and BW26 charge. BW25 charges 6,262.72, because PR 8.1 schedules the
+   * fortnightly sales commission into the slot it falls due in rather than
+   * smearing it across the year, so that slot's projected gross is 9,509.80
+   * higher and a head hired into it earns a share of it.
+   *
+   * Which is the behaviour `forecast.backtest.test.ts` already pins as
+   * "prices each slot from its own projection, not one rate for the year": a
+   * commission paid every month is recurring pay, not a one-off, so a new
+   * salesperson gets it. The difference is asserted as that identity rather
+   * than as a number, so it cannot drift away from its cause.
+   */
+  it("prices each hire at its own period's rate", async () => {
+    const summary = await annualCaller(US_USER).getSummary({ year: 2026 });
+    const result = applyScenario(summary, {
+      headcountChange: { fromSlotIndex: 17, people: 2 },
+    });
+    const delta = (slot: number) =>
+      result.periods[slot - 1]!.scenarioGross - result.periods[slot - 1]!.baselineGross;
+
+    expect(delta(24)).toBeCloseTo(5_820.41, 2);
+    expect(delta(26)).toBeCloseTo(5_820.41, 2);
+    expect(delta(25)).toBeCloseTo(6_262.72, 2);
+
+    // The whole of the difference is the commission scheduled into BW25. The
+    // deltas are differences of figures already rounded to the cent, so the
+    // identity holds to a tenth rather than to the cent.
+    const heads = summary.periods[24]!.headcount!;
+    const commission = summary.periods[24]!.gross - summary.periods[23]!.gross;
+    expect(commission).toBeCloseTo(9_509.8, 2);
+    expect(delta(25) - delta(24)).toBeCloseTo(2 * (commission / heads), 1);
+  });
+
+  /**
+   * `costPerHeadForecast` is the figure printed beside the controls, so it has
+   * to come from a period a hire could start in. It took the first *projected*
+   * slot, which on this year is the estimated August register.
+   */
+  it("takes the headline per-head from a forecast period", async () => {
+    const summary = await annualCaller(US_USER).getSummary({ year: 2026 });
+    const firstForecast = summary.periods.find((p) => p.kind === "forecast")!;
+
+    expect(costPerHeadForecast(summary)).toBeCloseTo(
+      firstForecast.totalEmploymentCost / firstForecast.headcount!,
+      2,
+    );
+  });
+
+  /**
+   * **The bonus amount printed raw**, as `5000`, in a card whose other figures
+   * are all `USD 4.2M` and `USD 125,138.76`. `payroll-core` has no currency to
+   * format with, so the formatter is injected — the default is the currency's
+   * own decimals, and the card passes `formatMoney`.
+   */
+  it("formats the amount in the assumption it prints", async () => {
+    const summary = await annualCaller(US_USER).getSummary({ year: 2026 });
+    const bonus = { slotIndex: 24, amountPerHead: 5000 };
+
+    const formatted = applyScenario(
+      summary,
+      { oneOffBonus: bonus },
+      {
+        formatMoney: (n) => formatMoney(n, summary.currency),
+      },
+    );
+    // `formatMoney` separates the code from the figure with a non-breaking
+    // space, so the sentence is checked against the formatter rather than
+    // against a literal typed here.
+    const house = formatMoney(5000, summary.currency);
+    expect(house).toContain("5,000.00");
+    expect(house.startsWith("USD")).toBe(true);
+    expect(formatted.assumptions[0]).toContain(house);
+    expect(formatted.assumptions[0]).not.toContain("of 5000 ");
+
+    // Pure caller, no formatter: the currency's own decimals, not a bare integer.
+    const plain = applyScenario(summary, { oneOffBonus: bonus });
+    expect(plain.assumptions[0]).toContain("5000.00");
+
+    // And the bonus still lands in the one forecast period it was asked for.
+    const moved = formatted.periods.filter((r) => r.scenarioGross !== r.baselineGross);
+    expect(moved).toHaveLength(1);
+    expect(moved[0]!.kind).toBe("forecast");
   });
 });
