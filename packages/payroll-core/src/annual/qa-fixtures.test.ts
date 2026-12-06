@@ -156,15 +156,113 @@ describe("QA fixture: 53-week weekly year", () => {
     periods: weekly,
   });
 
-  it("generates a weekly calendar and labels slots W1 onward", () => {
+  it("generates a weekly calendar, counts slots W1 onward and dates the labels", () => {
     expect(s.coverage.expected).toBeGreaterThanOrEqual(52);
     expect(s.coverage.uploaded).toBe(20);
-    expect(s.periods[0]!.label).toMatch(/^W\d+$/);
-    // No month names leaking into a weekly year.
-    expect(s.periods.every((p) => /^W\d+$/.test(p.label))).toBe(true);
+
+    // `code` is the counted form the chart axes draw (review PR 10 item 2).
+    expect(s.periods[0]!.code).toBe("W1");
+    expect(s.periods.every((p) => /^W\d+$/.test(p.code))).toBe(true);
+
+    // `label` is the slot's own dates, because "W31" on its own tells a
+    // reader nothing about which week it is. What this test guarded against
+    // was a *monthly* label on a weekly year, and the code form still pins
+    // that; a month name inside a dated range is the range saying which
+    // month.
+    expect(s.periods[0]!.label).toBe("1–7 Jan 2026");
+    expect(s.periods.every((p) => /\d{4}$/.test(p.label))).toBe(true);
   });
 
   it("is internally consistent", () => expectInternallyConsistent(s));
+
+  /**
+   * **A 53rd pay run, and the warning that says so** (review PR 10 item 3).
+   *
+   * 52 × 7 is 364 — a day or two short of a year — so a weekly calendar gains
+   * a run every five or six years, and a fortnightly one gains a 27th. The
+   * engine made all 53 slots and forecast all 53, then divided that full year
+   * by a 52-run prior year and reported the extra run as growth: the review
+   * measured +7.89% against a like-for-like +4.12%, with nothing on the page
+   * saying why.
+   *
+   * `computeYoY` was already like-for-like — it aligns by slot index — so the
+   * figure that moved is `forecastVsLastYearPct`, which is a full year over a
+   * full year by construction. The fix is to say so: the warning names the
+   * extra run by its dates and tells the reader which panel is unaffected.
+   */
+  const fiftyThree = [...Array(10).keys()].map((i) => {
+    // Anchored on 2 January, which is what puts a 53rd slot inside 2026: the
+    // grid then starts on 26 December 2025 and the last run ends inside the
+    // year rather than after it.
+    const start = new Date(Date.UTC(2025, 11, 26 + i * 7));
+    const end = new Date(Date.UTC(2026, 0, 1 + i * 7));
+    const iso = (d: Date) => d.toISOString().slice(0, 10);
+    return period({
+      periodType: "weekly",
+      periodStart: iso(start),
+      periodEnd: iso(end),
+      gross: 2_000,
+      net: 1_600,
+      headcount: 10,
+      employeeIds: ["E1"],
+      components: [pos("Base Salary", 2_000), neg("Income Tax", 400)],
+    });
+  });
+
+  it("warns when a weekly year holds 53 pay runs, and names the extra one", () => {
+    const year = summaryFor({
+      periodType: "weekly",
+      allPeriodTypes: ["weekly"],
+      periods: fiftyThree,
+    });
+    expect(year.coverage.expected).toBe(53);
+
+    const warning = year.warnings.find((w) => w.code === "EXTRA_PAY_PERIOD");
+    expect(warning, "a 53-run year raises the warning").toBeDefined();
+    expect(warning!.severity).toBe("warning");
+    expect(warning!.title).toContain("53 weekly pay runs");
+    // By date, not by count: "W53" tells a reader nothing they can check.
+    expect(warning!.items).toHaveLength(1);
+    expect(warning!.items[0]).toMatch(/\d{4}$/);
+  });
+
+  it("says nothing about an extra run on an ordinary 52-run year", () => {
+    expect(s.coverage.expected).toBe(52);
+    expect(s.warnings.map((w) => w.code)).not.toContain("EXTRA_PAY_PERIOD");
+  });
+
+  it("warns on a 27-run fortnightly year too", () => {
+    const fortnights = [...Array(8).keys()].map((i) => {
+      const start = new Date(Date.UTC(2025, 11, 19 + i * 14));
+      const end = new Date(Date.UTC(2026, 0, 1 + i * 14));
+      const iso = (d: Date) => d.toISOString().slice(0, 10);
+      return period({
+        periodType: "bi_weekly",
+        periodStart: iso(start),
+        periodEnd: iso(end),
+        gross: 4_000,
+        net: 3_200,
+        headcount: 10,
+        employeeIds: ["E1"],
+        components: [pos("Base Salary", 4_000), neg("Income Tax", 800)],
+      });
+    });
+    const year = summaryFor({
+      periodType: "bi_weekly",
+      allPeriodTypes: ["bi_weekly"],
+      periods: fortnights,
+    });
+    expect(year.coverage.expected).toBe(27);
+    const warning = year.warnings.find((w) => w.code === "EXTRA_PAY_PERIOD");
+    expect(warning?.title).toContain("27 fortnightly pay runs");
+  });
+
+  it("never warns on a monthly year, however many slots it has", () => {
+    const monthly = summaryFor({
+      periods: [...Array(12).keys()].map((i) => monthlyPeriod({ month: i + 1, gross: 10_000, net: 8_000 })),
+    });
+    expect(monthly.warnings.map((w) => w.code)).not.toContain("EXTRA_PAY_PERIOD");
+  });
 });
 
 describe("QA fixture: 26th-to-25th cycle", () => {

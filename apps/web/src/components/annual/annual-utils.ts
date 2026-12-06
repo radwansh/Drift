@@ -1,5 +1,4 @@
 import { formatComponentName, formatCurrency } from "@/lib/utils";
-import type { PeriodType } from "@saas/payroll-core";
 
 /**
  * One money formatter for the whole annual dashboard (step 34, finding U5).
@@ -141,14 +140,19 @@ export function periodNameFor(isoDate: string | null | undefined): string {
   return `${monthShort(isoDate)} ${year}`;
 }
 
-export function shortPeriodLabel(label: string, periodType: PeriodType | string): string {
-  if (periodType === "monthly") return label.split(" ")[0] ?? label;
-  if (periodType === "bi_monthly") {
-    const parts = label.split(" ");
-    return `${parts[0] ?? ""} ${parts[1] ?? ""}`.trim() || label;
-  }
-  // Weekly and bi-weekly labels are already short ("W1", "BW13").
-  return label;
-}
+/*
+ * `shortPeriodLabel` is **gone**, and this note is why (review PR 10 item 2).
+ *
+ * It took a period's label and shortened it by **parsing the prose**: split
+ * "Jan 2026" on a space and keep the first word, keep two words for "B1 Jan
+ * 2026", and pass a weekly label through because "BW13" was already short.
+ * That worked only while every label was generated to a shape this function
+ * knew, which is a contract nothing enforced — and it stopped being true the
+ * moment a bi-weekly slot started naming its own dates.
+ *
+ * `ExpectedSlot.code` carries the short form now, beside the label, and it is
+ * built where the slot is built. Charts read `row.code` and nothing parses a
+ * label again.
+ */
 
 export { formatComponentName };

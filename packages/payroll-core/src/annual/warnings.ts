@@ -22,7 +22,8 @@ export type WarningCode =
   | "UNCATEGORISED"
   | "AMBIGUOUS_COMPONENT"
   | "FORECAST_HOLDS_HEADCOUNT"
-  | "ONE_OFFS_MATERIAL";
+  | "ONE_OFFS_MATERIAL"
+  | "EXTRA_PAY_PERIOD";
 
 export type WarningSeverity = "info" | "warning" | "critical";
 
@@ -44,6 +45,55 @@ export interface AnnualWarning {
   /** The specific things involved — period labels, component keys. */
   items: string[];
   action: WarningAction;
+}
+
+/**
+ * **A year with 27 fortnights, or 53 weeks** (review PR 10 item 3).
+ *
+ * A bi-weekly payroll pays 26 times in most years and 27 in some: 26 × 14 is
+ * 364 days, so the calendar gains a period roughly every eleven years, and
+ * sooner where a company's grid drifts. A 53rd weekly run is the same arithmetic
+ * at half the step.
+ *
+ * It said nothing. The engine built 27 slots, the forecast projected 27 of them,
+ * and `forecastVsLastYearPct` divided that by a 26-period year — so a payroll
+ * rising 4.12% per period printed **+7.89% "vs last full year"** with nothing
+ * on the screen to say that four percent of it is a date in the calendar rather
+ * than anything a payroll manager did.
+ *
+ * The year-on-year bridge is already safe: `computeYoY` aligns by slot index,
+ * so it compares the 26 slots both years hold and `bridgeAggregates` raises
+ * the rest on its `calendar` line rather than reading it as a pay rise. This
+ * warning is for the two figures that are **not** like-for-like by
+ * construction — the full-year forecast and its comparison with last year —
+ * and for the budget, which is one amount phased over however many runs the
+ * calendar turns out to hold.
+ */
+export function extraPayPeriod(opts: {
+  slots: number;
+  usual: number;
+  cadence: "weekly" | "bi_weekly";
+  /** The extra slot's own label, so the warning names a date. */
+  extraLabels: string[];
+}): AnnualWarning {
+  const runs = opts.cadence === "weekly" ? "weekly pay runs" : "fortnightly pay runs";
+  const extra = opts.slots - opts.usual;
+  return {
+    code: "EXTRA_PAY_PERIOD",
+    severity: "warning",
+    title: `This year has ${opts.slots} ${runs}, not ${opts.usual}`,
+    detail:
+      `${opts.usual} × ${opts.cadence === "weekly" ? 7 : 14} days is ${
+        opts.usual * (opts.cadence === "weekly" ? 7 : 14)
+      } — a day or two short of a year — so the calendar gains a run every few ` +
+      `years. The full-year forecast covers all ${opts.slots}, and comparing it ` +
+      `with a ${opts.usual}-run year counts the extra one as growth. The ` +
+      `year-on-year panel is unaffected: it compares the ${opts.usual} runs both ` +
+      `years hold and shows the rest as a calendar line. Check that the budget ` +
+      `was set for ${opts.slots} runs.`,
+    items: opts.extraLabels,
+    action: { type: "none" },
+  };
 }
 
 export function noData(): AnnualWarning {

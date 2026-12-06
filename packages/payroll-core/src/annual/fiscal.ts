@@ -18,6 +18,46 @@ import { parseISO, endOfMonth } from "./dates";
 
 export const DEFAULT_FISCAL_START_MONTH = 1;
 
+/**
+ * **Which date decides what tax year a register's wages count in** (review PR
+ * 10 item 4).
+ *
+ * Declared here with every other year rule, and deliberately not acted on
+ * here: the filtering happens in SQL, where the periods are. What this type
+ * exists for is to stop a second spelling of the same choice appearing in the
+ * app — the engine states which convention produced a summary, and
+ * `server/statutory-year.ts` reads the setting and applies it.
+ *
+ * `period_end` is the default and what every company has today. `pay_date` is
+ * what US wage bases and W-2s go by: the 2026 Social Security wage base applies
+ * to wages *paid* in 2026, so a December period paid in January belongs to the
+ * following tax year and reading the period end puts it in the wrong one.
+ *
+ * **It is not the annual dashboard's year boundary.** That is a slot calendar,
+ * and `assignSlot` places a period on the slot its own end date falls in — so
+ * selecting a year's periods by pay date without a calendar shifted to match
+ * loses the boundary register rather than moving it. `server/statutory-year.ts`
+ * has the probe that showed it. Moving the dashboard's year is its own piece of
+ * work.
+ */
+export type StatutoryYearBasis = "period_end" | "pay_date";
+
+export const DEFAULT_STATUTORY_YEAR_BASIS: StatutoryYearBasis = "period_end";
+
+export const STATUTORY_YEAR_BASES: readonly StatutoryYearBasis[] = [
+  "period_end",
+  "pay_date",
+] as const;
+
+export function isStatutoryYearBasis(value: unknown): value is StatutoryYearBasis {
+  return value === "period_end" || value === "pay_date";
+}
+
+/** "By pay date" / "By period end", for a screen or a workbook header. */
+export function statutoryYearBasisLabel(basis: StatutoryYearBasis): string {
+  return basis === "pay_date" ? "By pay date" : "By period end";
+}
+
 export function isValidFiscalStartMonth(month: number): boolean {
   return Number.isInteger(month) && month >= 1 && month <= 12;
 }

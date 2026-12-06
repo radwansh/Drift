@@ -59,6 +59,7 @@ import { readSuperCompliance, countPeriodsWithoutCheck } from "../payday-super";
 import { readAnnualExceptions } from "../annual-exceptions";
 import { resolveEmployeeFileScope } from "../employee-file/scope";
 import { countryOfSettings } from "../company-jurisdiction";
+import { statutoryYearBasisOfSettings } from "../statutory-year";
 
 const PeriodTypeSchema = z.enum(["monthly", "weekly", "bi_monthly", "bi_weekly"]);
 const ForecastMethodSchema = z.enum(["run_rate", "average", "prior_year"]);
@@ -98,6 +99,15 @@ const PeriodRowSchema = z.object({
   periodType: z.string(),
   periodStart: z.union([z.string(), z.date()]).transform(toIsoDate),
   periodEnd: z.union([z.string(), z.date()]).transform(toIsoDate),
+  /**
+   * `payroll_periods.pay_date`, nullable and null unless a pay-date column was
+   * mapped (review PR 10). The monthly view's cash basis reads it; without it
+   * that basis falls back to the period end and says so.
+   */
+  payDate: z
+    .union([z.string(), z.date(), z.null()])
+    .optional()
+    .transform((value) => (value === null || value === undefined ? null : toIsoDate(value))),
   currencyCode: z.string(),
   createdAt: z.union([z.string(), z.date()]).transform(toIsoTimestamp),
 });
@@ -223,11 +233,22 @@ function validPeriodsCte(
 ) {
   // The year boundary comes from fiscal.ts rather than being written inline, so
   // SQL and the engine cannot disagree about where a year starts (step 45).
+  //
+  // **It is the period end, and the company's statutory-year setting does not
+  // move it** (review PR 10 item 4). That setting decides which *tax* year a
+  // register's wages count in, which is a question about limits; this decides
+  // which periods the dashboard covers, which is a question about the slot
+  // calendar — and `assignSlot` places a period on the slot its own end date
+  // falls in. Selecting by pay date here without a shifted calendar loses the
+  // boundary register outright: a December 2026 payroll paid on 8 January 2027
+  // leaves 2026 and cannot enter 2027, because 2027's monthly slots are Jan to
+  // Dec 2027 and the register's dates are in December. Probed, not reasoned
+  // about: it read 0 uploaded for 2027 and 1 for 2026 where 2 was right.
   const interval = fiscalYearInterval(year, fiscalStartMonth);
   return sql`
     valid_periods AS (
       SELECT DISTINCT ON (period_type, period_start, period_end)
-             id, period_type, period_start, period_end, currency_code, created_at
+             id, period_type, period_start, period_end, pay_date, currency_code, created_at
       FROM payroll_periods
       WHERE company_id = ${companyId} AND status = 'ready'
         AND period_type = ${periodType} AND currency_code = ${currency}
@@ -278,6 +299,7 @@ function yearQueries(
              period_type   AS "periodType",
              period_start  AS "periodStart",
              period_end    AS "periodEnd",
+             pay_date      AS "payDate",
              currency_code AS "currencyCode",
              created_at    AS "createdAt"
       FROM valid_periods
@@ -444,6 +466,7 @@ function assemblePeriods(
       currency: p.currencyCode,
       periodStart: p.periodStart,
       periodEnd: p.periodEnd,
+      payDate: p.payDate,
       createdAt: p.createdAt,
       headcount: hc ? hc.headcount : 0,
       gross: hc ? hc.gross : 0,
@@ -646,6 +669,13 @@ async function buildSummaryContext(
   const companyRow = companyRows[0];
   const companyCurrency = companyRow?.currencyCode;
   const companySettings = (companyRow?.settings ?? {}) as { fiscalStartMonth?: number };
+  /**
+   * **Which date decides the tax year** (review PR 10 item 4). Read here and
+   * handed to the engine so the summary states the convention its statutory
+   * figures were measured under. It does **not** select these periods: that is
+   * still the period end, for the reason in `server/statutory-year.ts`.
+   */
+  const statutoryYearBasis = statutoryYearBasisOfSettings(companyRow?.settings);
   // July for an Australian company, January for everyone else — and whatever
   // the company has stored wins over both. `resolveFiscalStartMonth` is the
   // only change: every boundary still comes from `annual/fiscal.ts`, so there
@@ -726,6 +756,11 @@ async function buildSummaryContext(
              period_type   AS "periodType",
              period_start  AS "periodStart",
              period_end    AS "periodEnd",
+             -- Selected here too, though the prior year has no monthly view
+             -- today: PeriodRowSchema is shared, and a field populated on one
+             -- query and silently absent on the other is the drift this repo
+             -- keeps finding.
+             pay_date      AS "payDate",
              currency_code AS "currencyCode",
              created_at    AS "createdAt"
       FROM valid_periods
@@ -827,6 +862,7 @@ async function buildSummaryContext(
     savedCategories,
     departments: departmentInputs,
     fiscalStartMonth,
+    statutoryYearBasis,
     budget: budgetFor(budgetRes.rows),
   });
 
@@ -1105,7 +1141,6 @@ export const annualRouter = router({
 
       const settings = (companyRows[0]?.settings ?? {}) as { fiscalStartMonth?: number };
       const fiscalStartMonth = resolveFiscalStartMonth(settings.fiscalStartMonth, companyRows[0]);
-
       const setups = parseRows(SetupRowSchema, setupRes.rows, "setup").filter(
         (r) => fiscalYearOf(r.periodEnd, fiscalStartMonth) === year,
       );
@@ -1777,6 +1812,45 @@ export const annualRouter = router({
   setFiscalStartMonth: editorProcedure
     .input(z.object({ month: FiscalStartMonthSchema }))
     .mutation(({ ctx, input }) => writeFiscalStartMonth(ctx.db, ctx.companyId, input.month)),
+
+  /**
+   * **Which date decides the tax year for statutory limits** (review PR 10
+   * item 4).
+   *
+   * `period_end` is the default and every company's behaviour today;
+   * `pay_date` is `COALESCE(pay_date, period_end)`, which US wage bases and
+   * W-2s go by — the 2026 Social Security maximum applies to wages *paid* in
+   * 2026, so a December register paid in January belongs to the next tax year.
+   *
+   * An `editorProcedure`, like the fiscal start month: it moves which year a
+   * register's wages are measured against a maximum in, which is a
+   * company-wide setting and not a per-reader preference. And like that one it
+   * goes through `mergeCompanySettings` — a `jsonb ||` inside the UPDATE — so
+   * it cannot drop a concurrent write to another key of
+   * `companies.settings`, billing state included, and it clears the summary
+   * memo, which carries the stated basis.
+   *
+   * **Two things it does not move, both deliberate.** The annual dashboard's
+   * own year stays on the period end — `server/statutory-year.ts` has the
+   * probe showing that selecting by pay date loses the boundary register rather
+   * than moving it, because the slot calendar places a period by its own dates.
+   * And the Payday Super check keeps its own period-end window
+   * (`server/payday-super.ts`): it is Australian-only and Australian reporting
+   * goes by the period end.
+   */
+  setStatutoryYearBasis: editorProcedure
+    .input(z.object({ basis: z.enum(["period_end", "pay_date"]) }))
+    .mutation(async ({ ctx, input }) => {
+      await ctx.db
+        .update(companies)
+        .set({
+          settings: mergeCompanySettings({ statutoryYearBasis: input.basis }),
+          updatedAt: new Date(),
+        })
+        .where(eq(companies.id, ctx.companyId));
+      summaryMemo.clear();
+      return { basis: input.basis };
+    }),
 
   /**
    * Step 41: a company-level switch that turns AI off entirely.

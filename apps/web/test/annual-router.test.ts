@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { describe, it, expect, beforeAll, afterAll, afterEach } from "vitest";
 import * as XLSX from "xlsx";
 import { sql } from "drizzle-orm";
 import { backfillPeriodComponentTotals } from "@saas/db";
@@ -712,5 +712,67 @@ describe("round trips (step 26)", () => {
     await caller.getSummary({ year: 2026, forecastMethod: "prior_year" });
     // Only the middleware's user lookup should remain.
     expect(ctx.roundTrips()).toBeLessThanOrEqual(1);
+  });
+});
+
+
+/**
+ * **Which date decides the tax year** (review PR 10 item 4).
+ *
+ * The setting is stored, bounded and editor-owned, and it moves exactly one
+ * thing: which year's statutory maximum a register's wages are measured
+ * against. `readUsYearToDate` took the tax year from `period.end.slice(0, 4)`
+ * and summed the year to date on `period_end`, which is right for an Australian
+ * payroll and wrong for a US one at the year boundary — the 2026 Social
+ * Security maximum applies to wages *paid* in 2026.
+ *
+ * What it deliberately does **not** move is the year this dashboard covers.
+ * Acme's three periods are calendar months with no pay date, which is the state
+ * every company is in, so the first thing to pin is that switching changes no
+ * total: the pay-date basis is `COALESCE(pay_date, period_end)` precisely so a
+ * company that switches before mapping the column opens no hole.
+ */
+describe("PR 10: the statutory year basis", () => {
+  afterEach(async () => {
+    // Back to the default, and the memo with it: these tests share a company
+    // and a 30-second memo, so a leaked setting would surface as an unrelated
+    // failure somewhere else in the file.
+    await callerFor(acme, "admin").setStatutoryYearBasis({ basis: "period_end" });
+  });
+
+  it("defaults to the period end, and says so on the summary", async () => {
+    const summary = await callerFor(acme, "admin").getSummary({ year: 2026 });
+    expect(summary.statutoryYearBasis).toBe("period_end");
+  });
+
+  it("moves no total on the dashboard, by design", async () => {
+    const before = await callerFor(acme, "admin").getSummary({ year: 2026 });
+    await callerFor(acme, "admin").setStatutoryYearBasis({ basis: "pay_date" });
+    const after = await callerFor(acme, "admin").getSummary({ year: 2026 });
+
+    expect(after.statutoryYearBasis).toBe("pay_date");
+    // The write cleared the summary memo, or `after` would be `before` again
+    // including its basis — which is what makes the rest of this load-bearing
+    // rather than a comparison of one cached object with itself.
+    expect(after.statutoryYearBasis).not.toBe(before.statutoryYearBasis);
+
+    // The year this page covers is the year by period end either way. A
+    // dashboard that selected by pay date would lose a boundary register
+    // rather than move it: the slot calendar places a period by its own dates.
+    expect(after.coverage.uploaded).toBe(before.coverage.uploaded);
+    expect(after.bridge.actual.gross).toBeCloseTo(before.bridge.actual.gross, 2);
+    expect(after.periods.map((p) => p.label)).toEqual(before.periods.map((p) => p.label));
+  });
+
+  it("refuses a viewer", async () => {
+    await expect(
+      callerFor(acme, "viewer").setStatutoryYearBasis({ basis: "pay_date" }),
+    ).rejects.toMatchObject({ code: "FORBIDDEN" });
+  });
+
+  it("writes only the caller's own company", async () => {
+    await callerFor(acme, "admin").setStatutoryYearBasis({ basis: "pay_date" });
+    const theirs = await callerFor(other, "admin").getSummary({ year: 2026 });
+    expect(theirs.statutoryYearBasis).toBe("period_end");
   });
 });

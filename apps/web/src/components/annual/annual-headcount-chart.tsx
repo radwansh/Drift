@@ -15,7 +15,7 @@ import {
   Tooltip,
   ResponsiveContainer,
 } from "recharts";
-import { formatCount, formatPct, shortPeriodLabel } from "@/components/annual/annual-utils";
+import { formatCount, formatPct } from "@/components/annual/annual-utils";
 import { ChartFrame } from "@/components/annual/chart-frame";
 import { CHART, axisProps, categoryAxisProps, gridProps, tooltipProps } from "@/lib/chart-palette";
 
@@ -38,7 +38,8 @@ const HEADCOUNT_STROKE = CHART.current;
  * apply to its legend marks, so both rendered black and vanished in dark mode —
  * fills are now explicit and the legend is plain text. And the x axis used the
  * month of the period end date, so a weekly payroll read "Jan Jan Jan Jan"; it
- * uses the engine's slot labels (W1…W52).
+ * uses the engine's slot labels — `code` on the axis (W1…W52) and the dated
+ * `label` in the tooltip and the accessible data table (review PR 10).
  */
 export function AnnualHeadcountChart({ summary }: AnnualHeadcountChartProps) {
   const data = useMemo(() => {
@@ -47,8 +48,11 @@ export function AnnualHeadcountChart({ summary }: AnnualHeadcountChartProps) {
     return summary.headcount.perPeriod.map((p, i) => {
       const row = actualRows[i];
       return {
-        label: row ? shortPeriodLabel(row.label, summary.periodType) : p.periodEnd,
-        fullLabel: row?.label ?? p.periodEnd,
+        // `p.code` and `p.label` are the slot's own now — `computeHeadcountFlows`
+        // is given `labelOf` — so the row lookup is only a fallback for a
+        // caller that supplied no slot indexes.
+        label: p.code || row?.code || p.periodEnd,
+        fullLabel: p.label || row?.label || p.periodEnd,
         headcount: p.headcount,
         paid: p.paid,
         joiners: p.joiners,

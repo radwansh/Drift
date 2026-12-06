@@ -25,7 +25,16 @@ import {
  */
 
 export interface HeadcountFlowPeriod {
+  /**
+   * The slot's own label — dated on a weekly or bi-weekly cadence (review PR
+   * 10 item 2). It was `periodEnd`, a raw ISO date, so the headcount chart's
+   * accessible data table and its tooltip read "2026-08-22" while every other
+   * panel on the page named the same period in words. Falls back to the end
+   * date where the caller passed no slot labels, which is a pure test.
+   */
   label: string;
+  /** The short form for a chart axis: `BW17`, `W5`, `Jan`. */
+  code: string;
   periodEnd: string;
   /**
    * **Employed at the period end**, not rows in the period. The figure the KPI
@@ -92,6 +101,14 @@ export interface HeadcountOptions {
   periodsPerYear?: number;
   /** Slots elapsed to the last upload, counting the ones nobody uploaded. */
   periodsElapsed?: number;
+  /**
+   * How a slot index becomes a label, from the caller that holds `expected`.
+   *
+   * Injected rather than derived: this module knows a slot *index* and nothing
+   * about the calendar that produced it, and building a second calendar here to
+   * get a label would be a second answer to "which slot is this".
+   */
+  labelOf?: (slotIndex: number) => { label: string; code: string } | null;
 }
 
 /**
@@ -143,6 +160,8 @@ export function computeHeadcountFlows(opts: HeadcountOptions): HeadcountFlows {
 
   const perPeriod: HeadcountFlowPeriod[] = flows.perPeriod.map((flow, i) => {
     const period = periods[i];
+    const slotIndex = slotIndexes?.[i];
+    const named = slotIndex === undefined ? null : (opts.labelOf?.(slotIndex) ?? null);
     // A caller that supplied neither rows nor ids has given a **scalar** count
     // and nothing to count: the dates cannot answer, so the scalar is the best
     // available answer and stands for both figures. Dropping to 0 here is what
@@ -150,7 +169,8 @@ export function computeHeadcountFlows(opts: HeadcountOptions): HeadcountFlows {
     const countsOnly = !hasRows(period);
 
     return {
-      label: flow.periodEnd,
+      label: named?.label ?? flow.periodEnd,
+      code: named?.code ?? flow.periodEnd,
       periodEnd: flow.periodEnd,
       headcount: countsOnly ? period?.headcount ?? 0 : flow.employed,
       paid: countsOnly ? period?.headcount ?? 0 : flow.paid,

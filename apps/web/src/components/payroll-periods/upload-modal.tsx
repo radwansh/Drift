@@ -573,9 +573,13 @@ export function UploadModal({ open, onOpenChange }: UploadModalProps) {
           controlTotalGross: parseControlTotal(controlGross),
           controlTotalNet: parseControlTotal(controlNet),
           // The same dates the import will use, so the check reports on the
-          // period the admin is about to land rather than on an unknown one.
+          // period the admin is about to land rather than on an unknown one —
+          // the pay date included (review PR 10 item 4), because on the
+          // pay-date statutory basis it decides which tax year this register's
+          // wages are measured against.
           periodStart: range.from || null,
           periodEnd: range.to || null,
+          payDate: payDate || null,
         });
         setValidationResult(result);
         setStep(4);

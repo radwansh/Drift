@@ -14,6 +14,7 @@ import {
 } from "@/components/ui/select";
 import { YearSelector } from "@/components/annual/year-selector";
 import { AnnualKpiCards } from "@/components/annual/annual-kpi-cards";
+import { AnnualMonthly } from "@/components/annual/annual-monthly";
 import { AnnualPeriodsChart } from "@/components/annual/annual-periods-chart";
 import { AnnualBridge } from "@/components/annual/annual-bridge";
 import { AnnualStatutory } from "@/components/annual/annual-statutory";
@@ -285,6 +286,14 @@ export function AnnualDashboard({
           <AnnualInsights summary={summary} />
 
           <AnnualPeriodsChart summary={summary} />
+
+          {/*
+            Review PR 10 item 1. Directly below the per-period chart, because it
+            is the same money and the pair is the finding: May 2026 of the US
+            year is three bars up there and one here, and the 49% "rise" between
+            April and May only exists in the first of the two.
+          */}
+          <AnnualMonthly summary={summary} />
 
           {/* items-start, so a short card no longer stretches to match a tall
               neighbour and leave a block of empty space (finding U14). */}

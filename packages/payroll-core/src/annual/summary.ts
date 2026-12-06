@@ -34,11 +34,16 @@ import {
   type BudgetView,
 } from "./budget";
 import { countSupersededUploads, dedupePeriods, generateExpectedPeriods } from "./periods";
-import { normaliseFiscalStartMonth } from "./fiscal";
+import {
+  normaliseFiscalStartMonth,
+  DEFAULT_STATUTORY_YEAR_BASIS,
+  type StatutoryYearBasis,
+} from "./fiscal";
 import { groupBySlot, splitCoverage } from "./slots";
 import * as warn from "./warnings";
 import type { AnnualWarning } from "./warnings";
 import { average, pct, roundMoney } from "./math";
+import { computeMonthlyView, type MonthlyPeriodInput, type MonthlyView } from "./monthly";
 import { minorUnits, smallestUnit } from "../money";
 
 export interface DepartmentTotalsInput {
@@ -133,6 +138,17 @@ export interface AnnualSummaryOptions {
    */
   fiscalStartMonth?: number;
   /**
+   * Which date decides what **tax** year a register's wages count in (review
+   * PR 10 item 4).
+   *
+   * Echoed onto the summary rather than applied here, and it does not select
+   * these periods: `periods` is still the year by period end, because the slot
+   * calendar places a register by its own dates. What this gives the reader is
+   * the convention the statutory limits were measured under — stated on the
+   * screen and in the workbook rather than assumed.
+   */
+  statutoryYearBasis?: StatutoryYearBasis;
+  /**
    * The company's budget for the year, if it has set one (review PR 8.3).
    *
    * Threaded through the engine rather than computed in the card, because
@@ -150,11 +166,31 @@ export interface AnnualSummaryOptions {
 }
 
 export interface AnnualPeriodRow {
+  /** `ExpectedSlot.label`: dated on a weekly or bi-weekly cadence (PR 10). */
   label: string;
+  /** `ExpectedSlot.code`: `BW17`, `W5`, `Jan` — for a dense chart axis. */
+  code: string;
   /**
-   * The slot's end date, ISO. On a weekly or bi-weekly cadence `label` is
-   * "BW17", which says nothing to a reader of a board pack — so the written
-   * insights name the period by this date instead (review PR 8.6).
+   * The pay date, when one is mapped; `null` otherwise (review PR 10).
+   *
+   * Only an `actual` row can carry one: an estimated, missing or forecast slot
+   * has no upload and therefore no pay date, and guessing one would put money
+   * in a cash-basis month on the strength of a cadence.
+   */
+  payDate: string | null;
+  /**
+   * The slot's start date, ISO (review PR 10 item 2).
+   *
+   * Carried so the workbook can print a period's two dates as dates — sortable
+   * and filterable in a spreadsheet — rather than only inside `label`'s prose.
+   */
+  start: string;
+  /**
+   * The slot's end date, ISO.
+   *
+   * Still carried, and still what the written insights sort and compare on:
+   * `label` is now dated, but it is prose and parsing prose back into a date
+   * is not something this package will ever do.
    */
   end: string;
   kind: PeriodKind;
@@ -244,6 +280,22 @@ export interface AnnualSummary {
     net: Money;
   }[];
   periods: AnnualPeriodRow[];
+  /**
+   * Which date decides the **tax** year for statutory year-to-date limits
+   * (review PR 10 item 4): `period_end` for every company that has not changed
+   * it, `pay_date` for one that has. It does not decide which periods are in
+   * `periods` — see the note on the option of the same name.
+   */
+  statutoryYearBasis: StatutoryYearBasis;
+  /**
+   * **The same money as calendar months** (review PR 10 item 1).
+   *
+   * `accrual` apportions each period across the months it touches by weekdays;
+   * `cash` puts each period whole in the month it was paid in. Both are
+   * derived from `periods`, so the panel's basis toggle costs no request and
+   * neither view can drift from the period table beside it.
+   */
+  monthly: { accrual: MonthlyView; cash: MonthlyView };
   headcount: HeadcountFlows;
   avgHeadcountYtd: number;
   avgHeadcountFullYear: number;
@@ -380,6 +432,31 @@ export function computeSummary(opts: AnnualSummaryOptions): AnnualSummary {
     if (actual.length < 3) warnings.push(warn.lowHistory(actual.length));
   }
 
+  /**
+   * **27 fortnights, or 53 weeks** (review PR 10 item 3).
+   *
+   * Off `expected`, not off the uploads: the calendar decides how many pay runs
+   * a year holds, and it is a fact about the year whether or not anybody has
+   * uploaded them yet. That matters — the warning's job is to be on screen
+   * *before* the full-year forecast is read, not after the 27th register lands.
+   *
+   * The extra slots named are the last ones, which is where the grid actually
+   * puts them: `generateExpectedPeriods` fills forward from the anchor and
+   * keeps every slot whose end falls inside the year, so a 27th fortnight is
+   * the one at the end rather than an extra squeezed in somewhere.
+   */
+  const usualSlots = periodType === "weekly" ? 52 : periodType === "bi_weekly" ? 26 : 0;
+  if (usualSlots > 0 && expected.length > usualSlots) {
+    warnings.push(
+      warn.extraPayPeriod({
+        slots: expected.length,
+        usual: usualSlots,
+        cadence: periodType === "weekly" ? "weekly" : "bi_weekly",
+        extraLabels: expected.slice(usualSlots).map((slot) => slot.label),
+      }),
+    );
+  }
+
   const periodRows = actual.map((p) =>
     buildCategoryTotals(p.components, resolve, ambiguityOfFor(savedCategories)),
   );
@@ -468,6 +545,11 @@ export function computeSummary(opts: AnnualSummaryOptions): AnnualSummary {
     slotIndexes: actualSlots.map((s) => s.index),
     periodsPerYear: expected.length,
     periodsElapsed,
+    // Review PR 10 item 2: the same label the rest of the page uses.
+    labelOf: (index) => {
+      const slot = expected.find((s) => s.index === index);
+      return slot ? { label: slot.label, code: slot.code } : null;
+    },
   });
   const avgHeadcountYtd = headcount.avgHeadcount;
   /**
@@ -835,15 +917,21 @@ export function computeSummary(opts: AnnualSummaryOptions): AnnualSummary {
   for (const d of departments) d.shareOfTotal = pct(d.actual, totalDeptActual);
 
   // ---- period series (step 16, finding C7) ----
-  const slotLabelByIndex = new Map(expected.map((s) => [s.index, s.label]));
+  const slotByIndex = new Map(expected.map((s) => [s.index, s]));
   const rows: AnnualPeriodRow[] = actual.map((p, i) => {
     const byCategory = periodRows[i]?.byCategory;
     const employerCosts = round(
       EMPLOYER_COST_CATEGORIES.reduce((total, c) => total + (byCategory?.[c] ?? 0), 0),
     );
     return {
-      label: slotLabelByIndex.get(actualSlots[i]?.index ?? -1) ?? p.periodEnd,
+      label: slotByIndex.get(actualSlots[i]?.index ?? -1)?.label ?? p.periodEnd,
+      code: slotByIndex.get(actualSlots[i]?.index ?? -1)?.code ?? p.periodEnd,
+      // The register's own dates, not the slot's: an `actual` row is a period
+      // somebody uploaded, and a 26th-to-25th cycle does not start on the day
+      // its calendar slot does.
+      start: p.periodStart,
       end: actualSlots[i]?.end ?? p.periodEnd,
+      payDate: p.payDate ?? null,
       kind: "actual" as PeriodKind,
       gross: p.gross,
       net: p.net,
@@ -861,7 +949,10 @@ export function computeSummary(opts: AnnualSummaryOptions): AnnualSummary {
   for (const ep of forecast.perEstimated) {
     rows.push({
       label: ep.slot.label,
+      code: ep.slot.code,
+      start: ep.slot.start,
       end: ep.slot.end,
+      payDate: null,
       kind: "estimated",
       gross: ep.gross,
       net: ep.net,
@@ -879,7 +970,10 @@ export function computeSummary(opts: AnnualSummaryOptions): AnnualSummary {
     for (const slot of missing) {
       rows.push({
         label: slot.label,
+        code: slot.code,
+        start: slot.start,
         end: slot.end,
+        payDate: null,
         kind: "missing",
         gross: 0,
         net: 0,
@@ -895,7 +989,10 @@ export function computeSummary(opts: AnnualSummaryOptions): AnnualSummary {
   for (const fp of forecast.perPeriod) {
     rows.push({
       label: fp.slot.label,
+      code: fp.slot.code,
+      start: fp.slot.start,
       end: fp.slot.end,
+      payDate: null,
       kind: "forecast",
       gross: fp.gross,
       net: fp.net,
@@ -912,6 +1009,36 @@ export function computeSummary(opts: AnnualSummaryOptions): AnnualSummary {
     const ib = expected.findIndex((s) => s.label === b.label);
     return (ia === -1 ? Number.MAX_SAFE_INTEGER : ia) - (ib === -1 ? Number.MAX_SAFE_INTEGER : ib);
   });
+
+  /**
+   * **The calendar-month view, on both bases** (review PR 10 item 1).
+   *
+   * Derived from `rows`, which are already computed, so it costs no query and
+   * cannot disagree with the period table it sits beside. Both bases are
+   * returned rather than one plus a parameter, so the panel's toggle is a
+   * client-side switch: asking the server again for the same arithmetic over
+   * the same rows would be a round trip to compute a different weighting.
+   *
+   * Computed for every cadence including `monthly`, where it is nearly the
+   * identity but not quite — a 26th-to-25th monthly cycle has a different
+   * accrual month from its own period, which is exactly the company that needs
+   * this most.
+   */
+  const monthlyInput: MonthlyPeriodInput[] = rows.map((r) => ({
+    label: r.label,
+    start: r.start,
+    end: r.end,
+    payDate: r.payDate,
+    kind: r.kind,
+    gross: r.gross,
+    net: r.net,
+    employerCosts: r.employerCosts,
+    totalEmploymentCost: r.totalEmploymentCost,
+  }));
+  const monthly = {
+    accrual: computeMonthlyView(monthlyInput, { basis: "accrual", decimals }),
+    cash: computeMonthlyView(monthlyInput, { basis: "cash", decimals }),
+  };
 
   const coverage: Coverage = {
     expected: expected.length === 0 && actual.length === 0 ? 0 : expected.length,
@@ -1005,6 +1132,8 @@ export function computeSummary(opts: AnnualSummaryOptions): AnnualSummary {
       net: fp.net,
     })),
     periods: rows,
+    statutoryYearBasis: opts.statutoryYearBasis ?? DEFAULT_STATUTORY_YEAR_BASIS,
+    monthly,
     headcount,
     avgHeadcountYtd,
     avgHeadcountFullYear: headcountFullYearCounts.length > 0 ? average(headcountFullYearCounts) : 0,
