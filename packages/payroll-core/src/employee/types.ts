@@ -1,10 +1,6 @@
-import type {
-  Category,
-  ComponentAggregate,
-  ExpectedSlot,
-  PeriodType,
-} from "../annual/types";
+import type { Category, ComponentAggregate, ExpectedSlot, PeriodType } from "../annual/types";
 import type { EmploymentSpell } from "./employment";
+import type { FlagExposure } from "../types";
 
 /**
  * The Employee File's domain types (step C1 of docs/EMPLOYEE_FILE_PLAN.md).
@@ -174,12 +170,7 @@ export interface PresenceSpan {
   paidSlots: number;
 }
 
-export type EmployeeStatusKind =
-  | "active"
-  | "left"
-  | "joined"
-  | "rehired"
-  | "not_paid_in_range";
+export type EmployeeStatusKind = "active" | "left" | "joined" | "rehired" | "not_paid_in_range";
 
 export interface EmployeeStatus {
   kind: EmployeeStatusKind;
@@ -286,6 +277,16 @@ export interface EmployeeFlag {
   actual: number | null;
   /** `actual - expected`, at the currency's minor unit. */
   difference: number | null;
+  /**
+   * **What this finding puts at stake** (review PR 9.3), or null where no
+   * amount is defensible — see `FlagExposure` in `../types.ts`.
+   *
+   * Deliberately not `difference` above, which means something else: that pair
+   * is a reconciliation identity (what the components imply against what the
+   * register's own column says), and a tie-out gap is not money anybody owes.
+   * A flag can legitimately carry both, with different figures.
+   */
+  exposure: FlagExposure | null;
   /** A pairwise flag computed across a `missing` slot. */
   spansGap: boolean;
 }

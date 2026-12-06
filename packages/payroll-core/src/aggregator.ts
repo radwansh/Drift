@@ -1,8 +1,15 @@
-import type { ComparisonOutput, AggregatedSummary, PeriodTotal } from "./types";
+import type {
+  ComparisonOutput,
+  AggregatedSummary,
+  ExposureSummary,
+  FlagExposure,
+  PeriodTotal,
+} from "./types";
 import { collectAnomalies } from "./anomaly-detector";
 import { DEFAULT_MINOR_UNITS, roundToMinorUnits, smallestUnit } from "./money";
 import { classifyComponent } from "./annual/classify";
-import type { Category } from "./annual/types";
+import { EMPLOYER_COST_CATEGORIES, type Category } from "./annual/types";
+import { bridgeComparison } from "./driver-bridge";
 
 /** Rounds to the currency's minor units; see ./money. */
 type Round = (value: number) => number;
@@ -92,6 +99,24 @@ export function aggregateResults(
   const totalNet = periodTotal(netPrevious, netCurrent, round);
   const totalGross = periodTotal(grossPrevious, grossCurrent, round);
 
+  /**
+   * **What the pay run costs the employer** (review PR 9.2).
+   *
+   * Gross plus every employer cost. The summary carried net and gross
+   * alone, and the headline KPI was net, so on the one screen built to
+   * approve a pay run the employer's own cost was nowhere: AU February to
+   * March 2027 reported a net rise of 64,436.21 against a cost rise of
+   * 106,347.21 — a 72,000.00 bonus's tax and super, which net cannot show.
+   */
+  const employerPrevious = sumEmployerCosts(results, "previous", categoryOf);
+  const employerCurrent = sumEmployerCosts(results, "current", categoryOf);
+  const totalEmployerCosts = periodTotal(employerPrevious, employerCurrent, round);
+  const totalEmploymentCost = periodTotal(
+    grossPrevious + employerPrevious,
+    grossCurrent + employerCurrent,
+    round,
+  );
+
   const newEmployees = results.filter((r) => r.status === "new").length;
   const departedEmployees = results.filter((r) => r.status === "departed").length;
 
@@ -122,6 +147,19 @@ export function aggregateResults(
   const netDeltas = resultsWithDelta.map((r) => r.netDelta as number);
   const totalDeltaSum = netDeltas.reduce((s, v) => s + v, 0);
 
+  /**
+   * **The two halves of the movement** (review PR 9.2), over the same
+   * continuing employees. Their sum is `totalNet.absolute`, which is why
+   * one figure hides both: AU December to January is 999.44 up across 24
+   * people and 2,205.65 down across 6, and nets to a quiet −1,206.21.
+   */
+  let increasesTotal = 0;
+  let decreasesTotal = 0;
+  for (const delta of netDeltas) {
+    if (delta > 0) increasesTotal += delta;
+    else if (delta < 0) decreasesTotal += delta;
+  }
+
   // Percentage movement per employee, against that employee's own previous net.
   const pctDeltas = resultsWithDelta
     .map((r) => pctOfPreviousNet(r))
@@ -150,6 +188,7 @@ export function aggregateResults(
   const departmentBreakdown = computeDepartmentBreakdown(results, round);
   const topMovers = computeTopMovers(results, round);
   const anomalies = collectAnomalies(results);
+  const exposure = summariseExposure(anomalies, round);
   const companyNotes = computeCompanyNotes(results, round, smallestUnit(decimals));
 
   const avgAbsolute = netDeltas.length > 0 ? totalDeltaSum / netDeltas.length : 0;
@@ -162,6 +201,19 @@ export function aggregateResults(
     },
     totalNet,
     totalGross,
+    totalEmployerCosts,
+    totalEmploymentCost,
+    increasesTotal: round(increasesTotal),
+    decreasesTotal: round(decreasesTotal),
+    /**
+     * Review PR 9.1. Computed here rather than in the router so every consumer
+     * of a summary has it — the Dashboard, the workbook and the narrative read
+     * one decomposition of one movement, and its endpoints are
+     * `totalEmploymentCost` by construction rather than by a second reading of
+     * the registers.
+     */
+    drivers: bridgeComparison(results, { basis: "tec", categoryOf, decimals }),
+    exposure,
     incompleteTotals: { grossMissing, netMissing },
     employeesAffected: { total, increased, decreased, unchanged },
     newEmployees,
@@ -457,4 +509,97 @@ export function computeCompanyNotes(results: ComparisonOutput[], round: Round, q
   }
 
   return notes.sort((a, b) => Math.abs(b.totalChange) - Math.abs(a.totalChange));
+}
+
+/**
+ * **Every employer cost on one side of the comparison** (review PR 9.2).
+ *
+ * Per key over the whole register, then `Math.abs` on that total — not
+ * `Math.abs` per employee. It is what `buildCategoryTotals` does for the
+ * annual engine, so the comparison's pay-run cost and the annual view's
+ * employer-cost line cannot disagree about the same period. Per employee it
+ * would turn one negative correction row into a positive cost and read above
+ * the register.
+ *
+ * The side is whole: the current side is every row of the current register,
+ * a joiner's included, and the previous side every row of the previous one, a
+ * leaver's included — the same rule gross and net are summed by, and the only
+ * one under which the endpoints equal the registers' own totals.
+ */
+function sumEmployerCosts(
+  results: ComparisonOutput[],
+  side: "current" | "previous",
+  categoryOf: (componentKey: string) => Category,
+): number {
+  const byKey = new Map<string, number>();
+  const absent = side === "current" ? "departed" : "new";
+  for (const r of results) {
+    if (r.status === absent) continue;
+    const components = side === "current" ? r.currentComponents : r.previousComponents;
+    for (const [key, value] of Object.entries(components)) {
+      if (value === null || value === undefined) continue;
+      if (!EMPLOYER_COST_CATEGORIES.includes(categoryOf(key))) continue;
+      byKey.set(key, (byKey.get(key) ?? 0) + value);
+    }
+  }
+  let total = 0;
+  for (const value of byKey.values()) total += Math.abs(value);
+  return total;
+}
+
+/**
+ * **The open exposure, summed once** (review PR 9.3).
+ *
+ * `info` flags are excluded: an explained movement is not money to check, and
+ * including them would put every life-event note and variable-pay note in the
+ * approval total. A flag with no amount is **counted**, never valued at zero —
+ * see `FlagExposure` for why that distinction is load-bearing.
+ *
+ * Rounded per type and then summed, so the lines a reader adds are the lines
+ * that make the total.
+ */
+function summariseExposure(
+  anomalies: readonly {
+    type: string;
+    severity: "info" | "warning" | "critical";
+    exposure: FlagExposure | null;
+  }[],
+  round: Round,
+): ExposureSummary {
+  const byType = new Map<string, { amount: number; count: number }>();
+  let counted = 0;
+  let uncounted = 0;
+
+  for (const flag of anomalies) {
+    if (flag.severity === "info") continue;
+    /**
+     * No amount, or an amount that measures a movement rather than a claim
+     * (`FlagExposure.counted`) — the second is the one that matters here. A
+     * base-rate change carries the size of a step, which belongs on the
+     * finding and not in a total: a rate keyed wrong for two months and then
+     * corrected appears as a step up, a flat month and a step down, and the
+     * real overpayment is none of them. Both land in `uncounted`, which is a
+     * count and never a zero. See `FlagExposure.counted`.
+     */
+    if (flag.exposure === null || !flag.exposure.counted) {
+      uncounted += 1;
+      continue;
+    }
+    counted += 1;
+    const entry = byType.get(flag.type) ?? { amount: 0, count: 0 };
+    entry.amount += Math.abs(flag.exposure.amount);
+    entry.count += 1;
+    byType.set(flag.type, entry);
+  }
+
+  const lines = [...byType.entries()]
+    .map(([type, entry]) => ({ type, amount: round(entry.amount), count: entry.count }))
+    .sort((a, b) => b.amount - a.amount || a.type.localeCompare(b.type));
+
+  return {
+    total: round(lines.reduce((sum, line) => sum + line.amount, 0)),
+    byType: lines,
+    counted,
+    uncounted,
+  };
 }

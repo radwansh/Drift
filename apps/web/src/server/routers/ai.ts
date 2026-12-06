@@ -77,10 +77,7 @@ interface StoredNarrative {
  */
 async function findRun(ctx: MemberContext, comparisonRunId: string) {
   const run = await ctx.db.query.comparisonRuns.findFirst({
-    where: and(
-      eq(comparisonRuns.id, comparisonRunId),
-      eq(comparisonRuns.companyId, ctx.companyId),
-    ),
+    where: and(eq(comparisonRuns.id, comparisonRunId), eq(comparisonRuns.companyId, ctx.companyId)),
   });
   if (!run) {
     throw new TRPCError({ code: "NOT_FOUND", message: "Comparison run not found" });
@@ -255,6 +252,26 @@ const StoredAnomalyFlag = z.object({
   type: z.string(),
   severity: z.enum(["info", "warning", "critical"]),
   description: z.string(),
+  /**
+   * Review PR 9.3. Absent on every row written before it, so it parses as
+   * `null`: "no amount recorded", which is what a row with no record of one is.
+   */
+  exposure: z
+    .object({
+      amount: z.number(),
+      basis: z.string(),
+      /**
+       * Defaults to **false**, which is the direction that cannot overstate
+       * exposure: a stored flag with no record of whether its amount is a
+       * claim stays out of every money total rather than inflating one. No
+       * such row exists — `exposure` and `counted` shipped together, so a row
+       * either has the whole object or none of it — and this is what happens
+       * if one ever does.
+       */
+      counted: z.boolean().default(false),
+    })
+    .nullish()
+    .transform((value) => value ?? null),
 });
 
 const ComponentDeltaRow = z.object({
@@ -381,9 +398,7 @@ export const aiRouter = router({
           aiNarrativeModel: model,
           updatedAt: new Date(),
         })
-        .where(
-          and(eq(comparisonRuns.id, run.id), eq(comparisonRuns.companyId, ctx.companyId)),
-        );
+        .where(and(eq(comparisonRuns.id, run.id), eq(comparisonRuns.companyId, ctx.companyId)));
 
       return {
         narrative: result.narrative,

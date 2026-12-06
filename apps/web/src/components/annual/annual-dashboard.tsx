@@ -20,11 +20,13 @@ import { AnnualStatutory } from "@/components/annual/annual-statutory";
 // Review PR 5.8: the stored Payday Super position. Renders nothing for a
 // company whose periods the check does not run for.
 import { AnnualSuper } from "@/components/annual/annual-super";
+import { AnnualExceptions } from "@/components/annual/annual-exceptions";
 import { AnnualHeadcountChart } from "@/components/annual/annual-headcount-chart";
 import { AnnualCategories } from "@/components/annual/annual-categories";
 import { AnnualAbsences } from "@/components/annual/annual-absences";
 import { AnnualDepartments } from "@/components/annual/annual-departments";
 import { AnnualYoY } from "@/components/annual/annual-yoy";
+import { AnnualYoYDrivers } from "@/components/annual/annual-yoy-drivers";
 import { AnnualMix } from "@/components/annual/annual-mix";
 import { AnnualWarnings } from "@/components/annual/annual-warnings";
 import { CategoryManager } from "@/components/annual/category-manager";
@@ -299,7 +301,21 @@ export function AnnualDashboard({
           */}
           <AnnualSuper year={year} currency={summary.currency} />
 
+          {/*
+            Review PR 9.3 item 4. Directly below the super panel, which is one
+            of its three sources: the panel above is the whole superannuation
+            position, period by period, and this is where its called shortfall
+            is added to everything else the year has open.
+          */}
+          <AnnualExceptions year={year} currency={summary.currency} />
+
           <AnnualYoY summary={summary} />
+
+          {/*
+            Review PR 9.1. Directly below the strip, because it decomposes the
+            same comparison and is priced on the headcount the strip prints.
+          */}
+          <AnnualYoYDrivers summary={summary} />
 
           <AnnualHeadcountChart summary={summary} />
 

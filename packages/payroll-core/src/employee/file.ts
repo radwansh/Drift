@@ -68,6 +68,13 @@ function idReuseFlag(
     source: "anomaly",
     slotLabel: current.fromLabel,
     slotIndex: current.fromIndex,
+    /**
+     * **No amount, and that is the finding** (review PR 9.3). Two people's pay
+     * is merged under one id; what that costs depends on what the ATO or the
+     * IRS makes of the merged year-to-date, which is not a figure on a
+     * register. Putting a number here would be a guess at a penalty.
+     */
+    exposure: null,
     expected: null,
     actual: null,
     difference: null,

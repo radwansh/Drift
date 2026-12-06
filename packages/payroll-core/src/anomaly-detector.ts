@@ -1,4 +1,4 @@
-import type { EmployeeRecord, ComparisonOutput } from "./types";
+import type { EmployeeRecord, ComparisonOutput, FlagExposure } from "./types";
 import { smallestUnit, DEFAULT_MINOR_UNITS } from "./money";
 import { classifyComponent } from "./annual/classify";
 import { detectExemptOvertime } from "./us/exempt-overtime";
@@ -37,6 +37,11 @@ export interface AnomalyFlag {
   type: string;
   severity: "info" | "warning" | "critical";
   description: string;
+  /**
+   * **What this finding puts at stake** (review PR 9.3), or `null` where no
+   * amount is defensible. See `FlagExposure` in `types.ts` for why not zero.
+   */
+  exposure: FlagExposure | null;
 }
 
 export interface AnomalyResult {
@@ -45,6 +50,8 @@ export interface AnomalyResult {
   type: string;
   severity: "info" | "warning" | "critical";
   description: string;
+  /** Review PR 9.3. */
+  exposure: FlagExposure | null;
 }
 
 /**
@@ -219,6 +226,9 @@ export function detectAnomalies(
         // A warning, never a breach: 29 CFR 541.604(a) allows it outright.
         severity: "warning",
         description: exempt.description,
+        // The overtime itself, which is the figure a reader would check the
+        // FLSA status against. Not a liability — the payment is lawful.
+        exposure: { amount: exempt.overtime, basis: "the overtime paid", counted: true },
       });
     }
   }
@@ -297,6 +307,19 @@ export function detectAnomalies(
       // register cannot show would each explain it.
       severity: "warning",
       description: matchStopped.description,
+      /**
+       * **The deferral, not "the match owed".** Clarivo cannot see the match
+       * formula, so it cannot say what is owed; the deferral is the figure the
+       * register carries and the one a matching employer's contribution is
+       * computed from. On the US year PO-0104's five-period gap comes to
+       * 591.35, which is the review's figure precisely because that company
+       * matches at 100%.
+       */
+      exposure: {
+        amount: Math.abs(matchStopped.deferral),
+        basis: "the deferral with no employer contribution beside it",
+        counted: true,
+      },
     });
   }
 
@@ -343,6 +366,13 @@ export function detectAnomalies(
           // the three is visible on a register.
           severity: "warning",
           description: part.description,
+          // The base pay above the working days employed, which is what the
+          // rule measured — not the whole period's base.
+          exposure: {
+            amount: part.over,
+            basis: "base pay above the working days employed",
+            counted: true,
+          },
         });
       }
     }
@@ -387,6 +417,7 @@ function checkImpossibleValues(
       type: "negative_net",
       severity: "critical",
       description: `Net pay is negative (${currentNet}). An employee cannot be paid less than nothing.`,
+      exposure: { amount: Math.abs(currentNet), basis: "the negative net", counted: true },
     });
   }
 
@@ -398,6 +429,7 @@ function checkImpossibleValues(
         `Net pay (${currentNet}) is above gross (${currentGross}). ` +
         "Deductions cannot be negative in total, so either a column is mapped to the wrong " +
         "side or the register is wrong.",
+      exposure: { amount: currentNet - currentGross, basis: "net above gross", counted: true },
     });
   }
 }
@@ -453,6 +485,7 @@ function checkNetChange(
         `Net ${direction} ${pct.toFixed(1)}%, mostly from ${names} ` +
         `(${variable.delta > 0 ? "+" : ""}${variable.delta}). ` +
         "Variable pay moves between periods; this is within the usual pattern.",
+      exposure: null,
     });
     return;
   }
@@ -460,6 +493,12 @@ function checkNetChange(
   flags.push({
     type: "net_change_beyond_tolerance",
     severity: "warning",
+    /**
+     * **A movement is not an amount at stake** (review PR 9.3). Net moved, and
+     * the component behind it has its own flag with its own figure — valuing
+     * this one too would count the same money twice in the approval total.
+     */
+    exposure: null,
     description: driver
       ? `Net ${direction} ${pct.toFixed(1)}%, mostly from "${driver.component}" (${driver.absoluteDiff! > 0 ? "+" : ""}${driver.absoluteDiff}).`
       : `Net ${direction} ${pct.toFixed(1)}% with no component movement to explain it. ` +
@@ -552,6 +591,17 @@ function checkHourlyRateChange(
       `Hourly rate ${rate.changePct > 0 ? "rose" : "fell"} ` +
       `${Math.abs(rate.changePct).toFixed(1)}%, from ${money(rate.previousRate)} to ` +
       `${money(rate.currentRate)}, ${hours}.`,
+    /**
+     * **The rate move at this period's hours**, which is what the move cost or
+     * saved in this register — not the move in base pay, because base also
+     * carries the hours change this rule has just separated out.
+     */
+    exposure: {
+      amount: Math.abs((rate.currentRate - rate.previousRate) * rate.currentHours),
+      basis: "the rate move at this period's hours",
+      // A rate move is a measurement, not a claim: see `FlagExposure.counted`.
+      counted: false,
+    },
   });
 }
 
@@ -598,6 +648,15 @@ function checkBaseRateChange(
       `Base pay ${delta > 0 ? "rose" : "fell"} ${pct.toFixed(1)}%, ` +
       `from ${money(previousBase)} to ${money(currentBase)}` +
       `${context.length > 0 ? `, with ${context.join(" and ")}` : ""}.`,
+    /**
+     * **The change in base pay**, the review's own basis for this flag. On the
+     * Australian year it is what the two keying mistakes cost: QH-1020's rate
+     * keyed 64.50 for 46.50 is 2,964.00 in November and 3,748.08 in December,
+     * the 6,712.08 of the answer key.
+     */
+    // Not `counted`: an unexplained base movement is worth showing and wrong
+    // to add up. See `FlagExposure.counted`.
+    exposure: { amount: Math.abs(delta), basis: "the change in base pay", counted: false },
   });
 }
 
@@ -707,6 +766,16 @@ function checkDuplicatePayment(
         `Possible duplicate payment: base pay of ${money(currentBase)} is exactly ` +
         `${multiple}x the median of ${money(middle)} across this employee's ` +
         `${sample.length} earlier periods, with no FTE or rate change.`,
+      /**
+       * **The pay above a normal month**, not the whole month: one of the two
+       * payments was due. QH-1004's February base is 26,346.66 against a
+       * median of 13,173.33, so the figure is 13,173.33 — the answer key's.
+       */
+      exposure: {
+        amount: currentBase - middle,
+        basis: `base pay above the median of this employee's ${sample.length} earlier periods`,
+        counted: true,
+      },
     });
     return true;
   }
@@ -753,6 +822,9 @@ function checkNewComponentWithValue(
     flags.push({
       type: "new_component_with_value",
       severity: "info",
+      // A first appearance is usually a pay item starting, not money at
+      // risk; and its effect on pay is already inside the movement flags.
+      exposure: null,
       description: `"${key}" appears for the first time, at ${value}.`,
     });
   }
@@ -768,6 +840,7 @@ function checkNewComponentWithValue(
     flags.push({
       type: "component_removed_with_value",
       severity: "info",
+      exposure: null,
       description: `"${key}" is no longer present; it was ${value}.`,
     });
   }
@@ -803,6 +876,13 @@ function checkEmployerContributionMissing(
     flags.push({
       type: "employer_contribution_missing",
       severity: "warning",
+      /**
+       * **A mapping gap is not an amount at stake** (review PR 9.3). The
+       * employer column is unmapped, not unpaid, and nobody owes the
+       * *employee's* contribution — putting that figure in an approval total
+       * would invent a liability out of a column nobody mapped.
+       */
+      exposure: null,
       description:
         // Review PR 5.4: `${employeeContribution}` printed a raw float, so a
         // routine 1104.4800000000002 reached the flag. Review PR 7.2's rule.

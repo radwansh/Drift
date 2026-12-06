@@ -7,6 +7,52 @@ function makeSummary(overrides: Partial<AggregatedSummary> = {}): AggregatedSumm
     totalPayrollVariance: { absolute: 15000, percentage: 5.2 },
     totalNet: { previous: 288_461.54, current: 303_461.54, absolute: 15000, percentage: 5.2 },
     totalGross: { previous: 360_576.92, current: 379_326.92, absolute: 18_750, percentage: 5.2 },
+    /**
+     * Review PR 9.2. The pay run's cost is gross plus every employer cost, and
+     * it is the Dashboard's headline — so a narrative fixture that left it at
+     * zero would describe a company whose payroll costs it only what it pays
+     * out. 20% of gross, which is an ordinary employer burden.
+     */
+    totalEmployerCosts: {
+      previous: 72_115.38,
+      current: 75_865.38,
+      absolute: 3750,
+      percentage: 5.2,
+    },
+    totalEmploymentCost: {
+      previous: 432_692.3,
+      current: 455_192.3,
+      absolute: 22_500,
+      percentage: 5.2,
+    },
+    increasesTotal: 18_000,
+    decreasesTotal: -3000,
+    /**
+     * Review PR 9.1. The lines sum to `totalEmploymentCost.absolute`, which is
+     * the bridge's one hard property, so a fixture has to honour it too: a
+     * narrative told the cost rose 22,500 by a decomposition adding to
+     * something else would be testing against a register that cannot exist.
+     */
+    drivers: {
+      basis: "tec" as const,
+      start: 432_692.3,
+      end: 455_192.3,
+      change: 22_500,
+      lines: [
+        {
+          id: "base" as const,
+          label: "Base pay",
+          amount: 19_500,
+          keys: [{ key: "gross_salary", amount: 19_500 }],
+        },
+        {
+          id: "bonus_commission" as const,
+          label: "Bonus and commission",
+          amount: 3000,
+          keys: [{ key: "bonus", amount: 3000 }],
+        },
+      ],
+    },
     incompleteTotals: { grossMissing: 0, netMissing: 0 },
     employeesAffected: { total: 100, increased: 30, decreased: 10, unchanged: 60 },
     newEmployees: 3,
@@ -57,6 +103,7 @@ function makeSummary(overrides: Partial<AggregatedSummary> = {}): AggregatedSumm
         changePercentage: 31.25,
       },
     ],
+    exposure: { total: 0, byType: [], counted: 0, uncounted: 0 },
     anomalies: [
       {
         employeeId: "E123",
@@ -64,6 +111,7 @@ function makeSummary(overrides: Partial<AggregatedSummary> = {}): AggregatedSumm
         type: "large_change_no_explanation",
         severity: "warning",
         description: "Net changed by 45% but no individual component changed",
+        exposure: null,
       },
     ],
     ...overrides,
@@ -92,6 +140,7 @@ describe("generateNarrative", () => {
           type: "duplicate_employee",
           severity: "critical",
           description: "Duplicate employee record detected",
+          exposure: null,
         },
       ],
     });

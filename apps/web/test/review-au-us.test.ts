@@ -14,7 +14,10 @@ import {
   classifyComponent,
   costPerHeadForecast,
   countWorkingDays,
+  EARNING_CATEGORIES,
   flsaStatusOf,
+  type DriverBridge,
+  type DriverLineId,
   suggestColumnRole,
   workingDayShare,
 } from "@saas/payroll-core";
@@ -3352,4 +3355,514 @@ describe("PR 5.9: a part period paid as a whole one", () => {
     );
     expect(flags[0]?.slotIndex).toBe(octoberSlot?.slot.index);
   }, 120_000);
+});
+
+/**
+ * **Review PR 9.2: lead the Dashboard with what the pay run costs.**
+ *
+ * The comparison summary carried net and gross, and the headline KPI was net —
+ * so on the one screen built to approve a pay run, the employer's own cost was
+ * nowhere. The gap is not a rounding: Australian February to March 2027
+ * reported a net rise of 64,436.21 against a cost rise of **106,347.21**, the
+ * difference being a 72,000.00 bonus's PAYG and super. The US fortnight to 14
+ * November reported +8,258.69 of net against **+14,399.22** of cost.
+ *
+ * Four fields on `AggregatedSummary`, and the endpoints are the registers' own
+ * totals: gross plus every employer cost, summed per key and absolute per key
+ * exactly as the annual engine's `buildCategoryTotals` does it, so the two
+ * cannot disagree about one period.
+ */
+describe("PR 9.2: the pay run's cost, and the two halves of the movement", () => {
+  /** AU_MONTHS index 8 is March 2027; pair 8 is February to March. */
+  const febToMar = () => auRuns[7]!;
+
+  it("reports the Australian March 2027 pay run at 609,087.87", () => {
+    const { summary } = febToMar();
+
+    // The two endpoints are the registers': 451,178.47 + 51,562.19 of super,
+    // and 550,933.68 + 58,154.19.
+    expect(summary.totalEmploymentCost.previous).toBeCloseTo(502_740.66, 2);
+    expect(summary.totalEmploymentCost.current).toBeCloseTo(609_087.87, 2);
+    expect(summary.totalEmploymentCost.absolute).toBeCloseTo(106_347.21, 2);
+    // 21.15% stored; the card rounds it to the +21.2% the review quotes.
+    expect(summary.totalEmploymentCost.percentage).toBeCloseTo(21.15, 2);
+
+    // Gross plus employer costs, with nothing else in it.
+    expect(summary.totalEmployerCosts.previous).toBeCloseTo(51_562.19, 2);
+    expect(summary.totalEmployerCosts.current).toBeCloseTo(58_154.19, 2);
+    expect(summary.totalEmploymentCost.current).toBeCloseTo(
+      summary.totalGross.current + summary.totalEmployerCosts.current,
+      2,
+    );
+  });
+
+  /**
+   * **Net is the smaller half of the story, and that is the finding.** Both
+   * figures are right; leading with the first one made a 106,347.21 month read
+   * as a 64,436.21 month.
+   */
+  it("keeps net beside it, 64,436.21 against the cost's 106,347.21", () => {
+    const { summary } = febToMar();
+    expect(summary.totalNet.absolute).toBeCloseTo(64_436.21, 2);
+    expect(summary.totalGross.absolute).toBeCloseTo(99_755.21, 2);
+    expect(summary.totalEmploymentCost.absolute).toBeCloseTo(106_347.21, 2);
+  });
+
+  it("reports the US fortnight to 14 November 2026 at 171,437.42", () => {
+    const index = US_FILES.indexOf("payroll_2026-11-01_to_2026-11-14.csv");
+    expect(index).toBeGreaterThan(0);
+    const { summary } = usSummaries[index - 1]!;
+
+    expect(summary.totalEmploymentCost.previous).toBeCloseTo(157_038.2, 2);
+    expect(summary.totalEmploymentCost.current).toBeCloseTo(171_437.42, 2);
+    expect(summary.totalEmploymentCost.absolute).toBeCloseTo(14_399.22, 2);
+    // 9.17% stored, +9.2% on the card.
+    expect(summary.totalEmploymentCost.percentage).toBeCloseTo(9.17, 2);
+    expect(summary.totalNet.absolute).toBeCloseTo(8_258.69, 2);
+  });
+
+  /**
+   * **One figure hides two.** December to January nets to −1,206.21 and reads
+   * as a quiet month; 24 people were paid more and 6 were paid less, and the
+   * larger of the two movements is the one nobody would have looked at.
+   *
+   * Continuing employees only: a first or a final pay is not a movement in
+   * anybody's pay, and all 50 ids continue across this pair anyway.
+   */
+  it("splits the Australian December to January movement into 999.44 and -2,205.65", () => {
+    // AU_MONTHS index 6 is January 2027; pair 6 is December to January.
+    const { summary } = auRuns[5]!;
+
+    expect(summary.increasesTotal).toBeCloseTo(999.44, 2);
+    expect(summary.decreasesTotal).toBeCloseTo(-2_205.65, 2);
+    // The pair that proves they are the halves and not two more totals.
+    expect(summary.increasesTotal + summary.decreasesTotal).toBeCloseTo(
+      summary.totalNet.absolute,
+      2,
+    );
+  });
+});
+
+/**
+ * **Review PR 9.1: a driver bridge, so the screen says why the cost moved.**
+ *
+ * `AggregatedSummary` had no driver fields at all, and the chart that looked
+ * like an explanation was not one: "Variance by pay component" plotted every
+ * column on one money axis, so Australian February to March 2027 drew bars
+ * summing to 141,940.71 against a gross change of +99,755.21 — PAYG
+ * withholding, employer super and overtime **hours** as dollars, all on the
+ * same axis.
+ *
+ * The bridge's one hard property is that its lines sum to the change exactly,
+ * and every test below asserts that as well as its own figures. A bridge that
+ * nearly adds up is worse than none: a reader who checks it once and finds it
+ * 300.00 out stops believing the screen.
+ */
+describe("PR 9.1: why the pay run cost what it did", () => {
+  const lineOf = (summary: { drivers: DriverBridge }, id: DriverLineId) =>
+    summary.drivers.lines.find((l) => l.id === id);
+
+  const sumLines = (summary: { drivers: DriverBridge }) =>
+    Math.round(summary.drivers.lines.reduce((t, l) => t + l.amount, 0) * 100) / 100;
+
+  /**
+   * The Australian month the review costs out line by line. Every figure here
+   * is the register's: the bonus is one Project Completion Bonus column, the
+   * termination pay is the three payout columns on three leavers' rows, and the
+   * base **fall** of 16,928.87 is ordinary hours down 42,721.15 against public
+   * holiday pay up 36,202.08 — which is the kind of thing a single "gross is up
+   * 99,755.21" headline cannot say.
+   */
+  it("explains the Australian February to March 2027 rise, to the cent", () => {
+    const { summary } = auRuns[7]!;
+    const { drivers } = summary;
+
+    expect(drivers.basis).toBe("tec");
+    expect(drivers.start).toBeCloseTo(502_740.66, 2);
+    expect(drivers.end).toBeCloseTo(609_087.87, 2);
+    expect(drivers.change).toBeCloseTo(106_347.21, 2);
+
+    expect(lineOf(summary, "bonus_commission")?.amount).toBeCloseTo(72_000.0, 2);
+    expect(lineOf(summary, "other_earnings")?.amount).toBeCloseTo(22_691.61, 2);
+    expect(lineOf(summary, "overtime")?.amount).toBeCloseTo(20_865.46, 2);
+    expect(lineOf(summary, "allowances")?.amount).toBeCloseTo(1_127.01, 2);
+    expect(lineOf(summary, "base")?.amount).toBeCloseTo(-16_928.87, 2);
+    expect(lineOf(summary, "employer_costs")?.amount).toBeCloseTo(6_592.0, 2);
+
+    // Nobody joined or left between these two registers, so neither line is
+    // raised at all — a zero line is not drawn.
+    expect(lineOf(summary, "joiners")).toBeUndefined();
+    expect(lineOf(summary, "leavers")).toBeUndefined();
+
+    // Every earnings column of this register is categorised, so there is no
+    // residual. `other` appearing here would mean a column nobody mapped.
+    expect(lineOf(summary, "other")).toBeUndefined();
+    expect(sumLines(summary)).toBeCloseTo(summary.totalEmploymentCost.absolute, 2);
+    expect(sumLines(summary)).toBeCloseTo(106_347.21, 2);
+  });
+
+  /**
+   * **One line, two facts.** The three termination columns are one
+   * `other_earning` category and the bridge names each of them, because
+   * "22,691.61 of one-off earnings" is not something a payroll manager can
+   * check and "10,829.76 of unused annual leave" is.
+   */
+  it("names the columns behind the Australian termination-pay line", () => {
+    const line = lineOf(auRuns[7]!.summary, "other_earnings");
+    expect(line?.keys.map((k: { key: string }) => k.key).sort()).toEqual([
+      "Annual Leave Loading on Termination",
+      "Payment in Lieu of Notice",
+      "Unused Annual Leave on Termination",
+    ]);
+    const total = (line?.keys ?? []).reduce((t: number, k: { amount: number }) => t + k.amount, 0);
+    expect(total).toBeCloseTo(line?.amount ?? 0, 2);
+  });
+
+  it("explains the US fortnight to 14 November 2026, to the cent", () => {
+    const index = US_FILES.indexOf("payroll_2026-11-01_to_2026-11-14.csv");
+    const { summary } = usSummaries[index - 1]!;
+    const { drivers } = summary;
+
+    expect(drivers.start).toBeCloseTo(157_038.2, 2);
+    expect(drivers.end).toBeCloseTo(171_437.42, 2);
+    expect(drivers.change).toBeCloseTo(14_399.22, 2);
+
+    // Commission is the only `bonus_commission` column that moved, and the
+    // line names it.
+    const variable = lineOf(summary, "bonus_commission");
+    expect(variable?.amount).toBeCloseTo(10_446.59, 2);
+    expect(variable?.keys.map((k: { key: string }) => k.key)).toEqual(["Commission"]);
+
+    expect(lineOf(summary, "overtime")?.amount).toBeCloseTo(2_525.63, 2);
+    expect(lineOf(summary, "employer_costs")?.amount).toBeCloseTo(1_427.0, 2);
+    // Base did not move at all, so there is no line for it.
+    expect(lineOf(summary, "base")).toBeUndefined();
+
+    expect(lineOf(summary, "other")).toBeUndefined();
+    expect(sumLines(summary)).toBeCloseTo(14_399.22, 2);
+  });
+
+  /**
+   * **Across every comparison in both years**, which is the assertion that
+   * would catch a line the engine forgets on a register nobody wrote a test
+   * for. 11 Australian comparisons and 47 US ones, each reconciling to its own
+   * `totalEmploymentCost`.
+   */
+  it("adds up on all 58 comparisons in both years", () => {
+    for (const [i, run] of [...auRuns, ...usSummaries].entries()) {
+      expect(sumLines(run.summary), `comparison ${i} does not reconcile`).toBeCloseTo(
+        run.summary.totalEmploymentCost.absolute,
+        2,
+      );
+      expect(run.summary.drivers.change).toBeCloseTo(run.summary.totalEmploymentCost.absolute, 2);
+    }
+  });
+
+  /**
+   * **A deduction is never a line.** PAYG withholding moved 35,319.00 between
+   * February and March and employee super sacrifice is in the register too;
+   * both sit *inside* gross, so a line for either would count the same money
+   * twice. This is what the old component chart did.
+   */
+  it("never raises a line for money that is already inside gross", () => {
+    const ids = new Set<string>(auRuns[7]!.summary.drivers.lines.map((l) => l.id));
+    for (const forbidden of ["income_tax", "other_deduction", "retirement_employee"]) {
+      expect(ids.has(forbidden)).toBe(false);
+    }
+    // And no quantity: overtime *hours* moved 274.50 in the same month.
+    const keys = auRuns[7]!.summary.drivers.lines.flatMap((l) =>
+      l.keys.map((k: { key: string }) => k.key),
+    );
+    expect(keys).not.toContain("Overtime Hours");
+  });
+
+  /**
+   * **The chart that looked like an explanation, restricted to what it can say.**
+   *
+   * Review step 3 offered two ways out — replace the component chart or
+   * restrict it to earnings — and this is the restriction. `componentBreakdown`
+   * carries a `category` on every entry, so the Dashboard filters it to
+   * `EARNING_CATEGORIES` and the bars then add to the **gross** movement, which
+   * is a figure on the page.
+   *
+   * Unrestricted they add to something that is no figure at all: gross, plus
+   * the tax withheld from that gross, plus the employer's cost on top of it.
+   */
+  it("restricts the component chart to earnings, so its bars add to gross", () => {
+    const { summary } = auRuns[7]!;
+    const earningCategories = new Set<string>(EARNING_CATEGORIES);
+
+    const earningsOnly = summary.componentBreakdown
+      .filter((c) => earningCategories.has(c.category))
+      .reduce((t, c) => t + c.totalChange, 0);
+    expect(earningsOnly).toBeCloseTo(summary.totalGross.absolute, 2);
+    expect(earningsOnly).toBeCloseTo(99_755.21, 2);
+
+    const everyMoneyColumn = summary.componentBreakdown.reduce((t, c) => t + c.totalChange, 0);
+    expect(Math.abs(everyMoneyColumn - summary.totalGross.absolute)).toBeGreaterThan(1);
+    expect(Math.abs(everyMoneyColumn - summary.totalNet.absolute)).toBeGreaterThan(1);
+    expect(Math.abs(everyMoneyColumn - summary.totalEmploymentCost.absolute)).toBeGreaterThan(1);
+  });
+
+  /**
+   * **The aggregate half**, which is a different question with a different
+   * shape. 2026 is not 2025's workforce with different numbers on it, so a raw
+   * category delta reads a headcount change as a pay rise: the headcount comes
+   * out first at last year's cost per head, and every other line is stated per
+   * head.
+   *
+   * Over the 22 slot-aligned periods the US years share — 2026 is missing the
+   * register for 9–22 August, so 2025's 23 August period is left out of the
+   * comparator too — every figure below is the review's own acceptance.
+   */
+  it("explains the US year against the one before it, to the cent", async () => {
+    const { yoy } = await annualCaller(US_USER).getSummary({ year: 2026 });
+    const drivers = yoy.drivers!;
+
+    expect(yoy.comparablePeriods).toBe(22);
+    expect(drivers.basis).toBe("tec");
+    expect(drivers.start).toBeCloseTo(3_464_576.97, 2);
+    expect(drivers.end).toBeCloseTo(3_602_310.64, 2);
+    expect(drivers.change).toBeCloseTo(137_733.67, 2);
+
+    const line = (id: DriverLineId) => drivers.lines.find((l) => l.id === id);
+
+    /**
+     * **Headcount comes out first, and it is priced on the figure the panel
+     * prints.** The year-on-year strip shows the mean of the registers' row
+     * counts beside "Cost per head" — 43.5 against 43.41 — so the bridge
+     * divides by that. The mean of the period-end *employed* counts would give
+     * −18,139.15 for the same step, and a reader cannot check a line against a
+     * headcount that is nowhere on the screen.
+     */
+    expect(line("headcount")?.amount).toBeCloseTo(-7_240.5, 2);
+    expect(yoy.previous.headcount).toBeCloseTo(43.5, 2);
+    expect(yoy.current.headcount).toBeCloseTo(43.41, 2);
+
+    expect(line("base")?.amount).toBeCloseTo(105_514.7, 2);
+    expect(line("overtime")?.amount).toBeCloseTo(3_643.44, 2);
+    expect(line("employer_costs")?.amount).toBeCloseTo(15_330.46, 2);
+
+    /**
+     * **The review's grouping is two categories, and the keys carry it.** It
+     * reads "Bonus and retro +14,208.10, Commission +6,277.47" — but Retro Pay
+     * classifies as `other_earning` (rule `one-off-earning`) while Bonus and
+     * Commission are both `bonus_commission`, so the lines cannot be grouped
+     * that way without the classifier lying about one of them. Naming the keys
+     * reproduces the review's split exactly and keeps the categories honest.
+     */
+    const keyOf = (id: DriverLineId, key: string) =>
+      line(id)?.keys.find((k: { key: string }) => k.key === key)?.amount;
+
+    expect(keyOf("bonus_commission", "Bonus")).toBeCloseTo(9_946.9, 2);
+    expect(keyOf("bonus_commission", "Commission")).toBeCloseTo(6_277.47, 2);
+    expect(keyOf("other_earnings", "Retro Pay")).toBeCloseTo(4_261.2, 2);
+    expect(
+      (keyOf("bonus_commission", "Bonus") ?? 0) + (keyOf("other_earnings", "Retro Pay") ?? 0),
+    ).toBeCloseTo(14_208.1, 2);
+
+    // Both sides hold 22 periods, so there is no calendar step.
+    expect(line("calendar")).toBeUndefined();
+
+    /**
+     * **One cent of rounding, and it is in `other` rather than hidden.** Each
+     * line is `(after/HC₁ − before/HC₀) × HC₁` rounded on its own, so seven of
+     * them need not add to the change to the cent before the residual is
+     * taken. It is the same cent the review's own figures carry: 14,208.10 plus
+     * 6,277.47 is 20,485.57 against a category total of 20,485.56. Folding it
+     * into the largest line would make the bridge look tidier and the
+     * arithmetic invisible.
+     */
+    expect(Math.abs(line("other")?.amount ?? 0)).toBeLessThanOrEqual(0.05);
+
+    const sum = drivers.lines.reduce((t, l) => t + l.amount, 0);
+    expect(Math.round(sum * 100) / 100).toBeCloseTo(137_733.67, 2);
+  });
+
+  /**
+   * **A deduction is never a line here either.** Federal income tax, employee
+   * Social Security and the 401(k) deferral all moved between the two years
+   * and all sit inside gross.
+   */
+  it("raises no year-on-year line for money already inside gross", async () => {
+    const { yoy } = await annualCaller(US_USER).getSummary({ year: 2026 });
+    const keys = yoy.drivers!.lines.flatMap((l) => l.keys.map((k: { key: string }) => k.key));
+    for (const inside of [
+      "Federal Income Tax",
+      "Employee Social Security",
+      "401(k) Pre-Tax",
+      "Medical Pre-Tax",
+    ]) {
+      expect(keys).not.toContain(inside);
+    }
+    // The employer side is a cost on top of gross, so it *is* a line.
+    expect(keys).toContain("Employer Social Security");
+  });
+});
+
+/**
+ * Review PR 9.3: every exception says how much money is at stake.
+ *
+ * The acceptance is three figures, and each is checked against the thing that
+ * actually prints it: the Dashboard tile reads `summary.exposure`, the annual
+ * table reads `annual.getExceptions`.
+ */
+describe("PR 9.3: what each exception costs", () => {
+  /**
+   * Both year reports, read once. `getExceptions` builds an Employee File per
+   * employee — 53 of them for the Australian year and 46 for the US one — so
+   * calling it per assertion spent five of these where two will do, and the
+   * last test, which needed both, ran long enough to trip the 30s timeout
+   * whenever the machine was busy.
+   */
+  let auReport: Awaited<ReturnType<ReturnType<typeof annualCaller>["getExceptions"]>>;
+  let usReport: typeof auReport;
+
+  beforeAll(async () => {
+    auReport = await annualCaller().getExceptions({ year: 2026 });
+    usReport = await annualCaller(US_USER).getExceptions({ year: 2026 });
+  }, 120_000);
+
+  it("prices the Australian February tile at the duplicate payment, to the cent", () => {
+    // auRuns[6] is the January → February 2027 pair, where QH-1004's salary
+    // was paid twice. The review's acceptance: "the tile is at least
+    // 13,173.33". It is exactly that, because the duplicate is the only
+    // priced finding in the pair.
+    const { summary } = auRuns[6]!;
+    expect(summary.exposure.total).toBeGreaterThanOrEqual(13173.33);
+    expect(summary.exposure.total).toBeCloseTo(13173.33, 2);
+    expect(summary.exposure.byType).toEqual([
+      { type: "possible_duplicate_payment", amount: 13173.33, count: 1 },
+    ]);
+    // The pay above a normal month, not the whole month: one of the two
+    // payments was due.
+    expect(summary.exposure.counted).toBe(1);
+  });
+
+  it("keeps the size of a base movement off the total", () => {
+    /**
+     * The March pair holds the *reversal* of the same duplicate: base pay
+     * falls 13,173.33 as February's double unwinds. Counting it would charge
+     * the company twice for one overpayment, which is why
+     * `FlagExposure.counted` is false for a base movement — the flag keeps the
+     * figure and the total does not take it.
+     */
+    const { results, summary } = auRuns[7]!;
+    const fall = results
+      .find((r) => r.employeeExternalId === "QH-1004")
+      ?.anomalyFlags?.find((f) => f.type === "base_rate_change");
+    expect(fall?.exposure?.amount).toBeCloseTo(13173.33, 2);
+    expect(fall?.exposure?.counted).toBe(false);
+    expect(summary.exposure.total).toBe(0);
+    expect(summary.exposure.uncounted).toBeGreaterThan(0);
+  });
+
+  it("adds up the Australian year, with the uncertain super named apart", () => {
+    const report = auReport;
+    // The acceptance, exactly: 10,584.31 called by the check plus 728.15 that
+    // rests on whether leave loading counts towards qualifying earnings.
+    expect(report.totals.super).toBeCloseTo(10584.31, 2);
+    expect(report.uncertain.super).toBeCloseTo(728.15, 2);
+    // Together they are the answer key's 11,312.46 of unpaid super — and the
+    // headline is the certain half, because adding the second would settle a
+    // question the ATO's draft guidance has not.
+    expect(report.totals.super + report.uncertain.super).toBeCloseTo(11312.46, 2);
+    expect(report.totals.total).toBeCloseTo(23757.64, 2);
+    expect(report.totals.total).toBe(report.totals.flags + report.totals.super);
+
+    const group = (type: string) => report.groups.find((g) => g.type === type);
+    // QH-1004's duplicate reaches the year table, which it could not before:
+    // `buildEmployeeFlags` never passed the series to the detector, so
+    // `checkDuplicatePayment` returned on `sample.length < 2` for every pair
+    // and the Employee File — the one view holding the whole year — was the
+    // only one that could not see a month's salary paid twice.
+    expect(group("possible_duplicate_payment")?.amount).toBeCloseTo(13173.33, 2);
+    expect(group("possible_duplicate_payment")?.worst[0]?.externalId).toBe("QH-1004");
+    expect(report.totals.flags).toBeCloseTo(13173.33, 2);
+
+    // The uncertain super is a row in the table with its figure, marked out of
+    // the total — not folded in and not dropped.
+    expect(group("super_guarantee_uncertain")?.inTotal).toBe(false);
+    expect(group("super_guarantee_uncertain")?.amount).toBeCloseTo(728.15, 2);
+    expect(group("super_guarantee_shortfall")?.inTotal).toBe(true);
+
+    /**
+     * The base movements are listed **with** their figures and none of it is in
+     * the total: a group is wholly in or wholly out, because
+     * `FlagExposure.counted` is a property of the rule. Printing a dash there
+     * would hide a number the reader wants; adding it would double-count
+     * QH-1004's duplicate (February's rise is already priced, and March's fall
+     * is the same money) and would still miss QH-1020's 6,712.08, which is
+     * neither of its two steps.
+     */
+    const movements = group("base_rate_change");
+    expect(movements?.inTotal).toBe(false);
+    expect(movements?.unquantified).toBe(0);
+    expect(movements?.amount).toBeGreaterThan(0);
+    expect(movements?.worst.map((w) => w.externalId)).toContain("QH-1004");
+    // None of it reaches the headline, which is the duplicate plus the super.
+    expect(report.totals.total).toBeCloseTo(23757.64, 2);
+
+    // Every period of this year has a stored check, so the super figure is not
+    // a floor for that reason.
+    expect(report.uncheckedSuperPeriods).toBe(0);
+  });
+
+  it("adds up the US year above the review's floor, with every part traceable", () => {
+    const report = usReport;
+    const group = (type: string) => report.groups.find((g) => g.type === type);
+
+    // The acceptance: "at least 12,746.54".
+    expect(report.totals.total).toBeGreaterThanOrEqual(12746.54);
+    expect(report.totals.total).toBeCloseTo(17921.27, 2);
+
+    /**
+     * Each of the review's four parts, and why two read higher than the
+     * figures it quotes:
+     *
+     *   - **Paid after termination, 4,862.15 → 6,057.28.** The review's own
+     *     item 1 defines this exposure as "gross plus employer cost for the
+     *     periods after the date". PO-0218's two periods are 2,358.98 and
+     *     2,503.17 of gross — the quoted 4,862.15 exactly — and 1,195.13 of
+     *     employer cost on top.
+     *   - **Social Security above the base, 3,979.60 → 7,959.20.** The review
+     *     quotes the employee half. `UsStatutoryReport.totals.over` counts both
+     *     deliberately: the employee's was withheld from them and the
+     *     employer's was paid on top, and the employer reclaims both.
+     */
+    expect(group("paid_after_termination")?.amount).toBeCloseTo(6057.28, 2);
+    expect(group("paid_after_termination")?.worst[0]?.externalId).toBe("PO-0218");
+    expect(group("exempt_overtime")?.amount).toBeCloseTo(3313.44, 2);
+    expect(group("employer_match_stopped")?.amount).toBeCloseTo(591.35, 2);
+    expect(group("social_security_over_maximum")?.amount).toBeCloseTo(3979.6, 2);
+    expect(group("employer_social_security_over_maximum")?.amount).toBeCloseTo(3979.6, 2);
+    expect(report.totals.statutory).toBeCloseTo(7959.2, 2);
+
+    /**
+     * The statutory half is run **per period and `over` summed**, never
+     * `overYearToDate` off the last register: `runUsStatutoryCheck` iterates
+     * the rows it is given, so reading the final period alone would miss every
+     * employee who crossed a limit and then left. Six periods carry a share of
+     * PO-0101's excess and they add to the cumulative figure exactly once.
+     */
+    expect(group("social_security_over_maximum")?.flags).toBe(6);
+    expect(group("social_security_over_maximum")?.employees).toBe(1);
+
+    // 9–22 Aug 2026 is missing on purpose, and it is the fortnight PO-0101
+    // actually crosses the wage base in — so the figure is a floor and says so.
+    expect(report.incomplete).toBe(true);
+    expect(report.statutoryNote).toContain("not uploaded");
+    expect(report.slotsWithoutUpload).toBeGreaterThan(0);
+  });
+
+  it("says nothing about Australian super on the US year, and nothing about US limits on the Australian one", () => {
+    // Two gates, each the engine's own: `readSuperCompliance` stores
+    // `not_australian` for every US period, and `runUsStatutoryCheck` is not
+    // called at all for a company Clarivo does not read as American.
+    expect(usReport.totals.super).toBe(0);
+    expect(usReport.uncertain.super).toBe(0);
+
+    expect(auReport.totals.statutory).toBe(0);
+    expect(auReport.statutoryNote).toBeNull();
+  });
 });
