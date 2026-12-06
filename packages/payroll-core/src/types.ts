@@ -109,6 +109,8 @@ export interface ComparisonOutput {
 }
 
 /** A period-over-period money total and its movement. */
+import type { DriverBridge } from "./driver-bridge";
+
 export interface PeriodTotal {
   previous: number;
   current: number;
@@ -168,6 +170,19 @@ export interface AggregatedSummary {
    */
   increasesTotal: number;
   decreasesTotal: number;
+  /**
+   * **Why the cost moved** (review PR 9.1), on the total-employment-cost basis.
+   *
+   * Nothing in the product answered that question: there were no driver fields
+   * at all, and the "Variance by pay component" chart plotted every column on
+   * one money axis — so Australian February to March 2027 drew bars summing to
+   * 141,940.71 against a gross change of +99,755.21, because PAYG withholding,
+   * employer super and overtime **hours** were all in it.
+   *
+   * The lines sum to `totalEmploymentCost.absolute` exactly, by construction.
+   * See `driver-bridge.ts` for what lands in `other` and why.
+   */
+  drivers: DriverBridge;
   /**
    * Employees whose gross or net was absent, so the totals above exclude them.
    * A null figure must never read as zero — that is how a wrong total hides.
