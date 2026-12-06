@@ -89,7 +89,7 @@ export function EmployeeFileView({ externalId }: { externalId: string }) {
 
   const data = fileQuery.data;
   const file = data?.file;
-  const rows = useMemo(() => (file ? buildPeriodRows(file.slots, file.cadence) : []), [file]);
+  const rows = useMemo(() => (file ? buildPeriodRows(file.slots) : []), [file]);
 
   const notFound = fileQuery.error?.data?.code === "NOT_FOUND";
 

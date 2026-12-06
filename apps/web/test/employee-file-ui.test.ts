@@ -216,7 +216,7 @@ const FILE = buildEmployeeFile({
   slotsPerYear: 12,
 });
 
-const ROWS = buildPeriodRows(FILE.slots, "monthly");
+const ROWS = buildPeriodRows(FILE.slots);
 
 describe("the period rows, shared by the table and the chart (steps E5, E6)", () => {
   it("returns one row per expected slot, in calendar order", () => {

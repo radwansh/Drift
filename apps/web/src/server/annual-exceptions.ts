@@ -13,6 +13,11 @@ import {
 import { formatMoney } from "@/components/annual/annual-utils";
 import { parseRows } from "./parse-rows";
 import { readUsYearToDate } from "./us-statutory";
+import {
+  statutoryYearBasisOfSettings,
+  statutoryYearDateOf,
+  type StatutoryYearBasis,
+} from "./statutory-year";
 import { readSuperCompliance, countPeriodsWithoutCheck } from "./payday-super";
 import { companyJurisdiction } from "./company-jurisdiction";
 import { SnapshotRowSchema, toSnapshotRows } from "./employee-file/snapshots";
@@ -649,10 +654,26 @@ export async function readAnnualExceptions(
       else rowsByPeriod.set(row.payrollPeriodId, [row]);
     }
 
+    /**
+     * **Which date decides the tax year** (review PR 10 item 4).
+     *
+     * The period end unless the company has said pay date, which is what US
+     * wage bases and W-2s go by: the 2026 Social Security maximum applies to
+     * wages *paid* in 2026. It has to move the **grouping** as well as the
+     * seed query, or a December register paid in January would be summed into
+     * the earlier year here and the later year in SQL.
+     */
+    const basis: StatutoryYearBasis = statutoryYearBasisOfSettings(ctx.companySettings);
+    const taxYearOf = (period: { id: string; periodEnd: string }) =>
+      statutoryYearDateOf(basis, {
+        end: period.periodEnd,
+        payDate: scope.payDateByPeriodId[period.id] ?? null,
+      }).slice(0, 4);
+
     const ordered = [...scope.periods].sort((a, b) => a.periodEnd.localeCompare(b.periodEnd));
     const taxYears = new Map<string, typeof ordered>();
     for (const period of ordered) {
-      const year = period.periodEnd.slice(0, 4);
+      const year = taxYearOf(period);
       const list = taxYears.get(year);
       if (list) list.push(period);
       else taxYears.set(year, [period]);
@@ -665,8 +686,13 @@ export async function readAnnualExceptions(
       const seed = await readUsYearToDate(ctx.db, {
         companyId: ctx.companyId,
         currencyCode: scope.currency,
-        period: { start: first.periodStart, end: first.periodEnd },
+        period: {
+          start: first.periodStart,
+          end: first.periodEnd,
+          payDate: scope.payDateByPeriodId[first.id] ?? null,
+        },
         keys,
+        statutoryYearBasis: basis,
       });
       const ytd = new Map<string, UsYearToDate>(
         Object.entries(seed.priorYearToDate).map(([id, value]) => [id, { ...value }]),

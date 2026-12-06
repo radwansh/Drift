@@ -1,4 +1,5 @@
 import type { ExpectedSlot, PeriodType } from "./types";
+import { formatDateRange } from "../date-text";
 import { addDays, endOfMonth } from "./dates";
 import {
   DEFAULT_FISCAL_START_MONTH,
@@ -63,11 +64,26 @@ export function generateExpectedPeriods(
       const mm = m < 10 ? `0${m}` : String(m);
       const start = `${y}-${mm}-01`;
       const end = endOfMonth(y, m);
+      const month = MONTH_NAMES[m - 1];
       if (periodType === "monthly") {
-        slots.push({ label: `${MONTH_NAMES[m - 1]} ${y}`, start, end, index: slots.length + 1 });
+        // A month names itself. `code` drops the year, which a chart axis
+        // inside one year has no reason to repeat twelve times.
+        slots.push({ label: `${month} ${y}`, code: `${month}`, start, end, index: slots.length + 1 });
       } else {
-        slots.push({ label: `B1 ${MONTH_NAMES[m - 1]} ${y}`, start, end: `${y}-${mm}-15`, index: slots.length + 1 });
-        slots.push({ label: `B2 ${MONTH_NAMES[m - 1]} ${y}`, start: `${y}-${mm}-16`, end, index: slots.length + 1 });
+        slots.push({
+          label: `B1 ${month} ${y}`,
+          code: `B1 ${month}`,
+          start,
+          end: `${y}-${mm}-15`,
+          index: slots.length + 1,
+        });
+        slots.push({
+          label: `B2 ${month} ${y}`,
+          code: `B2 ${month}`,
+          start: `${y}-${mm}-16`,
+          end,
+          index: slots.length + 1,
+        });
       }
     }
     return slots;
@@ -93,7 +109,14 @@ export function generateExpectedPeriods(
     .map((start) => ({ start, end: addDays(start, step - 1) }))
     .filter((s) => withinFiscalYear(s.end, year, fiscalStartMonth))
     .sort((a, b) => a.start.localeCompare(b.start))
-    .map((s, i) => ({ label: `${prefix}${i + 1}`, start: s.start, end: s.end, index: i + 1 }));
+    .map((s, i) => ({
+      // Review PR 10 item 2: the dates are the label and `BW17` is the code.
+      label: formatDateRange(s.start, s.end),
+      code: `${prefix}${i + 1}`,
+      start: s.start,
+      end: s.end,
+      index: i + 1,
+    }));
 }
 
 /** Slot indexes that have at least one uploaded period, via the shared slot model. */

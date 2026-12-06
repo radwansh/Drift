@@ -1,15 +1,15 @@
 "use client";
 
 import { useMemo } from "react";
-import type { AnnualSummary } from "@saas/payroll-core";
-import { Panel } from "@/components/cv";
+import type { AnnualSummary, StatutoryYearBasis } from "@saas/payroll-core";
+import { Panel, Button } from "@/components/cv";
 import { Skeleton } from "@/components/ui/skeleton";
+import { trpc } from "@/lib/trpc";
 import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer } from "recharts";
 import {
   formatAxisMoney,
   formatMoney,
   formatPct,
-  shortPeriodLabel,
 } from "@/components/annual/annual-utils";
 import { ChartFrame } from "@/components/annual/chart-frame";
 import {
@@ -54,7 +54,7 @@ export function AnnualStatutory({ summary }: AnnualStatutoryProps) {
       .map((p) => {
         const share = gross > 0 ? p.gross / gross : 0;
         return {
-          label: shortPeriodLabel(p.label, summary.periodType),
+          label: p.code,
           fullLabel: p.label,
           incomeTax: incomeTaxTotal * share,
           employeeSS: employeeSSTotal * share,
@@ -191,7 +191,74 @@ export function AnnualStatutory({ summary }: AnnualStatutoryProps) {
             </p>
           </div>
         </div>
+
+        <StatutoryYearBasisControl current={summary.statutoryYearBasis} />
       </div>
     </Panel>
+  );
+}
+
+/**
+ * **Which date decides the tax year** (review PR 10 item 4).
+ *
+ * It sits on this panel because this is where statutory money is the subject,
+ * and because what the setting moves is a *limit*, not a total: which year's
+ * Social Security maximum, W-2 and 402(g) ceiling a register's wages count
+ * against. `period_end` is every company's behaviour today and stays the
+ * default; `pay_date` is what US wage bases go by — the 2026 maximum applies
+ * to wages *paid* in 2026 — and it is `COALESCE(pay_date, period_end)` in SQL,
+ * so a company that switches before mapping a pay-date column sees no change
+ * rather than an empty year.
+ *
+ * It does **not** move the year this dashboard covers, and the copy says so.
+ * That year is a slot calendar and `assignSlot` places a register by its own
+ * dates, so selecting by pay date without a calendar shifted to match loses the
+ * boundary register instead of moving it — `server/statutory-year.ts` carries
+ * the probe. A reader who wants to see where money moved has the monthly view's
+ * cash basis for that.
+ *
+ * Hidden from a viewer rather than shown and refused:
+ * `annual.setStatutoryYearBasis` is an `editorProcedure` and would answer
+ * correctly, but a control that always errors is a worse answer than no
+ * control. `canEdit` comes off `settings.getCompany`, which derives it from
+ * `EDITOR_ROLES` through `canEditSettings` — the same constant
+ * `editorProcedure` reads, so the two cannot disagree about who an editor is.
+ */
+function StatutoryYearBasisControl({ current }: { current: StatutoryYearBasis }) {
+  const utils = trpc.useUtils();
+  const company = trpc.settings.getCompany.useQuery(undefined, { retry: 1 });
+  const save = trpc.annual.setStatutoryYearBasis.useMutation({
+    onSuccess: () => {
+      // The whole year, not this panel: the basis reaches every statutory
+      // finding in the exceptions table as well as the figure stated here.
+      void utils.annual.invalidate();
+      void utils.settings.getCompany.invalidate();
+    },
+  });
+
+  if (!company.data?.canEdit) return null;
+
+  const next: StatutoryYearBasis = current === "period_end" ? "pay_date" : "period_end";
+
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-3 border-t border-cv-line pt-3">
+      <p className="m-0 min-w-0 flex-1 text-xs leading-4 text-cv-ink-subtle">
+        {current === "pay_date"
+          ? "Statutory maximums are measured against the tax year each period's pay date falls in — what US wage bases and W-2s go by. Periods with no pay date mapped fall back to their end date. The year this page covers is still decided by period end."
+          : "Statutory maximums are measured against the tax year each period's end date falls in. US wage bases and W-2s go by the pay date instead, so a December register paid in January counts in the following tax year there."}
+      </p>
+      <Button
+        type="button"
+        size="sm"
+        variant="ghost"
+        loading={save.isPending}
+        disabled={save.isPending}
+        onClick={() => save.mutate({ basis: next })}
+      >
+        {current === "pay_date"
+          ? "Measure limits by the period end"
+          : "Measure limits by the pay date"}
+      </Button>
+    </div>
   );
 }

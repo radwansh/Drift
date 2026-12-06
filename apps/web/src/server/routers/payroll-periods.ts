@@ -33,6 +33,7 @@ import { explainsSchemaDrift } from "../schema-drift";
 import { CategoryEnum } from "../categories";
 import { companyJurisdiction } from "../company-jurisdiction";
 import { readUsYearToDate } from "../us-statutory";
+import { statutoryYearBasisOfSettings } from "../statutory-year";
 import { isComponentMapping, validateRows } from "../upload/validate";
 import { processUpload } from "../upload/processor";
 
@@ -294,6 +295,17 @@ export const payrollPeriodsRouter = router({
          */
         periodStart: z.string().date().nullish(),
         periodEnd: z.string().date().nullish(),
+        /**
+         * The pay date the admin is about to land, when they have entered or
+         * mapped one (review PR 10 item 4).
+         *
+         * Read only on the `pay_date` statutory basis, where it decides which
+         * tax year this register's wages are measured against. Absent, the
+         * basis falls back to the period end — which is what the check did for
+         * every company before, so omitting it cannot make the check wrong,
+         * only less precise at a year boundary.
+         */
+        payDate: z.string().date().nullish(),
       }),
     )
     .mutation(async ({ ctx, input }) => {
@@ -334,8 +346,15 @@ export const payrollPeriodsRouter = router({
           ? await readUsYearToDate(ctx.db, {
               companyId: ctx.companyId,
               currencyCode: input.currencyCode,
-              period: { start: input.periodStart, end: input.periodEnd },
+              period: {
+                start: input.periodStart,
+                end: input.periodEnd,
+                payDate: input.payDate ?? null,
+              },
               keys: usKeys,
+              // Review PR 10 item 4: which tax year the limits are measured
+              // against. The period end unless this company has said pay date.
+              statutoryYearBasis: statutoryYearBasisOfSettings(ctx.companySettings),
             })
           : null;
 

@@ -19,7 +19,6 @@ import {
   formatAxisMoney,
   formatMoney,
   formatCompact,
-  shortPeriodLabel,
 } from "@/components/annual/annual-utils";
 import { ChartFrame } from "@/components/annual/chart-frame";
 import {
@@ -195,7 +194,7 @@ export function AnnualPeriodsChart({ summary }: AnnualPeriodsChartProps) {
       const value = p[metric];
       running += value;
       return {
-        label: shortPeriodLabel(p.label, summary.periodType),
+        label: p.code,
         fullLabel: p.label,
         value: cumulative ? running : value,
         kind: p.kind,
