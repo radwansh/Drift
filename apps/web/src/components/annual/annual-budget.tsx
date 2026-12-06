@@ -22,6 +22,7 @@ import {
   SelectItem,
 } from "@/components/ui/select";
 import { formatMoney, formatPct, formatSignedPct } from "@/components/annual/annual-utils";
+import { Waterfall, type WaterfallRow } from "@/components/annual/waterfall";
 
 type Basis = "gross" | "employer_cost" | "net";
 type PhasingMode = "pay_periods" | "prior_year" | "custom";
@@ -451,6 +452,8 @@ export function AnnualBudgetCard({ summary }: { summary: AnnualSummary }) {
           </Metric>
         </div>
 
+        <BudgetWaterfall budget={budget} currency={currency} year={summary.year} />
+
         <Metric label="Budget used vs year elapsed">
           <div className="mt-3 flex max-w-md flex-col gap-2">
             <div className="flex items-center gap-2">
@@ -471,5 +474,77 @@ export function AnnualBudgetCard({ summary }: { summary: AnnualSummary }) {
         </Metric>
       </div>
     </Panel>
+  );
+}
+
+/**
+ * **Budget to forecast, as a waterfall** (review PR 9.1).
+ *
+ * The review asks for the driver bridge here as well, and it cannot be drawn:
+ * a budget in this product is **one amount** plus a monthly phasing
+ * (`BudgetView`), with no categories and no headcount, so there is nothing to
+ * state per head and no category to compare against. A "driver bridge" from a
+ * single number would have exactly one line, called "everything".
+ *
+ * What the data does support is the split the card already implies and never
+ * draws: the variance that has happened, and the variance still forecast. The
+ * two add to the full-year variance exactly, and budget plus that variance is
+ * the forecast — so this reconciles by construction, the same property the
+ * driver bridge has.
+ *
+ * Over budget is rust and under is cobalt, which is `Waterfall`'s own rule
+ * rather than a judgement made here: on a payroll bill, up is the direction to
+ * look at.
+ */
+function BudgetWaterfall({
+  budget,
+  currency,
+  year,
+}: {
+  budget: NonNullable<AnnualSummary["budget"]>;
+  currency: string;
+  year: number;
+}) {
+  const restOfYear = budget.varianceFullYear - budget.varianceToDate;
+  const forecast = budget.amount + budget.varianceFullYear;
+
+  const rows: WaterfallRow[] = [
+    { label: "Budget", kind: "total", base: 0, span: budget.amount, value: budget.amount },
+  ];
+
+  let running = budget.amount;
+  for (const [label, amount] of [
+    ["Paid so far vs budget", budget.varianceToDate],
+    ["Rest of year vs budget", restOfYear],
+  ] as const) {
+    // A step of nothing is not drawn: a zero-height bar with a label is noise.
+    if (Math.abs(amount) < 0.005) continue;
+    if (amount >= 0) {
+      rows.push({ label, kind: "increase", base: running, span: amount, value: amount });
+      running += amount;
+    } else {
+      running += amount;
+      rows.push({ label, kind: "decrease", base: running, span: -amount, value: amount });
+    }
+  }
+
+  rows.push({ label: `${year} forecast`, kind: "total", base: 0, span: forecast, value: forecast });
+
+  return (
+    <Metric label="Budget to forecast">
+      <div className="mt-3">
+        <Waterfall
+          rows={rows}
+          currency={currency}
+          label={`Budget ${formatMoney(budget.amount, currency)} to ${year} forecast ${formatMoney(
+            forecast,
+            currency,
+          )}: paid so far against budget to date ${formatMoney(
+            budget.varianceToDate,
+            currency,
+          )}, rest of year against budget ${formatMoney(restOfYear, currency)}.`}
+        />
+      </div>
+    </Metric>
   );
 }
