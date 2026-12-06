@@ -693,20 +693,34 @@ describe("no stub remains", () => {
     expect(fs.existsSync(path.join(WEB_ROOT, "src/hooks/use-export.ts"))).toBe(false);
   });
 
+  /**
+   * The other two stubs went the same way, once the upload work had an answer
+   * to go with them.
+   *
+   * `use-upload.ts` was a second stub of exactly the shape this PR took out of
+   * the export: five awaited sleeps to animate a progress bar, then
+   * `{ periodId: crypto.randomUUID(), employeeCount: 16 }` for an upload it had
+   * never performed — a fabricated success carrying a plausible id. `use-ai.ts`
+   * called `@saas/ai` from a `"use client"` module, which wants the Anthropic
+   * key in the browser.
+   *
+   * Nothing imported either. The real paths are
+   * `components/payroll-periods/upload-modal.tsx` with the `checkData` and
+   * `ingest` mutations, and the `ai.*` router.
+   */
+  it("has removed the upload and AI stubs", () => {
+    expect(fs.existsSync(path.join(WEB_ROOT, "src/hooks/use-upload.ts"))).toBe(false);
+    expect(fs.existsSync(path.join(WEB_ROOT, "src/hooks/use-ai.ts"))).toBe(false);
+  });
+
   it("leaves no console.log and no new sleep under src/hooks", () => {
     /**
-     * `use-debounce.ts` is a real `setTimeout` — it **is** the debounce.
-     *
-     * `use-upload.ts` is a second stub of exactly the shape this PR removed
-     * from the export: it awaits five sleeps to animate a progress bar and then
-     * reports `{ periodId: crypto.randomUUID(), employeeCount: 16 }` for an
-     * upload it never performed. **Nothing imports it** — the real upload is
-     * `components/payroll-periods/upload-modal.tsx`, which only mentions
-     * `useUpload` in a comment. It belongs to the upload work rather than to
-     * this export, so it is named here rather than deleted in passing: a third
-     * entry on this list fails the test.
+     * `use-debounce.ts` is a real `setTimeout` — it **is** the debounce, and it
+     * is the only hook left that may hold one. `use-upload.ts` was the second
+     * entry here and is now deleted, so a new sleep under `src/hooks` fails
+     * this test rather than joining a list.
      */
-    const sleepers = new Set(["use-debounce.ts", "use-upload.ts"]);
+    const sleepers = new Set(["use-debounce.ts"]);
     const hooks = fs.readdirSync(path.join(WEB_ROOT, "src/hooks"));
 
     for (const file of hooks) {
