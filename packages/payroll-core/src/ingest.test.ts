@@ -241,6 +241,56 @@ describe("suggestColumnRole", () => {
     });
   });
 
+  /**
+   * Review PR 5.6. A money word beats the broad dimension rules, so a pay item
+   * that happens to carry a place word stays money — the register reconciles
+   * and the classifier gets the column. The bare dimension headers are
+   * unaffected, which is the half that had to keep working.
+   */
+  it("does not let a place word claim a pay item", () => {
+    for (const header of [
+      "Site Allowance",
+      "Site Allowances",
+      "SITE ALLOWANCE",
+      "Location Allowance",
+      "Branch Bonus",
+      "Position Allowance",
+      "Grade Pay",
+      "Site Hours",
+      "Site Rate",
+      "Branch Deduction",
+    ]) {
+      expect(suggestColumnRole(header), header).toBeNull();
+      expect(suggestColumnRole(header, { australian: true }), header).toBeNull();
+    }
+  });
+
+  it("still reads a place column as the Location dimension", () => {
+    for (const header of ["Site", "Work Site", "Site Name", "Site Code", "site"]) {
+      expect(suggestColumnRole(header), header).toEqual({
+        kind: "dimension",
+        name: "Location",
+      });
+      expect(suggestColumnRole(header, { australian: true }), header).toEqual({
+        kind: "dimension",
+        name: "Location",
+      });
+    }
+  });
+
+  /**
+   * The two-word US text rules are **not** vetoed, and must not be: both
+   * carry `pay`, and both are the categorical text of
+   * `docs/US_PAYROLL_SPEC.md` section 5 rather than money.
+   */
+  it("keeps Pay Type and Pay Frequency as dimensions", () => {
+    expect(suggestColumnRole("Pay Type")).toEqual({ kind: "dimension", name: "Pay Type" });
+    expect(suggestColumnRole("Pay Frequency")).toEqual({
+      kind: "dimension",
+      name: "Pay Frequency",
+    });
+  });
+
   it("leaves pay columns alone", () => {
     for (const header of [
       "Basic Salary",

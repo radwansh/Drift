@@ -54,10 +54,13 @@ export const columnMappingsRouter = router({
         isDepartment: m.isDepartment,
         isGrossSalary: m.isGrossSalary,
         isNetSalary: m.isNetSalary,
-        // A column is one thing: the DB CHECK rejects both being set, so the
-        // snapshot field wins here rather than letting the insert fail.
-        snapshotField: m.snapshotField ?? null,
-        dimensionName: m.snapshotField ? null : (m.dimensionName ?? null),
+        // A column is one thing: the DB CHECKs reject two of the three being
+        // set, so the roles are resolved in order here rather than letting the
+        // insert fail. The period field is the narrowest claim of the three —
+        // review PR 5.8's pay date — so it wins when it is set.
+        periodField: m.periodField ?? null,
+        snapshotField: m.periodField ? null : (m.snapshotField ?? null),
+        dimensionName: m.periodField || m.snapshotField ? null : (m.dimensionName ?? null),
         isAiSuggested: m.isAiSuggested,
       }));
 

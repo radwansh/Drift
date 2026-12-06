@@ -7,6 +7,19 @@ export const payrollPeriods = pgTable("payroll_periods", {
   periodType: varchar("period_type", { length: 20 }).notNull(),
   periodStart: date("period_start").notNull(),
   periodEnd: date("period_end").notNull(),
+  /**
+   * Review PR 5.8, migration 0015: the **QE day** — the day the employees
+   * were paid. `docs/AU_PAYROLL_SPEC.md` section 4.2 starts the Payday Super
+   * clock on it, and it is neither `periodEnd` nor the run's processing date.
+   *
+   * Nullable and deliberately never defaulted to the period end: the whole
+   * point of the column is that the two differ, and a default would put a
+   * confident wrong date on every period. Null reads as "not known", which
+   * is what every period uploaded before 0015 genuinely is.
+   *
+   * Also what the US year boundary and the cash view read.
+   */
+  payDate: date("pay_date"),
   source: varchar("source", { length: 20 }).notNull().default("upload"),
   sourceFilename: varchar("source_filename", { length: 500 }),
   currencyCode: varchar("currency_code", { length: 3 }).notNull().default("USD"),

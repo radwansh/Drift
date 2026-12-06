@@ -3,8 +3,12 @@ import { DEFAULT_FISCAL_START_MONTH, isValidFiscalStartMonth } from "../annual/f
 /**
  * Deciding that a company is Australian (`docs/AU_PAYROLL_SPEC.md` section 1).
  *
- * **There is no reliable answer.** `companies` has no `country` column, so the
- * proxy is the currency, and the proxy is wrong in two directions:
+ * **The country is the answer when there is one.** Onboarding step 1 stores it
+ * in `companies.settings.country` and `companyJurisdiction` in
+ * `apps/web/src/server/company-jurisdiction.ts` is what reads it for the server
+ * gates; `settings.getCompany` lifts the same key for the client ones. Where
+ * nothing stored it the proxy is the currency, and the proxy is wrong in two
+ * directions:
  *
  *   1. a New Zealand, Fijian or Papua New Guinean company that reports in AUD
  *      is treated as Australian;
@@ -26,11 +30,11 @@ import { DEFAULT_FISCAL_START_MONTH, isValidFiscalStartMonth } from "../annual/f
  *     an AU-super column on the register. See `payday-super.ts`.
  *
  * The predicate is deliberately the only place the proxy is written down, so
- * the real fix — a `country` column, ISO 3166-1 alpha-2, backfilled `'AU'`
- * where `currency_code = 'AUD'` — is a backfill and the change below rather
- * than a hunt through the engine. `country` is already read first and already
- * wins, and `null` means "unknown" and closes the gate, the same rule
- * `visibleNavItems` uses for an unknown plan.
+ * a company that has answered the question needs no change here: `country` is
+ * read first and wins in both directions, and `null` means "unknown" and falls
+ * back to the proxy rather than guessing. Review PR 5.1 is what connected the
+ * stored answer to this function — the predicate was always right and was
+ * always handed `{ currencyCode }` alone.
  */
 
 export const AU_CURRENCY_CODE = "AUD";
@@ -85,7 +89,7 @@ export function australianBasis(company: JurisdictionCompany | null | undefined)
   }
   const currency = code(company?.currencyCode);
   if (currency === AU_CURRENCY_CODE) {
-    return "Based on this company reporting in AUD. Clarivo has no country setting yet, so the currency is what it goes on.";
+    return "Based on this company reporting in AUD. Set the country in Settings to make this certain.";
   }
   return currency.length > 0
     ? `Based on this company reporting in ${currency} rather than AUD.`

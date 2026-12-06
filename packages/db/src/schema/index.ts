@@ -15,3 +15,4 @@ export { annualInsightCaches } from "./annualInsightCaches";
 export { annualAuditLog } from "./annualAuditLog";
 export { employeeFileAccessLog } from "./employeeFileAccessLog";
 export { periodComponentTotals } from "./periodComponentTotals";
+export { paydaySuperChecks, paydaySuperResults } from "./paydaySuper";

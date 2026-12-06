@@ -1,5 +1,6 @@
 import { classifyComponentWithReason } from "./annual/classify";
 import { normaliseEmployeeName } from "./employee/presence";
+import { detectPaidAfterTermination } from "./termination-pay";
 import type { ComparisonLifeEvent, EmployeeRecord, MatchedPair } from "./types";
 
 /**
@@ -70,9 +71,13 @@ export interface LifeEventResult {
   /** Termination-pay components in the current register, for the info note. */
   terminationKeys: { key: string; value: number }[];
   /**
-   * Paid after the termination date had already passed. A **critical** fact
-   * that survives every downgrade below: it is either an overpayment to recover
-   * or a termination date entered wrongly, and both need someone to look.
+   * Paid after the termination date had already passed: either an overpayment
+   * to recover or a termination date entered wrongly, and both need somebody to
+   * look. It survives every downgrade below.
+   *
+   * The severity and the sentence are **not** here — review PR 5.2 splits them
+   * by whether the payment includes time worked, in
+   * `detectPaidAfterTermination`, which is also what decides this boolean.
    */
   paidAfterTermination: boolean;
 }
@@ -111,12 +116,14 @@ export function detectLifeEvent(
   const joinedInPeriod = within(hireDate, currentPeriod);
   const leftInPeriod = within(terminationDate, currentPeriod);
 
+  // One rule, three readers: `termination-pay.ts` owns the window test, and
+  // the comparison, the upload check and the Employee File all ask it (review
+  // PR 5.2). This stays a boolean because `LifeEventResult` is read by callers
+  // that want the fact and not the sentence.
   const paidAfterTermination =
     current !== null &&
-    current.grossSalary !== 0 &&
-    terminationDate !== null &&
     currentPeriod !== undefined &&
-    terminationDate < currentPeriod.start;
+    detectPaidAfterTermination(current, currentPeriod) !== null;
 
   // Both rows present, both facts changed: two people under one id.
   const idReused =

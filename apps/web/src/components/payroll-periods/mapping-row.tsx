@@ -12,11 +12,14 @@ import {
 } from "@/components/ui/select";
 import {
   SNAPSHOT_FIELDS,
+  PERIOD_FIELDS,
+  isPeriodField,
   ambiguityFor,
   CATEGORY_CHOICE_GROUPS,
   CATEGORY_LABELS,
   type Category,
   type OpenQuestion,
+  type PeriodField,
   type SnapshotField,
 } from "@saas/payroll-core";
 import { cn, formatComponentName } from "@/lib/utils";
@@ -57,10 +60,20 @@ const SNAPSHOT_FIELD_LABELS: Record<SnapshotField, string> = {
   fte: "FTE",
 };
 
+/**
+ * Review PR 5.8: the pay date is a fact about the **period**, so it is a role
+ * of its own rather than a fourth snapshot field — those are the column names
+ * on `employee_snapshots`, and this one writes `payroll_periods.pay_date`.
+ */
+const PERIOD_FIELD_LABELS: Record<PeriodField, string> = {
+  pay_date: "Pay date (period)",
+};
+
 const RECORD_AS_LABELS: Record<string, string> = {
   [RECORD_AS_COMPONENT]: "Pay component",
   [RECORD_AS_DIMENSION]: "Reporting dimension",
   ...SNAPSHOT_FIELD_LABELS,
+  ...PERIOD_FIELD_LABELS,
 };
 
 /**
@@ -109,6 +122,8 @@ interface MappingRowProps {
   isNetSalary: boolean;
   snapshotField?: SnapshotField | null;
   dimensionName?: string | null;
+  /** Review PR 5.8: the column holds the period's pay date. */
+  periodField?: PeriodField | null;
   /** Step 11b: the category the admin chose for a column nobody can place. */
   resolvedCategory?: Category | null;
   /** Already decided for this company, so the question is not asked again. */
@@ -136,6 +151,7 @@ interface MappingRowProps {
     isNetSalary: boolean;
     snapshotField: SnapshotField | null;
     dimensionName: string | null;
+    periodField: PeriodField | null;
     resolvedCategory: Category | null;
   }) => void;
 }
@@ -152,6 +168,7 @@ export function MappingRow({
   isNetSalary,
   snapshotField = null,
   dimensionName = null,
+  periodField = null,
   resolvedCategory = null,
   alreadyAnswered = false,
   question,
@@ -162,8 +179,10 @@ export function MappingRow({
 
   // Step 9: a column recorded as a date, an FTE or a dimension needs no pay
   // component, so the "pick a mapping" prompt does not apply to it. Everything
-  // else below is the rule that was already here.
-  const hasRecordRole = snapshotField !== null || dimensionName !== null;
+  // else below is the rule that was already here. Review PR 5.8 adds the pay
+  // date to the same set, for the same reason: it is not money.
+  const hasRecordRole =
+    snapshotField !== null || dimensionName !== null || periodField !== null;
 
   const isIdentifier =
     isEmployeeId || isEmployeeName || isDepartment || isGrossSalary || isNetSalary;
@@ -208,6 +227,7 @@ export function MappingRow({
       isNetSalary: boolean;
       snapshotField: SnapshotField | null;
       dimensionName: string | null;
+      periodField: PeriodField | null;
       resolvedCategory: Category | null;
     }>,
   ) => {
@@ -221,13 +241,16 @@ export function MappingRow({
       isNetSalary,
       snapshotField,
       dimensionName,
+      periodField,
       resolvedCategory,
       ...partial,
     });
   };
 
   const recordAs =
-    snapshotField ?? (dimensionName !== null ? RECORD_AS_DIMENSION : RECORD_AS_COMPONENT);
+    periodField ??
+    snapshotField ??
+    (dimensionName !== null ? RECORD_AS_DIMENSION : RECORD_AS_COMPONENT);
 
   /**
    * A column is one thing. Taking a record role clears the identifier flags and
@@ -238,8 +261,12 @@ export function MappingRow({
   const setRecordRole = (partial: {
     snapshotField: SnapshotField | null;
     dimensionName: string | null;
+    periodField: PeriodField | null;
   }) => {
-    const clearing = partial.snapshotField === null && partial.dimensionName === null;
+    const clearing =
+      partial.snapshotField === null &&
+      partial.dimensionName === null &&
+      partial.periodField === null;
     update(
       clearing
         ? partial
@@ -454,11 +481,24 @@ export function MappingRow({
             if (val === RECORD_AS_DIMENSION) {
               // Seed the name from the column header: it is right most of the
               // time, and an empty box reads as a required field.
-              setRecordRole({ snapshotField: null, dimensionName: dimensionName ?? sourceColumn });
+              setRecordRole({
+                snapshotField: null,
+                dimensionName: dimensionName ?? sourceColumn,
+                periodField: null,
+              });
             } else if (val === RECORD_AS_COMPONENT) {
-              setRecordRole({ snapshotField: null, dimensionName: null });
+              setRecordRole({ snapshotField: null, dimensionName: null, periodField: null });
+            } else if (isPeriodField(val)) {
+              // Review PR 5.8. Checked rather than cast, because the three role
+              // sets share one select and a cast would send `pay_date` as a
+              // snapshot field — which the CHECK in migration 0010 refuses.
+              setRecordRole({ snapshotField: null, dimensionName: null, periodField: val });
             } else {
-              setRecordRole({ snapshotField: val as SnapshotField, dimensionName: null });
+              setRecordRole({
+                snapshotField: val as SnapshotField,
+                dimensionName: null,
+                periodField: null,
+              });
             }
           }}
         >
@@ -476,6 +516,11 @@ export function MappingRow({
             {SNAPSHOT_FIELDS.map((field) => (
               <SelectItem key={field} value={field}>
                 {SNAPSHOT_FIELD_LABELS[field]}
+              </SelectItem>
+            ))}
+            {PERIOD_FIELDS.map((field) => (
+              <SelectItem key={field} value={field}>
+                {PERIOD_FIELD_LABELS[field]}
               </SelectItem>
             ))}
             <SelectItem value={RECORD_AS_DIMENSION}>Reporting dimension</SelectItem>
@@ -499,6 +544,13 @@ export function MappingRow({
             {snapshotField === "fte"
               ? "A fraction of a full post: 0.5 or 50%."
               : "Dates are read per column; an ambiguous column is reported, not guessed."}
+          </span>
+        )}
+
+        {periodField !== null && (
+          <span className="text-[13px] leading-[18px] text-cv-ink-subtle">
+            The day employees were paid, which starts the superannuation clock. One date
+            for the period; where the rows disagree, the earliest is used and said so.
           </span>
         )}
 

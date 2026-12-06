@@ -1,3 +1,4 @@
+import { formatDayMonthYear } from "@saas/payroll-core";
 import type { ListSort } from "./employee-list-url";
 
 /**
@@ -255,6 +256,22 @@ export function listStatus(row: EmployeeListRow): {
   if (row.currentlyEmployed === null) {
     return { kind: "unknown", label: "Not known for this range" };
   }
+  /**
+   * **The date when the register carries one, the slot when it does not**
+   * (review PR 5.2).
+   *
+   * `Left Jul 2026` is the slot somebody was last *paid* in, which for a
+   * leaver who was overpaid is the period after the one that matters — and
+   * the file page and this column disagreed about the same person, because
+   * the page had the date and the list did not. The last paid slot has its
+   * own column; this one answers "when did they leave".
+   */
+  const date =
+    row.terminationDate === null
+      ? null
+      : (formatDayMonthYear(row.terminationDate) ?? row.terminationDate);
+  if (date !== null) return { kind: "left", label: `Left ${date}` };
+
   // Always naming the slot the status came from, never implying it.
   return {
     kind: "left",

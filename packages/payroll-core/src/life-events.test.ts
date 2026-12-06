@@ -157,8 +157,15 @@ describe("a life event never hides a critical flag", () => {
     expect(flags.find((f) => f.type === "negative_net")?.severity).toBe("critical");
   });
 
-  /** Paid in a period that begins after the termination date. */
-  it("raises paid-after-termination as critical", () => {
+  /**
+   * Paid in a period that begins after the termination date.
+   *
+   * Review PR 5.2: the sentence carries the amount, the window and the date
+   * as a reader writes them, and `Ordinary Hours` is **money** on this
+   * register — so it is named as worked time rather than counted as 6,000
+   * hours.
+   */
+  it("raises paid-after-termination as critical, with the figures in it", () => {
     const { results } = runComparison(
       [rec({ terminationDate: "2027-01-20" })],
       [rec({ terminationDate: "2027-01-20" })],
@@ -168,7 +175,55 @@ describe("a life event never hides a critical flag", () => {
     const flags = results[0]?.anomalyFlags ?? [];
     const flag = flags.find((f) => f.type === "paid_after_termination");
     expect(flag?.severity).toBe("critical");
-    expect(flag?.description).toContain("2027-01-20");
+    expect(flag?.description).toBe(
+      "Paid 6,000.00 (Ordinary Hours) for 1\u201331 Mar 2027, after the termination date of " +
+        "20 Jan 2027.",
+    );
+  });
+
+  /**
+   * The other half of the split: a later run carrying only a payout is a
+   * warning, and the sentence says why rather than leaving the reader to
+   * guess whether somebody was overpaid.
+   */
+  it("raises a warning when the period carries only a payout", () => {
+    const { results } = runComparison(
+      [
+        rec({
+          terminationDate: "2027-01-20",
+          components: { "Unused Annual Leave on Termination": 4454.64 },
+          grossSalary: 4454.64,
+          netSalary: 3100,
+        }),
+      ],
+      [rec({ terminationDate: "2027-01-20" })],
+      { currentPeriod: MAR, previousPeriod: FEB },
+    );
+
+    const flags = results[0]?.anomalyFlags ?? [];
+    const flag = flags.find((f) => f.type === "paid_after_termination");
+    expect(flag?.severity).toBe("warning");
+    expect(flag?.description).toContain("4,454.64");
+    expect(flag?.description).toContain("a later run can legitimately carry");
+    expect(flag?.description).toContain("Unused Annual Leave on Termination");
+  });
+
+  /** The amount is printed by the formatter the caller injects, not here. */
+  it("prints the amount through the formatter it was given", () => {
+    const { results } = runComparison(
+      [rec({ terminationDate: "2027-01-20" })],
+      [rec({ terminationDate: "2027-01-20" })],
+      {
+        currentPeriod: MAR,
+        previousPeriod: FEB,
+        formatMoney: (amount) => `AUD ${amount.toFixed(2)}`,
+      },
+    );
+
+    const flags = results[0]?.anomalyFlags ?? [];
+    expect(flags.find((f) => f.type === "paid_after_termination")?.description).toContain(
+      "Paid AUD 6000.00",
+    );
   });
 
   it("does not raise it for a termination inside the period", () => {

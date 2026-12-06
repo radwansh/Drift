@@ -22,6 +22,7 @@ import {
 import type { Category, ComparisonOutput, EmployeeRecord } from "@saas/payroll-core";
 import { memberProcedure, payDetailProcedure, router, PAY_DETAIL_ROLES } from "../trpc";
 import { CategoryEnum } from "../categories";
+import { formatMoney } from "@/components/annual/annual-utils";
 import { parseRows } from "../parse-rows";
 import { formatPeriodLabel } from "@/lib/date";
 import {
@@ -213,6 +214,12 @@ export const comparisonsRouter = router({
           // than "departed" in the month after.
           hireDate: s.hireDate,
           terminationDate: s.terminationDate,
+          // Review PR 5.5: the register's categorical columns, for the one
+          // rule that reads a fact about the person rather than the money.
+          dimensions: (s.dimensions ?? {}) as Record<string, string>,
+          // Review PR 5.7: a base-pay movement an FTE change explains is the
+          // payroll working, and the message says so.
+          fte: s.fte === null ? null : Number(s.fte),
         }));
 
       const [run] = await ctx.db
@@ -233,6 +240,12 @@ export const comparisonsRouter = router({
          * a year — and that is the quiet direction by design.
          */
         const variablePayHistory: Record<string, number[]> = {};
+        /**
+         * Review PR 5.7: the same shape, for the duplicate-payment median.
+         * Built in the one pass below.
+         */
+        const basePayHistory: Record<string, number[]> = {};
+
         if (priorPeriods.length > 0) {
           const priorRows = await ctx.db
             .select({
@@ -251,26 +264,52 @@ export const comparisonsRouter = router({
           /** Period order, so 'newest first' means what it says. */
           const rank = new Map(priorPeriods.map((r, i) => [r.id, i]));
           const perPeriod = new Map<string, Map<number, number>>();
+          /**
+           * Review PR 5.7: base pay per prior period, from the **same** pass.
+           * The rows are already here for the variable-pay history, so the
+           * duplicate-payment rule's sample costs no extra request.
+           */
+          const basePerPeriod = new Map<string, Map<number, number>>();
 
           for (const row of priorRows) {
             const components = (row.components ?? {}) as Record<string, unknown>;
             let variable = 0;
+            let base = 0;
             for (const [key, value] of Object.entries(components)) {
               const amount = Number(value);
               if (!Number.isFinite(amount)) continue;
-              if (categoryOf(key) === "bonus_commission") variable += amount;
+              const category = categoryOf(key);
+              if (category === "bonus_commission") variable += amount;
+              if (category === "base_salary") base += amount;
             }
-            if (variable === 0) continue;
 
             const slot = rank.get(row.payrollPeriodId);
             if (slot === undefined) continue;
-            const byPeriod = perPeriod.get(row.employeeExternalId) ?? new Map<number, number>();
-            byPeriod.set(slot, (byPeriod.get(slot) ?? 0) + variable);
-            perPeriod.set(row.employeeExternalId, byPeriod);
+
+            if (variable !== 0) {
+              const byPeriod = perPeriod.get(row.employeeExternalId) ?? new Map<number, number>();
+              byPeriod.set(slot, (byPeriod.get(slot) ?? 0) + variable);
+              perPeriod.set(row.employeeExternalId, byPeriod);
+            }
+
+            // A period with no base pay is not a sample: it is an unpaid month,
+            // and a zero in the median would halve it.
+            if (base > 0) {
+              const byPeriod =
+                basePerPeriod.get(row.employeeExternalId) ?? new Map<number, number>();
+              byPeriod.set(slot, (byPeriod.get(slot) ?? 0) + base);
+              basePerPeriod.set(row.employeeExternalId, byPeriod);
+            }
           }
 
           for (const [externalId, byPeriod] of perPeriod) {
             variablePayHistory[externalId] = [...byPeriod.entries()]
+              .sort((a, b) => a[0] - b[0])
+              .map(([, total]) => total);
+          }
+
+          for (const [externalId, byPeriod] of basePerPeriod) {
+            basePayHistory[externalId] = [...byPeriod.entries()]
               .sort((a, b) => a[0] - b[0])
               .map(([, total]) => total);
           }
@@ -299,6 +338,10 @@ export const comparisonsRouter = router({
             // aggregator, so base pay is what this company says it is.
             categoryOf,
             variablePayHistory,
+            basePayHistory,
+            // Review PR 5.2: a flag's amounts print the way every card
+            // prints them — `USD 2,358.98`, never `2358.98`.
+            formatMoney: (amount) => formatMoney(amount, currency),
           },
         );
 

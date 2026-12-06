@@ -1,13 +1,19 @@
 import {
   reconcileRegister,
   runPaydaySuperCheck,
+  runUsStatutoryCheck,
   checkControlTotals,
   describeBreach,
   openQuestionsFor,
   unplacedQuestionsFor,
   readColumnValues,
+  readDateColumn,
+  detectPaidAfterTermination,
+  detectExemptOvertime,
+  classifyComponent,
   minorUnits,
   isSnapshotField,
+  isPeriodField,
   CATEGORY_LABELS,
   type Category,
   type ColumnValueReading,
@@ -15,10 +21,15 @@ import {
   type OpenQuestion,
   type PaydaySuperReport,
   type ReconcileRow,
+  type TerminationPayFinding,
+  type ExemptOvertimeFinding,
   type ReconciliationReport,
   type ControlTotals,
   type ControlTotalCheck,
+  type UsStatutoryReport,
+  type UsYearToDate,
 } from "@saas/payroll-core";
+import { formatMoney } from "@/components/annual/annual-utils";
 
 interface Mapping {
   sourceColumn: string;
@@ -31,6 +42,8 @@ interface Mapping {
   /** Step 9: a column recorded as a date, an FTE or a dimension is not money. */
   snapshotField?: string | null;
   dimensionName?: string | null;
+  /** Review PR 5.8: a column holding the period's pay date is not money. */
+  periodField?: string | null;
 }
 
 interface ValidationError {
@@ -95,6 +108,62 @@ interface ValidationResult {
    * The headline and any wrong-jurisdiction notice go in `warnings`.
    */
   paydaySuper: PaydaySuperReport | null;
+  /**
+   * Rows paid in a period that **begins after** their termination date
+   * (review PR 5.2).
+   *
+   * **Never an error**, for the same reason the Payday Super report is not:
+   * it says what the register shows. US PO-0218 was paid for 80 hours in the
+   * fortnight after his termination date and for 72 in the one after that,
+   * and the admin should see that before the period lands rather than find it
+   * in a comparison a week later — but the file is still theirs to upload.
+   *
+   * Empty when no termination-date column is mapped, or when the caller sent
+   * no period: the rule needs both, and guessing either is how a final pay
+   * gets reported as an overpayment.
+   */
+  paidAfterTermination: PaidAfterTerminationRow[];
+  /**
+   * Rows marked FLSA Exempt that carry overtime (review PR 5.5).
+   *
+   * **Never an error**: 29 CFR 541.604(a) allows an exempt employee to be
+   * paid extra compensation above the guaranteed salary without losing the
+   * exemption. It is still worth a look, because it usually means the FLSA
+   * status or the pay item is wrong, and PO-0106's three October periods
+   * carried 1,104.48 each in a column nothing read.
+   *
+   * Empty when no FLSA column is mapped, which is every non-US register.
+   */
+  exemptOvertime: ExemptOvertimeRow[];
+  /**
+   * The US statutory checks (review PR 5.3): the Social Security wage base
+   * both sides, the 402(g) deferral limit and Additional Medicare.
+   *
+   * `null` when the caller did not supply the company and the period, exactly
+   * as `paydaySuper` is — and for the same reason: guessing a jurisdiction is
+   * the one thing the spec says not to do quietly.
+   *
+   * **Never an error.** Every figure in it says what the uploaded registers
+   * show, not that anybody under-withheld (US spec 8), so it cannot block an
+   * upload. A finding that PO-0101's Social Security is 3,979.60 past the 2026
+   * maximum is the employer's own figure, and refusing their file over it
+   * would be refusing it over a conclusion Clarivo is not entitled to draw.
+   */
+  usStatutory: UsStatutoryReport | null;
+}
+
+export interface ExemptOvertimeRow extends ExemptOvertimeFinding {
+  /** The register's own employee id, or `row N` when none is mapped. */
+  employeeId: string;
+  /** The spreadsheet row, counting the header, as every other warning does. */
+  row: number;
+}
+
+export interface PaidAfterTerminationRow extends TerminationPayFinding {
+  /** The register's own employee id, or `row N` when none is mapped. */
+  employeeId: string;
+  /** The spreadsheet row, counting the header, as every other warning does. */
+  row: number;
 }
 
 export interface ValidateOptions {
@@ -130,6 +199,36 @@ export interface ValidateOptions {
   paydaySuper?: {
     company: JurisdictionCompany;
     period: { start: string; end: string };
+  };
+  /**
+   * The period being uploaded, for every check that compares a date on a row
+   * with the window it was paid in (review PR 5.2).
+   *
+   * Separate from `paydaySuper.period`, which gates on jurisdiction as well:
+   * being paid after a termination date is not an Australian question, and a
+   * US register is where it was found. Absent, the check does not run.
+   */
+  period?: { start: string; end: string };
+  /**
+   * The company, the period and the year-to-date figures the US statutory
+   * checks need (review PR 5.3).
+   *
+   * Separate from `paydaySuper` rather than folded into one "jurisdiction"
+   * option, because the two need different things: the Payday Super check is a
+   * single-period question, and every US limit is annual, so this one carries
+   * what the periods already uploaded add up to. `server/us-statutory.ts`
+   * reads those in the one query the review asks for; the figures are passed in
+   * because `validateRows` is pure and sync and they live in Postgres.
+   *
+   * `priorYearToDate` absent means Clarivo holds no earlier period of the year,
+   * which is a fact about the data rather than a reason to skip the check —
+   * `uploadedPeriods` is what makes the resulting total an "at least".
+   */
+  usStatutory?: {
+    company: JurisdictionCompany;
+    period: { start: string; end: string };
+    priorYearToDate?: Readonly<Record<string, UsYearToDate>>;
+    uploadedPeriods?: readonly { start: string; end: string }[];
   };
 }
 
@@ -316,6 +415,101 @@ export function validateRows(
     : null;
 
   /**
+   * **Paid after the termination date** (review PR 5.2), before the period
+   * lands rather than after.
+   *
+   * The rule is `termination-pay.ts`'s, so this says exactly what the
+   * comparison and the Employee File say about the same row. The amount goes
+   * through the same `formatMoney` the screens use, so the admin reads
+   * "USD 2,358.98" here and on every other surface.
+   *
+   * It rides on `registerRows`, which needs a gross and a net column — the
+   * same pair the reconciliation needs, and the upload has nothing to check
+   * without them.
+   */
+  const paidAfterTermination: PaidAfterTerminationRow[] = [];
+  const terminationMapping = mappings.find((m) => m.snapshotField === "termination_date");
+  if (options.period && terminationMapping && registerRows) {
+    const dates = readDateColumn(
+      rows.map((row) => row[terminationMapping.sourceColumn]),
+    ).values;
+    const money = (amount: number) => formatMoney(amount, options.currencyCode ?? "USD");
+
+    for (const [index, register] of registerRows.entries()) {
+      const finding = detectPaidAfterTermination(
+        {
+          grossSalary: register.gross,
+          terminationDate: dates[index] ?? null,
+          components: register.components,
+        },
+        options.period,
+        { formatMoney: money },
+      );
+      if (finding === null) continue;
+
+      paidAfterTermination.push({
+        ...finding,
+        employeeId: register.employeeId,
+        row: index + 2,
+      });
+      warnings.push({
+        row: index + 2,
+        message: `${register.employeeId}: ${finding.description}`,
+        severity: "warning",
+      });
+    }
+  }
+
+  /**
+   * **Overtime on a row marked Exempt** (review PR 5.5), before the period
+   * lands rather than after.
+   *
+   * The rule is `us/exempt-overtime.ts`'s, so this says exactly what the
+   * comparison and the Employee File say about the same row. It gates itself
+   * on an FLSA column being mapped, so there is nothing to skip for a
+   * register that carries none.
+   */
+  const exemptOvertime: ExemptOvertimeRow[] = [];
+  // Every dimension, not a guess at which one is the FLSA column:
+  // `flsaStatusOf` matches on the name the admin accepted, which may be
+  // `Exempt Status` or `FLSA Classification` rather than the proposed one.
+  const dimensionMappings = mappings.filter(
+    (m) => m.dimensionName !== null && m.dimensionName !== undefined && m.dimensionName.trim().length > 0,
+  );
+  if (registerRows && dimensionMappings.length > 0) {
+    const money = (amount: number) => formatMoney(amount, options.currencyCode ?? "USD");
+    // The admin's answer first, the built-in vocabulary second — the
+    // `saved ?? classifyComponent` order every other engine uses.
+    const categoryOf = (key: string): Category =>
+      options.answeredCategories?.[key] ?? classifyComponent(key);
+
+    for (const [index, register] of registerRows.entries()) {
+      const source = rows[index];
+      if (source === undefined) continue;
+
+      const dimensions: Record<string, string> = {};
+      for (const m of dimensionMappings) {
+        const value = source[m.sourceColumn];
+        if (value === null || value === undefined) continue;
+        dimensions[m.dimensionName!.trim()] = String(value).trim();
+      }
+
+      const finding = detectExemptOvertime(
+        { dimensions, components: register.components },
+        { categoryOf, formatMoney: money },
+      );
+      if (finding === null) continue;
+
+      exemptOvertime.push({ ...finding, employeeId: register.employeeId, row: index + 2 });
+      warnings.push({
+        row: index + 2,
+        message: `${register.employeeId}: ${finding.description}`,
+        severity: "warning",
+      });
+    }
+  }
+
+  /**
    * Review 3.2, point 4: while a money column is unplaced, the arithmetic is
    * **not checkable**, so it is not reported as wrong.
    *
@@ -499,6 +693,53 @@ export function validateRows(
     }
   }
 
+  /**
+   * The US statutory checks, when the caller said which company and which
+   * period. Gated inside `runUsStatutoryCheck` on two signals — the company,
+   * then a US statutory column on the register — so this call is a no-op for
+   * every company that is not American, and for an American register that
+   * carries only totals.
+   *
+   * Everything it says is a **warning**, for the same reason the Payday Super
+   * findings are. The critical ones are critical about the *figure*, not about
+   * the employer: "Social Security withheld this year in the uploaded periods
+   * is above the 2026 maximum" is money the employer can reclaim, and the
+   * sooner they see it the better — but the file is still theirs to upload.
+   */
+  const usStatutoryOptions = options.usStatutory;
+  const usStatutory =
+    registerRows && usStatutoryOptions
+      ? runUsStatutoryCheck({
+          company: usStatutoryOptions.company,
+          period: usStatutoryOptions.period,
+          rows: registerRows,
+          answeredCategories: options.answeredCategories,
+          priorYearToDate: usStatutoryOptions.priorYearToDate,
+          uploadedPeriods: usStatutoryOptions.uploadedPeriods,
+          // The same formatter every screen uses, so the admin reads
+          // "USD 11,439.00" here and on the dashboard (review PR 7.2).
+          formatMoney: (amount) => formatMoney(amount, options.currencyCode ?? "USD"),
+        })
+      : null;
+
+  if (usStatutory) {
+    for (const warning of usStatutory.warnings) {
+      warnings.push({ message: warning.message, severity: "warning" });
+    }
+    if (usStatutory.status === "ran" && usStatutory.findings.length > 0) {
+      warnings.push({
+        message: `${usStatutory.message} ${usStatutory.basis}`,
+        severity: "warning",
+      });
+      for (const finding of usStatutory.findings) {
+        warnings.push({
+          message: `${finding.employeeId}: ${finding.message}`,
+          severity: "warning",
+        });
+      }
+    }
+  }
+
   return {
     valid: errors.length === 0,
     totalRows: rows.length,
@@ -514,11 +755,22 @@ export function validateRows(
     openQuestions,
     textColumns,
     paydaySuper,
+    paidAfterTermination,
+    exemptOvertime,
+    usStatutory,
   };
 }
 
-/** The mappings that write a pay component, as both filters below need them. */
-function isComponentMapping(m: Mapping): boolean {
+/**
+ * The mappings that write a pay component, as both filters below need them.
+ *
+ * Exported for `payrollPeriods.checkData`, which has to know a register's
+ * component keys **before** calling this function, to decide whether spending
+ * a query on the US year-to-date figures can buy anything (review PR 5.3). A
+ * second copy of this predicate there would be a second answer to "is this
+ * column money?", able to disagree with the one the gate uses.
+ */
+export function isComponentMapping(m: Mapping): boolean {
   return (
     !m.isEmployeeId &&
     !m.isEmployeeName &&
@@ -526,6 +778,7 @@ function isComponentMapping(m: Mapping): boolean {
     !m.isGrossSalary &&
     !m.isNetSalary &&
     !isSnapshotField(m.snapshotField) &&
+    !isPeriodField(m.periodField) &&
     !(m.dimensionName && m.dimensionName.trim().length > 0) &&
     m.mappedComponent !== "" &&
     m.mappedComponent !== "ignore"
