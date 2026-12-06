@@ -1,6 +1,11 @@
 import * as XLSX from "xlsx";
 import type { AnnualSummary } from "@saas/payroll-core";
-import { CATEGORY_LABELS, MONEY_CATEGORIES, type Category } from "@saas/payroll-core";
+import {
+  CATEGORY_LABELS,
+  MONEY_CATEGORIES,
+  statutoryYearBasisLabel,
+  type Category,
+} from "@saas/payroll-core";
 
 /**
  * Excel export of the annual dashboard (step 42).
@@ -47,6 +52,11 @@ function summarySheet(s: AnnualSummary, meta: AnnualWorkbookMeta): XLSX.WorkShee
     ["Year", s.year],
     ["Currency", s.currency],
     ["Cadence", s.periodType],
+    // Review PR 10 item 4. Which date a statutory maximum is measured against
+    // is a convention, and this is the sheet somebody quotes from. It is the
+    // *tax* year, not the year of this workbook — the periods above are the
+    // year by period end.
+    ["Tax year decided by", statutoryYearBasisLabel(s.statutoryYearBasis)],
     ["Forecast method", s.forecastMethod],
     ["Periods uploaded", s.coverage.uploaded],
     ["Periods expected", s.coverage.expected],
@@ -99,10 +109,23 @@ function summarySheet(s: AnnualSummary, meta: AnnualWorkbookMeta): XLSX.WorkShee
   return sheet(rows);
 }
 
+/**
+ * **Every period says which dates it covers** (review PR 10 item 2).
+ *
+ * The sheet had one "Period" column holding `BW17` or `W31`, so the US year's
+ * one un-uploaded fortnight exported as "BW17, estimated" and the reader of a
+ * board pack could not tell which two weeks that was — nor whether they still
+ * had the file. `Period` is the dated label now, `Code` is the counted form
+ * for anyone pivoting on it, and `Start`/`End` are ISO dates so a
+ * spreadsheet can sort and filter on them rather than parse prose.
+ */
 function periodsSheet(s: AnnualSummary): XLSX.WorkSheet {
   const rows: Row[] = [
     [
       "Period",
+      "Code",
+      "Start",
+      "End",
       "Status",
       "Gross",
       "Net",
@@ -114,6 +137,9 @@ function periodsSheet(s: AnnualSummary): XLSX.WorkSheet {
     ],
     ...s.periods.map<Row>((p) => [
       p.label,
+      p.code,
+      p.start,
+      p.end,
       p.kind,
       p.gross,
       p.net,
@@ -125,6 +151,9 @@ function periodsSheet(s: AnnualSummary): XLSX.WorkSheet {
     ]),
     [
       "Total",
+      "",
+      "",
+      "",
       "",
       s.periods.reduce((a, p) => a + p.gross, 0),
       s.periods.reduce((a, p) => a + p.net, 0),
@@ -285,6 +314,71 @@ function budgetSheet(s: AnnualSummary): XLSX.WorkSheet {
   return sheet(rows);
 }
 
+/**
+ * **Calendar months, on both bases** (review PR 10 item 1).
+ *
+ * A board pack built from this export had no monthly figure at all: every
+ * total was "the periods ending in this month", so for the US year May 2026
+ * read 388,535.10 against April's 260,786.19 — three pay days against two,
+ * which is the calendar and not the business. Both bases are here side by side
+ * because they answer different questions and a reader needs to see which one
+ * they are quoting: accrual is what the month cost, cash is what left the bank.
+ *
+ * `Accrued at month end` is the journal figure: the worked-and-unpaid part of
+ * the period in flight. `Weekdays uncovered` is what makes a short month
+ * legible rather than quietly low — December is short of the days after the
+ * last period end, because the fortnight straddling the 31st ends in the next
+ * year and is not in this year's rows.
+ */
+function monthlySheet(s: AnnualSummary): XLSX.WorkSheet {
+  const cash = new Map(s.monthly.cash.months.map((m) => [m.month, m]));
+  const rows: Row[] = [
+    ["Basis", "accrual (weekday-prorated) and cash (by pay date, or period end when none is mapped)"],
+    ["Pay dates mapped", s.monthly.cash.payDatesKnown ? "yes" : "no — cash is by period end"],
+    [],
+    [
+      "Month",
+      "Status",
+      "Accrual gross",
+      "Accrual net",
+      "Accrual employer costs",
+      "Accrual total employment cost",
+      "Accrued at month end",
+      "Cash gross",
+      "Weekdays",
+      "Weekdays uncovered",
+      "Periods",
+    ],
+    ...s.monthly.accrual.months.map<Row>((m) => [
+      m.label,
+      m.kind,
+      m.gross,
+      m.net,
+      m.employerCosts,
+      m.totalEmploymentCost,
+      m.grossAccrued,
+      cash.get(m.month)?.gross ?? 0,
+      m.weekdays,
+      m.uncoveredWeekdays,
+      m.contributions.map((c) => c.label).join(", "),
+    ]),
+    [
+      "Total",
+      "",
+      s.monthly.accrual.months.reduce((a, m) => a + m.gross, 0),
+      s.monthly.accrual.months.reduce((a, m) => a + m.net, 0),
+      s.monthly.accrual.months.reduce((a, m) => a + m.employerCosts, 0),
+      s.monthly.accrual.months.reduce((a, m) => a + m.totalEmploymentCost, 0),
+      null,
+      s.monthly.cash.months.reduce((a, m) => a + m.gross, 0),
+      null,
+      null,
+      "",
+    ],
+  ];
+  return sheet(rows);
+}
+
 function dataQualitySheet(s: AnnualSummary): XLSX.WorkSheet {
   const rows: Row[] = [
     ["Code", "Severity", "Title", "Detail", "Items"],
@@ -301,6 +395,7 @@ export function buildAnnualWorkbook(summary: AnnualSummary, meta: AnnualWorkbook
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, summarySheet(summary, meta), "Summary");
   XLSX.utils.book_append_sheet(wb, periodsSheet(summary), "Periods");
+  XLSX.utils.book_append_sheet(wb, monthlySheet(summary), "Months");
   XLSX.utils.book_append_sheet(wb, categoriesSheet(summary), "Categories");
   XLSX.utils.book_append_sheet(wb, componentsSheet(summary), "Components");
   if (summary.departments.length > 0) {
@@ -319,7 +414,7 @@ export function buildAnnualWorkbook(summary: AnnualSummary, meta: AnnualWorkbook
 
 /** The sheet names a caller can expect, for tests and for the UI's description. */
 export function annualWorkbookSheets(summary: AnnualSummary): string[] {
-  const names = ["Summary", "Periods", "Categories", "Components"];
+  const names = ["Summary", "Periods", "Months", "Categories", "Components"];
   if (summary.departments.length > 0) names.push("Departments");
   if (summary.yoy.available) names.push("Year on year");
   if (summary.budget) names.push("Budget");

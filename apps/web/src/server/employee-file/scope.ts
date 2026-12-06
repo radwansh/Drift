@@ -57,6 +57,16 @@ const PeriodRowSchema = z.object({
   periodEnd: z.union([z.string(), z.date()]).transform(toIsoDate),
   currencyCode: z.string(),
   createdAt: z.union([z.string(), z.date()]).transform(toIsoTimestamp),
+  /**
+   * `payroll_periods.pay_date`, nullable and null unless a pay-date column was
+   * mapped (review PR 10 item 4). Not used by the Employee File itself — it is
+   * carried on `payDateByPeriodId` below, for the exceptions report's tax-year
+   * grouping.
+   */
+  payDate: z
+    .union([z.string(), z.date(), z.null()])
+    .optional()
+    .transform((value) => (value === null || value === undefined ? null : toIsoDate(value))),
   totalGross: Numeric,
   totalNet: Numeric,
   controlTotalGross: Numeric.nullable(),
@@ -149,6 +159,17 @@ export interface EmployeeFileScope {
   slotsPerYear: number;
   /** The surviving periods in scope, de-duplicated, placed on slots. */
   periods: EmployeePeriodInput[];
+  /**
+   * Each surviving period's pay date, where one is mapped (review PR 10 item 4).
+   *
+   * A map beside `periods` rather than a field on `EmployeePeriodInput`: the
+   * Employee File does not read a pay date and should not grow a field for
+   * something only the exceptions report's tax-year grouping needs.
+   * `readAnnualExceptions` uses it to decide which tax year a register's wages
+   * are measured against, and the column rides in a query the scope already
+   * sends.
+   */
+  payDateByPeriodId: Record<string, string | null>;
   /** Explicit binds for the data query's `IN (...)`. Empty means no SQL at all. */
   periodIdsInRange: string[];
   /** Every surviving period in scope, ignoring the range — `everyone_on_record`. */
@@ -219,6 +240,7 @@ export async function resolveEmployeeFileScope(
              period_end           AS "periodEnd",
              currency_code        AS "currencyCode",
              created_at           AS "createdAt",
+             pay_date             AS "payDate",
              total_gross          AS "totalGross",
              total_net            AS "totalNet",
              control_total_gross  AS "controlTotalGross",
@@ -319,6 +341,9 @@ export async function resolveEmployeeFileScope(
   const surviving = dedupePeriods(inScope);
   const supersededCount = countSupersededUploads(inScope);
 
+  const payDateByPeriodId: Record<string, string | null> = {};
+  for (const p of surviving) payDateByPeriodId[p.id] = p.payDate ?? null;
+
   const periods: EmployeePeriodInput[] = surviving.map((p) => ({
     id: p.id,
     periodType: p.periodType as PeriodType,
@@ -418,6 +443,7 @@ export async function resolveEmployeeFileScope(
     scopeOptions,
     periodType,
     currency,
+    payDateByPeriodId,
     decimals: minorUnits(currency),
     fiscalYear,
     fiscalStartMonth,

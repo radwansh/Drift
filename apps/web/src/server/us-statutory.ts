@@ -3,6 +3,12 @@ import { z } from "zod";
 import { hasUsStatutoryColumns, type UsStatutoryKeys, type UsYearToDate } from "@saas/payroll-core";
 import { IntLike, Numeric, parseRows } from "./parse-rows";
 import type { ProtectedContext } from "./trpc";
+import {
+  DEFAULT_STATUTORY_YEAR_BASIS,
+  statutoryYearDateOf,
+  statutoryYearDateSql,
+  type StatutoryYearBasis,
+} from "./statutory-year";
 
 /**
  * Year-to-date figures for the US statutory checks (review PR 5.3 item 2).
@@ -94,8 +100,29 @@ export async function readUsYearToDate(
     companyId: string;
     /** The period's own currency: a maximum in USD is not a maximum in AUD. */
     currencyCode: string;
-    period: { start: string; end: string };
+    /**
+     * The period being checked. `payDate` is read only on the `pay_date`
+     * basis, and `null` there falls back to `end` (review PR 10 item 4).
+     */
+    period: { start: string; end: string; payDate?: string | null };
     keys: UsStatutoryKeys;
+    /**
+     * **Which date decides the tax year** (review PR 10 item 4). The period end
+     * by default, which is every company's behaviour today.
+     *
+     * US wage bases and W-2s go by the **pay date**: the 2026 Social Security
+     * maximum applies to wages *paid* in 2026. So a December period paid in
+     * January belongs to the next tax year, and reading the period end both
+     * overstates the earlier year — somebody looks to have crossed a maximum
+     * they had not — and understates the later one, where somebody who did
+     * cross it is not flagged.
+     *
+     * It moves two things together, and it has to: the tax year this period is
+     * *in*, and which earlier periods count towards that year's running total.
+     * Moving one without the other would sum a pay-date year's wages against a
+     * period-end year's limit.
+     */
+    statutoryYearBasis?: StatutoryYearBasis;
   },
 ): Promise<UsYearToDateRead> {
   const empty: UsYearToDateRead = { priorYearToDate: {}, uploadedPeriods: [] };
@@ -103,9 +130,16 @@ export async function readUsYearToDate(
   // so the query is not spent.
   if (!hasUsStatutoryColumns(opts.keys)) return empty;
 
-  const year = opts.period.end.slice(0, 4);
+  const basis = opts.statutoryYearBasis ?? DEFAULT_STATUTORY_YEAR_BASIS;
+  const yearDate = statutoryYearDateSql(basis);
+  // This period's own tax year, off the same decision the filter below uses.
+  const year = statutoryYearDateOf(basis, opts.period).slice(0, 4);
   const yearStart = `${year}-01-01`;
   const yearEnd = `${year}-12-31`;
+  // "Earlier in the tax year" is earlier on the **basis** date too. By period
+  // end, a December register paid in January would otherwise be "earlier than"
+  // itself in its own tax year.
+  const before = statutoryYearDateOf(basis, { end: opts.period.start, payDate: opts.period.payDate });
   const { keys } = opts;
 
   const res = await db.execute(sql`
@@ -116,9 +150,9 @@ export async function readUsYearToDate(
       WHERE company_id = ${opts.companyId}
         AND status = 'ready'
         AND currency_code = ${opts.currencyCode}
-        AND period_end >= ${yearStart}::date
-        AND period_end <= ${yearEnd}::date
-        AND period_end < ${opts.period.start}::date
+        AND ${yearDate} >= ${yearStart}::date
+        AND ${yearDate} <= ${yearEnd}::date
+        AND ${yearDate} < ${before}::date
       ORDER BY period_type, period_start, period_end, created_at DESC
     ),
     totals AS (

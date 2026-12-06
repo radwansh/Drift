@@ -3,9 +3,7 @@ import {
   type Category,
   type EmployeeSlotKind,
   type EmployeeSlotRow,
-  type PeriodType,
 } from "@saas/payroll-core";
-import { shortPeriodLabel } from "@/components/annual/annual-utils";
 
 /**
  * The period table's rows — and the chart's series, from the same array
@@ -24,7 +22,7 @@ import { shortPeriodLabel } from "@/components/annual/annual-utils";
 
 export interface PeriodRow {
   index: number;
-  /** `ExpectedSlot.label` through `shortPeriodLabel`, never a raw ISO date. */
+  /** `ExpectedSlot.code` — the short axis form, never a raw ISO date. */
   label: string;
   fullLabel: string;
   start: string;
@@ -105,10 +103,7 @@ function isPaid(kind: EmployeeSlotKind): boolean {
  *     movement is real but it is not one period's movement;
  *   - there is no earlier paid slot at all.
  */
-export function buildPeriodRows(
-  slots: readonly EmployeeSlotRow[],
-  periodType: PeriodType,
-): PeriodRow[] {
+export function buildPeriodRows(slots: readonly EmployeeSlotRow[]): PeriodRow[] {
   const rows: PeriodRow[] = [];
   let previousPaid: EmployeeSlotRow | null = null;
 
@@ -140,7 +135,7 @@ export function buildPeriodRows(
 
     rows.push({
       index: slot.slot.index,
-      label: shortPeriodLabel(slot.slot.label, periodType),
+      label: slot.slot.code,
       fullLabel: slot.slot.label,
       start: slot.slot.start,
       end: slot.slot.end,

@@ -2,6 +2,8 @@ import { z } from "zod";
 import { TRPCError } from "@trpc/server";
 import { eq } from "drizzle-orm";
 import { companies } from "@saas/db";
+import { canEditSettings } from "@/lib/roles";
+import { statutoryYearBasisOfSettings } from "../statutory-year";
 import {
   EDITOR_ROLES,
   billingEditorProcedure,
@@ -115,6 +117,19 @@ const SETTINGS_OWNED_ELSEWHERE = new Map<string, string>([
     "use annual.setFiscalStartMonth, which bounds the month and clears the summary memo",
   ],
   ["aiEnabled", "use annual.setAiEnabled"],
+  /**
+   * Review PR 10 item 4. Refused by name for the same reason
+   * `fiscalStartMonth` is: it moves which tax year a register's wages are
+   * measured against a statutory maximum in, and the procedure that owns it
+   * bounds the value to the two conventions and clears the summary memo. A form
+   * writing the raw jsonb would do neither — and `settings` is jsonb, so
+   * `statutoryYearBasis: "paydate"` would be stored, read back as unparseable and
+   * silently fall through to the period end.
+   */
+  [
+    "statutoryYearBasis",
+    "use annual.setStatutoryYearBasis, which bounds the value and clears the summary memo",
+  ],
 ]);
 
 /**
@@ -195,6 +210,25 @@ export const settingsRouter = router({
       name: company.name,
       currencyCode: company.currencyCode,
       country,
+      /**
+       * **Which date decides the tax year for statutory limits** (review PR 10
+       * item 4). Read off the same `settings` column this already selects, so
+       * it costs nothing, and lifted out by name rather than returning the
+       * column — that column is shared by five features and the note above
+       * this procedure is about not sending it out whole.
+       */
+      statutoryYearBasis: statutoryYearBasisOfSettings(company.settings),
+      /**
+       * Whether this caller may change a company-wide setting.
+       *
+       * The screens need it because a control a viewer cannot use should not be
+       * on their screen at all: `annual.setStatutoryYearBasis` refuses them
+       * correctly,
+       * but a button that always errors is a worse answer than no button.
+       * Derived from `EDITOR_ROLES` through `canEditSettings`, so it cannot
+       * disagree with `editorProcedure` about who that is.
+       */
+      canEdit: canEditSettings(ctx.currentUser.role),
     };
   }),
 

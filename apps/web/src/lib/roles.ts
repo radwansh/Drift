@@ -27,7 +27,23 @@ export const EDITOR_ROLES = ["admin", "manager"] as const;
  */
 export const PAY_DETAIL_ROLES = ["admin", "manager"] as const;
 
+export type EditorRole = (typeof EDITOR_ROLES)[number];
+
 export type PayDetailRole = (typeof PAY_DETAIL_ROLES)[number];
+
+/**
+ * Whether a role string — or an unresolved role — may change company-wide
+ * settings.
+ *
+ * The mirror of `canReadPayDetail` below, and separate from it for the reason
+ * in `PAY_DETAIL_ROLES`' own note: the two lists are identical today and mean
+ * different things. An absent role is `false`, which closes the gate — the
+ * rule `visibleNavItems` uses for an unknown plan.
+ */
+export function canEditSettings(role: string | null | undefined): boolean {
+  if (!role) return false;
+  return EDITOR_ROLES.includes(role as EditorRole);
+}
 
 /** Whether a role string — or an unresolved role — may read pay detail. */
 export function canReadPayDetail(role: string | null | undefined): boolean {

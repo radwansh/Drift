@@ -431,15 +431,41 @@ describe("settings.updateCompany refuses the keys it does not own", () => {
   it("returns only the fields the screens use, and no settings", async () => {
     const company = await caller(acme, "admin").getCompany();
 
-    expect(Object.keys(company).sort()).toEqual(["country", "currencyCode", "id", "name"]);
+    // `statutoryYearBasis` and `canEdit` joined the list in review PR 10 item 4: the
+    // first is lifted out of `settings` by name, the second is derived from the
+    // caller's role. Both are named here rather than the assertion loosened,
+    // because what this test is for is that the **column** does not go out
+    // whole — a field added by name is a decision, a field appearing because
+    // nothing checks is the bug.
+    expect(Object.keys(company).sort()).toEqual([
+      "canEdit",
+      "country",
+      "currencyCode",
+      "id",
+      "name",
+      "statutoryYearBasis",
+    ]);
     expect(company).not.toHaveProperty("settings");
+    expect(company.canEdit).toBe(true);
+    expect(company.statutoryYearBasis).toBe("period_end");
   });
 
   /** A viewer gets the same narrow payload, and still no billing state. */
-  it("gives a viewer the same four fields", async () => {
+  it("gives a viewer the same fields, with canEdit false", async () => {
     const company = await caller(acme, "viewer").getCompany();
 
-    expect(Object.keys(company).sort()).toEqual(["country", "currencyCode", "id", "name"]);
+    expect(Object.keys(company).sort()).toEqual([
+      "canEdit",
+      "country",
+      "currencyCode",
+      "id",
+      "name",
+      "statutoryYearBasis",
+    ]);
+    // The one field whose value differs by role, and the reason the annual
+    // dashboard's year-basis control is absent rather than present and
+    // refusing.
+    expect(company.canEdit).toBe(false);
   });
 
   it("leaves acme on the free plan after all of that", async () => {

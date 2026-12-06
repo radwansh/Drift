@@ -156,6 +156,17 @@ export interface AnnualPeriodInput {
   currency: string;
   periodStart: string; // YYYY-MM-DD
   periodEnd: string; // YYYY-MM-DD
+  /**
+   * **When the money left the bank** (review PR 10 items 1 and 4).
+   *
+   * `payroll_periods.pay_date`, which is nullable and null for most uploads:
+   * it is set only where a pay-date column was mapped. The cash basis of the
+   * monthly view and the pay-date year boundary both need it, and both fall
+   * back to `periodEnd` without it — a fallback they report rather than hide,
+   * because "paid on the last day of the period" is false for every payroll
+   * that pays in arrears.
+   */
+  payDate?: string | null;
   createdAt: string; // ISO timestamp
   headcount: number;
   gross: number;
@@ -195,7 +206,28 @@ export interface EmploymentRowInput {
 }
 
 export interface ExpectedSlot {
+  /**
+   * **What a reader sees** (review PR 10 item 2).
+   *
+   * Dated on a weekly or bi-weekly cadence — "9–22 Aug 2026" — and the month
+   * and year on a monthly one. It used to be `BW17`, a number with no dates
+   * in it anywhere on screen or in the workbook, so the one slot of the US
+   * year nobody uploaded was reported as "BW17, estimated" and a reader had no
+   * way to tell which fortnight that was, let alone whether they still had the
+   * file. `formatDateRange` writes it, the same formatter every flag message
+   * uses, so the month and year appear once where both ends share them.
+   */
   label: string;
+  /**
+   * **The short form, for a dense axis**: `BW17`, `W5`, `Jan`, `B1 Jan`.
+   *
+   * A bar chart with 26 dated labels on its axis is unreadable, which is why
+   * the counted form still exists — but it is the *second* label now rather
+   * than the only one. Charts put this on the axis and the dated `label` in
+   * the tooltip and in `ChartFrame`'s hidden data table, so the accessible
+   * copy of a chart names its periods by date.
+   */
+  code: string;
   start: string;
   end: string;
   index: number;

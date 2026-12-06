@@ -809,17 +809,119 @@ describe("the US year, all 48 registers", () => {
       (cat.income_tax ?? 0) + (cat.social_security_employee ?? 0) + statutory.employerOnCostTotal;
     expect(oldWay - statutory.taxesAndSocialSecurity).toBeCloseTo(413_490.17, 2);
   });
-  it("marks the period nobody uploaded as estimated, and warns", async () => {
+  it("marks the period nobody uploaded as estimated, names its dates, and warns", async () => {
     const summary = await annualCaller(US_USER).getSummary({ year: 2026 });
 
-    /**
-     * By count, not by date. A bi-weekly slot's label is `BW17` today, with
-     * no dates in it — naming it "9 Aug – 22 Aug 2026" is review PR 10, and
-     * this assertion gets more specific when that lands.
-     */
     const estimated = summary.periods.filter((p) => p.kind === "estimated");
     expect(estimated, "exactly one slot was never uploaded").toHaveLength(1);
     expect(summary.warnings.map((w) => w.code)).toContain("MISSING_PERIODS");
+
+    /**
+     * **By date now, not by count** (review PR 10 item 2).
+     *
+     * This read `BW17` before — a number with no dates in it anywhere on the
+     * screen or in the workbook, so the one fortnight of the US year nobody
+     * uploaded exported as "BW17, estimated" and a reader could not tell which
+     * two weeks that was, let alone whether they still had the file. The
+     * counted form is still there as `code`, for a chart axis that cannot fit
+     * 26 dated labels.
+     */
+    const slot = estimated[0]!;
+    expect(slot.start).toBe("2026-08-09");
+    expect(slot.end).toBe("2026-08-22");
+    expect(slot.label).toBe("9–22 Aug 2026");
+    expect(slot.code).toMatch(/^BW[0-9]+$/);
+
+    // And the warning that names it names the dates too, because the warning
+    // is what a reader acts on.
+    const missing = summary.warnings.find((w) => w.code === "MISSING_PERIODS");
+    expect(missing?.items ?? []).toContain("9–22 Aug 2026");
+  });
+});
+
+/* ======================================================================== */
+/* PR 10 — a calendar month of a payroll that does not run in months        */
+/*                                                                          */
+/* The engine's own arithmetic is pinned in                                 */
+/* `payroll-core/src/annual/monthly.test.ts`, against the US register's own  */
+/* fortnight grosses. These two assert it through the routers: that the US   */
+/* year's May is the review's figure once it comes out of the database with  */
+/* the estimated slot in it, and that an Australian monthly year is left     */
+/* exactly alone — which is the acceptance check that catches an             */
+/* apportionment inventing movement where there is none.                     */
+/* ======================================================================== */
+
+describe("PR 10: calendar months", () => {
+  it("leaves an Australian monthly year exactly as the register has it", async () => {
+    const summary = await annualCaller(AU_USER).getSummary({ year: 2027 });
+    expect(summary.periodType).toBe("monthly");
+
+    const actual = summary.periods.filter((p) => p.kind === "actual");
+    const accrual = summary.monthly.accrual.months;
+
+    // Month for month, to the cent: a monthly payroll's accrual view is the
+    // register itself. An apportionment that moved so much as a cent here
+    // would be moving money between months for a company whose periods are
+    // already months.
+    for (const row of actual) {
+      const month = accrual.find((m) => m.month === row.end.slice(0, 7));
+      expect(month, `a month for ${row.label}`).toBeDefined();
+      expect(month!.gross).toBeCloseTo(row.gross, 2);
+      expect(month!.net).toBeCloseTo(row.net, 2);
+      expect(month!.employerCosts).toBeCloseTo(row.employerCosts, 2);
+      // Nothing is in flight: the period ends on the month end it belongs to.
+      expect(month!.grossAccrued).toBe(0);
+      expect(month!.contributions).toHaveLength(1);
+    }
+
+    // And the cash basis is the same again, because no pay date is mapped.
+    expect(summary.monthly.cash.payDatesKnown).toBe(false);
+    for (const month of summary.monthly.cash.months) {
+      const twin = accrual.find((m) => m.month === month.month)!;
+      expect(month.gross).toBeCloseTo(twin.gross, 2);
+    }
+
+    // The default statutory basis, stated on the summary rather than assumed.
+    expect(summary.statutoryYearBasis).toBe("period_end");
+  });
+
+  it("reports the US year's May as what May cost, not as its three pay days", async () => {
+    const summary = await annualCaller(US_USER).getSummary({ year: 2026 });
+    expect(summary.periodType).toBe("bi_weekly");
+
+    const may = summary.monthly.accrual.months.find((m) => m.month === "2026-05")!;
+    const mayCash = summary.monthly.cash.months.find((m) => m.month === "2026-05")!;
+
+    // The review's acceptance figure, +/-1% in its words. Exact in fact: the
+    // three fortnights wholly inside May plus a tenth of the one that starts
+    // on 19 April, because one of that fortnight's ten weekdays is 1 May.
+    expect(may.gross).toBeCloseTo(268_357.43, 2);
+
+    // And what every screen in the product said before: the periods whose end
+    // date lands in May, which is three of them.
+    expect(mayCash.gross).toBeCloseTo(388_535.1, 2);
+    expect(mayCash.contributions).toHaveLength(3);
+
+    // The 49% "rise" from April only exists in the second of those.
+    const aprCash = summary.monthly.cash.months.find((m) => m.month === "2026-04")!;
+    expect(aprCash.gross).toBeCloseTo(260_786.19, 2);
+    expect((mayCash.gross / aprCash.gross - 1) * 100).toBeGreaterThan(45);
+    const aprAccrual = summary.monthly.accrual.months.find((m) => m.month === "2026-04")!;
+    expect(Math.abs((may.gross / aprAccrual.gross - 1) * 100)).toBeLessThan(10);
+
+    /**
+     * The month-end accrual at 30 September: 8 of the 20 Sep – 3 Oct
+     * fortnight's 10 weekdays fall on or before the 30th, and that fortnight
+     * is 145,479.51 — so 116,383.61, the review's second acceptance figure.
+     */
+    const sep = summary.monthly.accrual.months.find((m) => m.month === "2026-09")!;
+    expect(sep.grossAccrued).toBeCloseTo(116_383.61, 2);
+    expect(sep.grossPaid + sep.grossAccrued).toBeCloseTo(sep.gross, 2);
+
+    // August holds the slot nobody uploaded, so its month is not presented as
+    // fact — the estimated fortnight reaches the month that contains it.
+    const aug = summary.monthly.accrual.months.find((m) => m.month === "2026-08")!;
+    expect(aug.kind).toBe("estimated");
   });
 });
 
