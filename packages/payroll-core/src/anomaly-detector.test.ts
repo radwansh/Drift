@@ -34,8 +34,19 @@ function makeComparison(overrides: Partial<ComparisonOutput>): ComparisonOutput 
   return base;
 }
 
-function rec(components: Record<string, number | null>, gross: number, net: number): EmployeeRecord {
-  return { externalId: "1", name: "Alice", department: "Eng", components, grossSalary: gross, netSalary: net };
+function rec(
+  components: Record<string, number | null>,
+  gross: number,
+  net: number,
+): EmployeeRecord {
+  return {
+    externalId: "1",
+    name: "Alice",
+    department: "Eng",
+    components,
+    grossSalary: gross,
+    netSalary: net,
+  };
 }
 
 const types = (flags: { type: string }[]) => flags.map((f) => f.type);
@@ -47,7 +58,12 @@ const types = (flags: { type: string }[]) => flags.map((f) => f.type);
  */
 describe("detectAnomalies - impossible values", () => {
   it("flags net above gross as critical", () => {
-    const comp = makeComparison({ currentGross: 5000, currentNet: 7000, previousNet: 5000, netDelta: 2000 });
+    const comp = makeComparison({
+      currentGross: 5000,
+      currentNet: 7000,
+      previousNet: 5000,
+      netDelta: 2000,
+    });
     const flags = detectAnomalies(rec({}, 5000, 7000), rec({}, 5000, 5000), comp);
 
     const flag = flags.find((f) => f.type === "net_exceeds_gross")!;
@@ -58,7 +74,12 @@ describe("detectAnomalies - impossible values", () => {
   });
 
   it("flags negative net as critical", () => {
-    const comp = makeComparison({ currentGross: 1000, currentNet: -250, previousNet: 900, netDelta: -1150 });
+    const comp = makeComparison({
+      currentGross: 1000,
+      currentNet: -250,
+      previousNet: 900,
+      netDelta: -1150,
+    });
     const flags = detectAnomalies(rec({}, 1000, -250), rec({}, 1000, 900), comp);
     expect(flags.find((f) => f.type === "negative_net")?.severity).toBe("critical");
   });
@@ -85,7 +106,11 @@ describe("detectAnomalies - rate and net movements", () => {
       currentNet: 7000,
       netDelta: 2000,
     });
-    const flags = detectAnomalies(rec({ "Basic Salary": 7000 }, 7000, 7000), rec({ "Basic Salary": 5000 }, 5000, 5000), comp);
+    const flags = detectAnomalies(
+      rec({ "Basic Salary": 7000 }, 7000, 7000),
+      rec({ "Basic Salary": 5000 }, 5000, 5000),
+      comp,
+    );
 
     const flag = flags.find((f) => f.type === "base_rate_change")!;
     expect(flag).toBeDefined();
@@ -101,7 +126,11 @@ describe("detectAnomalies - rate and net movements", () => {
       currentNet: 5100,
       netDelta: 100,
     });
-    const flags = detectAnomalies(rec({ "Basic Salary": 5100 }, 5100, 5100), rec({ "Basic Salary": 5000 }, 5000, 5000), comp);
+    const flags = detectAnomalies(
+      rec({ "Basic Salary": 5100 }, 5100, 5100),
+      rec({ "Basic Salary": 5000 }, 5000, 5000),
+      comp,
+    );
     expect(types(flags)).not.toContain("base_rate_change");
   });
 
@@ -159,7 +188,9 @@ describe("detectAnomalies - rate and net movements", () => {
       rec({ "Basic Salary": 4000, "Income Tax": 2000 }, 6000, 4000),
       comp,
     );
-    expect(flags.find((f) => f.type === "net_change_beyond_tolerance")?.description).toMatch(/24\.0%/);
+    expect(flags.find((f) => f.type === "net_change_beyond_tolerance")?.description).toMatch(
+      /24\.0%/,
+    );
   });
 });
 
@@ -281,12 +312,12 @@ describe("collectAnomalies", () => {
       makeComparison({
         employeeExternalId: "1",
         employeeName: "Alice",
-        anomalyFlags: [{ type: "test", severity: "warning", description: "flag1" }],
+        anomalyFlags: [{ type: "test", severity: "warning", description: "flag1", exposure: null }],
       }),
       makeComparison({
         employeeExternalId: "2",
         employeeName: "Bob",
-        anomalyFlags: [{ type: "test", severity: "info", description: "flag2" }],
+        anomalyFlags: [{ type: "test", severity: "info", description: "flag2", exposure: null }],
       }),
     ];
 
@@ -297,9 +328,7 @@ describe("collectAnomalies", () => {
   });
 
   it("skips results with null anomalyFlags", () => {
-    const results: ComparisonOutput[] = [
-      makeComparison({ anomalyFlags: null }),
-    ];
+    const results: ComparisonOutput[] = [makeComparison({ anomalyFlags: null })];
     expect(collectAnomalies(results)).toHaveLength(0);
   });
 });
@@ -425,8 +454,20 @@ describe("categoryOf: the company's own answer for what a component is", () => {
       currentComponents: paidLeaveThenNot.current.components,
       previousComponents: paidLeaveThenNot.previous.components,
       componentDeltas: [
-        { component: "Wellness Stipend", previousValue: 3200, currentValue: 4000, absoluteDiff: 800, percentageDiff: 25 },
-        { component: "PTO Pay", previousValue: 800, currentValue: 0, absoluteDiff: -800, percentageDiff: -100 },
+        {
+          component: "Wellness Stipend",
+          previousValue: 3200,
+          currentValue: 4000,
+          absoluteDiff: 800,
+          percentageDiff: 25,
+        },
+        {
+          component: "PTO Pay",
+          previousValue: 800,
+          currentValue: 0,
+          absoluteDiff: -800,
+          percentageDiff: -100,
+        },
       ],
     };
 

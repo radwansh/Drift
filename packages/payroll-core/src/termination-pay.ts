@@ -1,4 +1,5 @@
-import { classifyComponentWithReason } from "./annual/classify";
+import { classifyComponent, classifyComponentWithReason } from "./annual/classify";
+import { EMPLOYER_COST_CATEGORIES, type Category } from "./annual/types";
 import { formatDateRange, formatDayMonthYear } from "./date-text";
 
 /**
@@ -44,6 +45,15 @@ export interface TerminationPayOptions {
    * This is the hook PR 7.2 extends to the rest of the detector's messages.
    */
   formatMoney?: (amount: number) => string;
+  /**
+   * The company's own category for a heading (review PR 9.3), used for one
+   * thing only: summing the **employer cost** on the row, so the finding can
+   * say what the payment cost the employer rather than only what it paid the
+   * person. The rule itself stays on `classifyComponentWithReason`, because it
+   * turns on which *rule* matched ("is this pay for time worked?") and a
+   * company override names a category, not a rule.
+   */
+  categoryOf?: (key: string) => Category;
 }
 
 export interface TerminationPayFinding {
@@ -62,6 +72,15 @@ export interface TerminationPayFinding {
   payoutKeys: string[];
   /** Hours worked on the register, when a quantity column carried them. */
   regularHours: number | null;
+  /**
+   * **Employer cost on the same row** (review PR 9.3): social security, payroll
+   * tax, the match, the premium. Zero where the register maps none.
+   *
+   * Gross plus this is the review's basis for what a payment after a
+   * termination date puts at stake — the person was paid, and the employer paid
+   * on top of it.
+   */
+  employerCost: number;
   /** The sentence, with every figure formatted. */
   description: string;
 }
@@ -137,9 +156,12 @@ export function detectPaidAfterTermination(
 
   const money = options.formatMoney ?? defaultMoney;
 
+  const categoryOf = options.categoryOf ?? classifyComponent;
+
   const workedTimeKeys: string[] = [];
   const payoutKeys: string[] = [];
   let regularHours: number | null = null;
+  let employerCost = 0;
 
   for (const [key, raw] of Object.entries(row.components)) {
     const value = raw ?? 0;
@@ -156,6 +178,10 @@ export function detectPaidAfterTermination(
       continue;
     }
     if (category === "ignore") continue;
+
+    // Absolute per key, as `buildCategoryTotals` does, so a register that
+    // writes employer super negative still reports a cost.
+    if (EMPLOYER_COST_CATEGORIES.includes(categoryOf(key))) employerCost += Math.abs(value);
 
     if (WORKED_TIME_RULES.has(rule)) workedTimeKeys.push(key);
     else payoutKeys.push(key);
@@ -190,6 +216,7 @@ export function detectPaidAfterTermination(
     workedTimeKeys,
     payoutKeys,
     regularHours,
+    employerCost,
     description,
   };
 }

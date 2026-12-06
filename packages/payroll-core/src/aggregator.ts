@@ -1,4 +1,10 @@
-import type { ComparisonOutput, AggregatedSummary, PeriodTotal } from "./types";
+import type {
+  ComparisonOutput,
+  AggregatedSummary,
+  ExposureSummary,
+  FlagExposure,
+  PeriodTotal,
+} from "./types";
 import { collectAnomalies } from "./anomaly-detector";
 import { DEFAULT_MINOR_UNITS, roundToMinorUnits, smallestUnit } from "./money";
 import { classifyComponent } from "./annual/classify";
@@ -182,6 +188,7 @@ export function aggregateResults(
   const departmentBreakdown = computeDepartmentBreakdown(results, round);
   const topMovers = computeTopMovers(results, round);
   const anomalies = collectAnomalies(results);
+  const exposure = summariseExposure(anomalies, round);
   const companyNotes = computeCompanyNotes(results, round, smallestUnit(decimals));
 
   const avgAbsolute = netDeltas.length > 0 ? totalDeltaSum / netDeltas.length : 0;
@@ -206,6 +213,7 @@ export function aggregateResults(
      * the registers.
      */
     drivers: bridgeComparison(results, { basis: "tec", categoryOf, decimals }),
+    exposure,
     incompleteTotals: { grossMissing, netMissing },
     employeesAffected: { total, increased, decreased, unchanged },
     newEmployees,
@@ -537,4 +545,61 @@ function sumEmployerCosts(
   let total = 0;
   for (const value of byKey.values()) total += Math.abs(value);
   return total;
+}
+
+/**
+ * **The open exposure, summed once** (review PR 9.3).
+ *
+ * `info` flags are excluded: an explained movement is not money to check, and
+ * including them would put every life-event note and variable-pay note in the
+ * approval total. A flag with no amount is **counted**, never valued at zero —
+ * see `FlagExposure` for why that distinction is load-bearing.
+ *
+ * Rounded per type and then summed, so the lines a reader adds are the lines
+ * that make the total.
+ */
+function summariseExposure(
+  anomalies: readonly {
+    type: string;
+    severity: "info" | "warning" | "critical";
+    exposure: FlagExposure | null;
+  }[],
+  round: Round,
+): ExposureSummary {
+  const byType = new Map<string, { amount: number; count: number }>();
+  let counted = 0;
+  let uncounted = 0;
+
+  for (const flag of anomalies) {
+    if (flag.severity === "info") continue;
+    /**
+     * No amount, or an amount that measures a movement rather than a claim
+     * (`FlagExposure.counted`) — the second is the one that matters here. A
+     * base-rate change carries the size of a step, which belongs on the
+     * finding and not in a total: a rate keyed wrong for two months and then
+     * corrected appears as a step up, a flat month and a step down, and the
+     * real overpayment is none of them. Both land in `uncounted`, which is a
+     * count and never a zero. See `FlagExposure.counted`.
+     */
+    if (flag.exposure === null || !flag.exposure.counted) {
+      uncounted += 1;
+      continue;
+    }
+    counted += 1;
+    const entry = byType.get(flag.type) ?? { amount: 0, count: 0 };
+    entry.amount += Math.abs(flag.exposure.amount);
+    entry.count += 1;
+    byType.set(flag.type, entry);
+  }
+
+  const lines = [...byType.entries()]
+    .map(([type, entry]) => ({ type, amount: round(entry.amount), count: entry.count }))
+    .sort((a, b) => b.amount - a.amount || a.type.localeCompare(b.type));
+
+  return {
+    total: round(lines.reduce((sum, line) => sum + line.amount, 0)),
+    byType: lines,
+    counted,
+    uncounted,
+  };
 }

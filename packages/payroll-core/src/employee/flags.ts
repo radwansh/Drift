@@ -281,6 +281,13 @@ export function buildEmployeeFlags(opts: BuildEmployeeFlagsOptions): EmployeeFla
       expected: breach.expected,
       actual: breach.actual,
       difference: breach.difference,
+      /**
+       * **A tie-out gap is not money anybody owes** (review PR 9.3). The
+       * identity says the register disagrees with itself by `difference`; who
+       * is short, and by how much, is not something the register can say. The
+       * figure stays on `difference`, where it means what it means.
+       */
+      exposure: null,
       spansGap: false,
     });
   }
@@ -298,6 +305,7 @@ export function buildEmployeeFlags(opts: BuildEmployeeFlagsOptions): EmployeeFla
       slotIndex: null,
       expected: null,
       actual: null,
+      exposure: null,
       difference: null,
       spansGap: false,
     });
@@ -340,6 +348,12 @@ export function buildEmployeeFlags(opts: BuildEmployeeFlagsOptions): EmployeeFla
         expected: null,
         actual: null,
         difference: null,
+        // Gross and the employer cost on the same row (review PR 9.3).
+        exposure: {
+          amount: finding.gross + finding.employerCost,
+          basis: "gross and employer cost paid after the termination date",
+          counted: true,
+        },
         spansGap: false,
       });
     }
@@ -370,6 +384,7 @@ export function buildEmployeeFlags(opts: BuildEmployeeFlagsOptions): EmployeeFla
       expected: null,
       actual: null,
       difference: null,
+      exposure: { amount: exempt.overtime, basis: "the overtime paid", counted: true },
       spansGap: false,
     });
   }
@@ -408,6 +423,17 @@ export function buildEmployeeFlags(opts: BuildEmployeeFlagsOptions): EmployeeFla
       expected: null,
       actual: null,
       difference: null,
+      /**
+       * The deferral the employer did not match, per period of the gap. Over
+       * PO-0104's five periods that is 591.35, the review's figure — exactly
+       * because this company matches at 100%, which Clarivo cannot see and so
+       * does not claim.
+       */
+      exposure: {
+        amount: Math.abs(gap.deferral),
+        basis: "the deferral with no employer contribution beside it",
+        counted: true,
+      },
       spansGap: false,
     });
   }
@@ -474,6 +500,11 @@ export function buildEmployeeFlags(opts: BuildEmployeeFlagsOptions): EmployeeFla
       source: "anomaly",
       slotLabel: slot.slot.label,
       slotIndex: slot.slot.index,
+      exposure: {
+        amount: finding.over,
+        basis: "base pay above the working days employed",
+        counted: true,
+      },
       expected: null,
       actual: null,
       difference: null,
@@ -523,6 +554,31 @@ export function buildEmployeeFlags(opts: BuildEmployeeFlagsOptions): EmployeeFla
          * `USD 118.27`. The same `formatMoney` the series rules above use.
          */
         formatMoney: opts.formatMoney,
+        /**
+         * **The series the file already holds** (review PR 9.3).
+         *
+         * These two were never passed, and the cost was specific: the Employee
+         * File is the one view with a person's whole year in hand, and it was
+         * the only view that could not see a month's salary paid twice.
+         * `checkDuplicatePayment` needs two samples at least, so with no
+         * history it returned on `sample.length < 2` for every pair and
+         * QH-1004's doubled February read as "Base pay rose 100.0%" — a
+         * warning worded like every other movement, which is the exact finding
+         * review PR 5.7 raised against the comparison. The file inherited it.
+         * The same omission left `checkNetChange` unable to escalate a
+         * best-ever commission month back to a warning.
+         *
+         * **Six periods, not the whole series, and that is deliberate.** The
+         * file could pass every earlier slot; the comparison can only afford
+         * the six it queries. A longer sample here would give a different
+         * median, so the file and the Dashboard would print two figures for one
+         * employee's one duplicate payment. One answer, shorter sample.
+         *
+         * The window ends **before** `previous`, because the detector adds the
+         * previous period's own base as the first sample itself.
+         */
+        basePayHistory: historyOf(paid, i, "base_salary"),
+        variablePayHistory: historyOf(paid, i, "bonus_commission"),
       },
     );
 
@@ -538,6 +594,9 @@ export function buildEmployeeFlags(opts: BuildEmployeeFlagsOptions): EmployeeFla
         expected: null,
         actual: null,
         difference: null,
+        // The detector's own figure, carried rather than recomputed: the file
+        // and the Dashboard must not put two amounts on one finding.
+        exposure: flag.exposure,
         spansGap: gapLabels.length > 0,
       });
     }
@@ -548,3 +607,21 @@ export function buildEmployeeFlags(opts: BuildEmployeeFlagsOptions): EmployeeFla
 
 /** The two flag types that must be findable from the list without opening a file. */
 export const CRITICAL_LIST_FLAGS: readonly string[] = ["net_exceeds_gross", "negative_net"];
+
+/**
+ * The last six clean paid slots **before** `paid[index - 1]`, as that
+ * category's totals, oldest first.
+ *
+ * `duplicate` slots are left out: a slot holding two rows is summed, so its
+ * base is itself a doubling, and putting it in the sample would raise the
+ * median by half a month and hide the very thing the median is there to find.
+ */
+function historyOf(paid: readonly EmployeeSlotRow[], index: number, category: Category): number[] {
+  const history: number[] = [];
+  for (let i = index - 2; i >= 0 && history.length < 6; i--) {
+    const slot = paid[i];
+    if (!slot || slot.kind === "duplicate") continue;
+    history.push(slot.byCategory[category] ?? 0);
+  }
+  return history.reverse();
+}
