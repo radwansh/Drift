@@ -3,6 +3,7 @@ import { collectAnomalies } from "./anomaly-detector";
 import { DEFAULT_MINOR_UNITS, roundToMinorUnits, smallestUnit } from "./money";
 import { classifyComponent } from "./annual/classify";
 import { EMPLOYER_COST_CATEGORIES, type Category } from "./annual/types";
+import { bridgeComparison } from "./driver-bridge";
 
 /** Rounds to the currency's minor units; see ./money. */
 type Round = (value: number) => number;
@@ -197,6 +198,14 @@ export function aggregateResults(
     totalEmploymentCost,
     increasesTotal: round(increasesTotal),
     decreasesTotal: round(decreasesTotal),
+    /**
+     * Review PR 9.1. Computed here rather than in the router so every consumer
+     * of a summary has it — the Dashboard, the workbook and the narrative read
+     * one decomposition of one movement, and its endpoints are
+     * `totalEmploymentCost` by construction rather than by a second reading of
+     * the registers.
+     */
+    drivers: bridgeComparison(results, { basis: "tec", categoryOf, decimals }),
     incompleteTotals: { grossMissing, netMissing },
     employeesAffected: { total, increased, decreased, unchanged },
     newEmployees,

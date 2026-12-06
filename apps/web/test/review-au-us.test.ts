@@ -14,7 +14,10 @@ import {
   classifyComponent,
   costPerHeadForecast,
   countWorkingDays,
+  EARNING_CATEGORIES,
   flsaStatusOf,
+  type DriverBridge,
+  type DriverLineId,
   suggestColumnRole,
   workingDayShare,
 } from "@saas/payroll-core";
@@ -3437,5 +3440,167 @@ describe("PR 9.2: the pay run's cost, and the two halves of the movement", () =>
       summary.totalNet.absolute,
       2,
     );
+  });
+});
+
+/**
+ * **Review PR 9.1: a driver bridge, so the screen says why the cost moved.**
+ *
+ * `AggregatedSummary` had no driver fields at all, and the chart that looked
+ * like an explanation was not one: "Variance by pay component" plotted every
+ * column on one money axis, so Australian February to March 2027 drew bars
+ * summing to 141,940.71 against a gross change of +99,755.21 — PAYG
+ * withholding, employer super and overtime **hours** as dollars, all on the
+ * same axis.
+ *
+ * The bridge's one hard property is that its lines sum to the change exactly,
+ * and every test below asserts that as well as its own figures. A bridge that
+ * nearly adds up is worse than none: a reader who checks it once and finds it
+ * 300.00 out stops believing the screen.
+ */
+describe("PR 9.1: why the pay run cost what it did", () => {
+  const lineOf = (summary: { drivers: DriverBridge }, id: DriverLineId) =>
+    summary.drivers.lines.find((l) => l.id === id);
+
+  const sumLines = (summary: { drivers: DriverBridge }) =>
+    Math.round(summary.drivers.lines.reduce((t, l) => t + l.amount, 0) * 100) / 100;
+
+  /**
+   * The Australian month the review costs out line by line. Every figure here
+   * is the register's: the bonus is one Project Completion Bonus column, the
+   * termination pay is the three payout columns on three leavers' rows, and the
+   * base **fall** of 16,928.87 is ordinary hours down 42,721.15 against public
+   * holiday pay up 36,202.08 — which is the kind of thing a single "gross is up
+   * 99,755.21" headline cannot say.
+   */
+  it("explains the Australian February to March 2027 rise, to the cent", () => {
+    const { summary } = auRuns[7]!;
+    const { drivers } = summary;
+
+    expect(drivers.basis).toBe("tec");
+    expect(drivers.start).toBeCloseTo(502_740.66, 2);
+    expect(drivers.end).toBeCloseTo(609_087.87, 2);
+    expect(drivers.change).toBeCloseTo(106_347.21, 2);
+
+    expect(lineOf(summary, "bonus_commission")?.amount).toBeCloseTo(72_000.0, 2);
+    expect(lineOf(summary, "other_earnings")?.amount).toBeCloseTo(22_691.61, 2);
+    expect(lineOf(summary, "overtime")?.amount).toBeCloseTo(20_865.46, 2);
+    expect(lineOf(summary, "allowances")?.amount).toBeCloseTo(1_127.01, 2);
+    expect(lineOf(summary, "base")?.amount).toBeCloseTo(-16_928.87, 2);
+    expect(lineOf(summary, "employer_costs")?.amount).toBeCloseTo(6_592.0, 2);
+
+    // Nobody joined or left between these two registers, so neither line is
+    // raised at all — a zero line is not drawn.
+    expect(lineOf(summary, "joiners")).toBeUndefined();
+    expect(lineOf(summary, "leavers")).toBeUndefined();
+
+    // Every earnings column of this register is categorised, so there is no
+    // residual. `other` appearing here would mean a column nobody mapped.
+    expect(lineOf(summary, "other")).toBeUndefined();
+    expect(sumLines(summary)).toBeCloseTo(summary.totalEmploymentCost.absolute, 2);
+    expect(sumLines(summary)).toBeCloseTo(106_347.21, 2);
+  });
+
+  /**
+   * **One line, two facts.** The three termination columns are one
+   * `other_earning` category and the bridge names each of them, because
+   * "22,691.61 of one-off earnings" is not something a payroll manager can
+   * check and "10,829.76 of unused annual leave" is.
+   */
+  it("names the columns behind the Australian termination-pay line", () => {
+    const line = lineOf(auRuns[7]!.summary, "other_earnings");
+    expect(line?.keys.map((k: { key: string }) => k.key).sort()).toEqual([
+      "Annual Leave Loading on Termination",
+      "Payment in Lieu of Notice",
+      "Unused Annual Leave on Termination",
+    ]);
+    const total = (line?.keys ?? []).reduce((t: number, k: { amount: number }) => t + k.amount, 0);
+    expect(total).toBeCloseTo(line?.amount ?? 0, 2);
+  });
+
+  it("explains the US fortnight to 14 November 2026, to the cent", () => {
+    const index = US_FILES.indexOf("payroll_2026-11-01_to_2026-11-14.csv");
+    const { summary } = usSummaries[index - 1]!;
+    const { drivers } = summary;
+
+    expect(drivers.start).toBeCloseTo(157_038.2, 2);
+    expect(drivers.end).toBeCloseTo(171_437.42, 2);
+    expect(drivers.change).toBeCloseTo(14_399.22, 2);
+
+    // Commission is the only `bonus_commission` column that moved, and the
+    // line names it.
+    const variable = lineOf(summary, "bonus_commission");
+    expect(variable?.amount).toBeCloseTo(10_446.59, 2);
+    expect(variable?.keys.map((k: { key: string }) => k.key)).toEqual(["Commission"]);
+
+    expect(lineOf(summary, "overtime")?.amount).toBeCloseTo(2_525.63, 2);
+    expect(lineOf(summary, "employer_costs")?.amount).toBeCloseTo(1_427.0, 2);
+    // Base did not move at all, so there is no line for it.
+    expect(lineOf(summary, "base")).toBeUndefined();
+
+    expect(lineOf(summary, "other")).toBeUndefined();
+    expect(sumLines(summary)).toBeCloseTo(14_399.22, 2);
+  });
+
+  /**
+   * **Across every comparison in both years**, which is the assertion that
+   * would catch a line the engine forgets on a register nobody wrote a test
+   * for. 11 Australian comparisons and 47 US ones, each reconciling to its own
+   * `totalEmploymentCost`.
+   */
+  it("adds up on all 58 comparisons in both years", () => {
+    for (const [i, run] of [...auRuns, ...usSummaries].entries()) {
+      expect(sumLines(run.summary), `comparison ${i} does not reconcile`).toBeCloseTo(
+        run.summary.totalEmploymentCost.absolute,
+        2,
+      );
+      expect(run.summary.drivers.change).toBeCloseTo(run.summary.totalEmploymentCost.absolute, 2);
+    }
+  });
+
+  /**
+   * **A deduction is never a line.** PAYG withholding moved 35,319.00 between
+   * February and March and employee super sacrifice is in the register too;
+   * both sit *inside* gross, so a line for either would count the same money
+   * twice. This is what the old component chart did.
+   */
+  it("never raises a line for money that is already inside gross", () => {
+    const ids = new Set<string>(auRuns[7]!.summary.drivers.lines.map((l) => l.id));
+    for (const forbidden of ["income_tax", "other_deduction", "retirement_employee"]) {
+      expect(ids.has(forbidden)).toBe(false);
+    }
+    // And no quantity: overtime *hours* moved 274.50 in the same month.
+    const keys = auRuns[7]!.summary.drivers.lines.flatMap((l) =>
+      l.keys.map((k: { key: string }) => k.key),
+    );
+    expect(keys).not.toContain("Overtime Hours");
+  });
+
+  /**
+   * **The chart that looked like an explanation, restricted to what it can say.**
+   *
+   * Review step 3 offered two ways out — replace the component chart or
+   * restrict it to earnings — and this is the restriction. `componentBreakdown`
+   * carries a `category` on every entry, so the Dashboard filters it to
+   * `EARNING_CATEGORIES` and the bars then add to the **gross** movement, which
+   * is a figure on the page.
+   *
+   * Unrestricted they add to something that is no figure at all: gross, plus
+   * the tax withheld from that gross, plus the employer's cost on top of it.
+   */
+  it("restricts the component chart to earnings, so its bars add to gross", () => {
+    const { summary } = auRuns[7]!;
+    const earningCategories = new Set<string>(EARNING_CATEGORIES);
+
+    const earningsOnly = summary.componentBreakdown
+      .filter((c) => earningCategories.has(c.category))
+      .reduce((t, c) => t + c.totalChange, 0);
+    expect(earningsOnly).toBeCloseTo(summary.totalGross.absolute, 2);
+    expect(earningsOnly).toBeCloseTo(99_755.21, 2);
+
+    const everyMoneyColumn = summary.componentBreakdown.reduce((t, c) => t + c.totalChange, 0);
+    expect(Math.abs(everyMoneyColumn - summary.totalGross.absolute)).toBeGreaterThan(1);
+    expect(Math.abs(everyMoneyColumn - summary.totalNet.absolute)).toBeGreaterThan(1);
+    expect(Math.abs(everyMoneyColumn - summary.totalEmploymentCost.absolute)).toBeGreaterThan(1);
   });
 });

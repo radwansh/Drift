@@ -12,6 +12,7 @@ import { Button, EmptyState, Notice, PageHeader } from "@/components/cv";
 import { PeriodSelector } from "@/components/dashboard/period-selector";
 import { AiSummaryBanner } from "@/components/dashboard/ai-summary-banner";
 import { KpiCards } from "@/components/dashboard/kpi-cards";
+import { DriverBridgePanel } from "@/components/dashboard/driver-bridge-panel";
 import { VarianceDistributionChart } from "@/components/dashboard/variance-distribution-chart";
 import { ComponentBreakdown } from "@/components/dashboard/component-breakdown";
 import { AnomalyFlagsPanel } from "@/components/dashboard/anomaly-flags-panel";
@@ -172,6 +173,13 @@ export default function DashboardPage() {
       {errorNotice}
 
       <KpiCards summary={summary} currency={currency} previousLabel={previousLabel} />
+
+      <DriverBridgePanel
+        drivers={summary.drivers}
+        currency={currency}
+        previousLabel={previousLabel}
+        currentLabel={currentLabel}
+      />
 
       <div className="grid grid-cols-1 items-stretch gap-6 xl:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
         {narrative && <AiSummaryBanner narrative={narrative} source="rules" />}

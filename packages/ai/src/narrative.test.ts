@@ -27,6 +27,32 @@ function makeSummary(overrides: Partial<AggregatedSummary> = {}): AggregatedSumm
     },
     increasesTotal: 18_000,
     decreasesTotal: -3000,
+    /**
+     * Review PR 9.1. The lines sum to `totalEmploymentCost.absolute`, which is
+     * the bridge's one hard property, so a fixture has to honour it too: a
+     * narrative told the cost rose 22,500 by a decomposition adding to
+     * something else would be testing against a register that cannot exist.
+     */
+    drivers: {
+      basis: "tec" as const,
+      start: 432_692.3,
+      end: 455_192.3,
+      change: 22_500,
+      lines: [
+        {
+          id: "base" as const,
+          label: "Base pay",
+          amount: 19_500,
+          keys: [{ key: "gross_salary", amount: 19_500 }],
+        },
+        {
+          id: "bonus_commission" as const,
+          label: "Bonus and commission",
+          amount: 3000,
+          keys: [{ key: "bonus", amount: 3000 }],
+        },
+      ],
+    },
     incompleteTotals: { grossMissing: 0, netMissing: 0 },
     employeesAffected: { total: 100, increased: 30, decreased: 10, unchanged: 60 },
     newEmployees: 3,
