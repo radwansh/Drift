@@ -103,6 +103,7 @@ function makeSummary(overrides: Partial<AggregatedSummary> = {}): AggregatedSumm
         changePercentage: 31.25,
       },
     ],
+    exposure: { total: 0, byType: [], counted: 0, uncounted: 0 },
     anomalies: [
       {
         employeeId: "E123",
@@ -110,6 +111,7 @@ function makeSummary(overrides: Partial<AggregatedSummary> = {}): AggregatedSumm
         type: "large_change_no_explanation",
         severity: "warning",
         description: "Net changed by 45% but no individual component changed",
+        exposure: null,
       },
     ],
     ...overrides,
@@ -138,6 +140,7 @@ describe("generateNarrative", () => {
           type: "duplicate_employee",
           severity: "critical",
           description: "Duplicate employee record detected",
+          exposure: null,
         },
       ],
     });

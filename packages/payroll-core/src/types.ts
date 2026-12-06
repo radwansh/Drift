@@ -43,6 +43,103 @@ export interface EmployeeRecord {
   fte?: number | null;
 }
 
+/**
+ * **What a flag puts at stake** (review PR 9.3).
+ *
+ * An anomaly was `{ type, severity, description }` and carried no amount, so
+ * nothing on any screen could say how much money a finding was about. None of
+ * the seven planted Australian mistakes was costed anywhere, and the three that
+ * are overpayments come to 19,885.41 of the year's 31,197.87.
+ *
+ * ## Why `null` rather than `0`
+ *
+ * `amount` is a magnitude, never a signed movement, and a flag with no
+ * defensible figure carries `exposure: null`. Zero would be summed into the
+ * "to check before approval" total and read as "nothing at stake", which is a
+ * claim; `null` is counted separately and reported as "and N more with no
+ * amount". The flags that legitimately have none are the ones that are not
+ * about money leaving: a net movement (which is a movement, and whose base
+ * component is already valued by its own flag), a new or removed component, and
+ * `employer_contribution_missing`, which is a **mapping** gap — the employer
+ * column is unmapped, not unpaid, and nobody owes the employee contribution.
+ *
+ * ## Why `basis` is a sentence and not a code
+ *
+ * The same `base_rate_change` type is raised by two rules with two measures —
+ * the rate move times the hours for an hourly register, the change in base pay
+ * for one with no hours column — so a reader needs to be told which figure they
+ * are looking at. It is also what keeps the total checkable: an amount whose
+ * meaning is not stated is an amount nobody can verify.
+ */
+export interface FlagExposure {
+  /** Money at stake, always positive. */
+  amount: number;
+  /** What the figure is, in words: "the rise in base pay", not a code. */
+  basis: string;
+  /**
+   * **Whether this amount belongs in an approval total.**
+   *
+   * Two different things get an amount under review PR 9.3 and only one of them
+   * is money anybody might owe:
+   *
+   *   - `true` — a **claim**. Something is wrong and this is its size: a
+   *     duplicate payment, pay after a termination date, overtime paid to an
+   *     exempt employee, a stopped employer match, a negative net, a part
+   *     period paid as a whole one, a super shortfall, withholding above a
+   *     statutory maximum.
+   *   - `false` — a **measurement**. A figure worth printing on the finding
+   *     and wrong to add up: `base_rate_change` is the one case today. The
+   *     review's item 1 asks for "the change in base" on a base change, and it
+   *     is the right number to show beside the movement.
+   *
+   *     A base movement is the **size of a step**, not an amount of money, and
+   *     the Australian fiscal year has both ways that goes wrong. QH-1020's
+   *     hourly rate was keyed as 64.50 instead of 46.50 for two months and
+   *     then corrected: the register shows a step up of 2,964.00 in November,
+   *     a December at the wrong rate with no step at all, and a step down of
+   *     2,657.72 in January. The real overpayment is 6,712.08, which is
+   *     neither step and is not derivable from either — Clarivo cannot know
+   *     46.50 was the right rate. QH-1004's doubled February is the other way:
+   *     the money is already counted once as `possible_duplicate_payment`, and
+   *     March's step down of 13,173.33 would count it a second time. Summing
+   *     a year's base movements is adding up steps, not money.
+   *
+   * So the amount is kept and the total is not polluted. A screen that wants
+   * the figure reads `amount`; a screen that adds up reads `counted` first.
+   */
+  counted: boolean;
+}
+
+/**
+ * **What is open to check, in money** (review PR 9.3).
+ *
+ * The sum the Dashboard's "To check before approval" tile leads with, plus the
+ * two things that keep it honest: a split by flag type, so a reader can see
+ * what the total is made of, and a count of the flags that carry no amount, so
+ * a total of 13,173.33 beside eleven other findings does not read as
+ * "13,173.33 is all of it".
+ *
+ * **Open means warning or critical.** An `info` flag has been explained —
+ * a life event, a variable-pay pattern, a company-wide note — and its money is
+ * not at stake. Counting those would put every first and final pay of the
+ * period into the approval total.
+ */
+export interface ExposureSummary {
+  /** The sum of every open flag's amount that is `counted`. */
+  total: number;
+  /** Per flag type, largest amount first. `counted` types only. */
+  byType: Array<{ type: string; amount: number; count: number }>;
+  /** Open flags whose amount is in `total`. */
+  counted: number;
+  /**
+   * Open flags whose amount is **not** in `total` — either none is defensible
+   * or the figure measures a movement rather than a claim (`FlagExposure.
+   * counted`). Counted as findings, never valued at zero: the tile has to be
+   * able to say "13,173.33, and eleven more findings this does not price".
+   */
+  uncounted: number;
+}
+
 /** The five statuses. A stored column, and what every consumer switches on. */
 export type ComparisonStatus = "unchanged" | "increased" | "decreased" | "new" | "departed";
 
@@ -105,6 +202,8 @@ export interface ComparisonOutput {
     type: string;
     severity: "info" | "warning" | "critical";
     description: string;
+    /** Review PR 9.3. Null where no amount is defensible — see `FlagExposure`. */
+    exposure: FlagExposure | null;
   }> | null;
 }
 
@@ -183,6 +282,11 @@ export interface AggregatedSummary {
    * See `driver-bridge.ts` for what lands in `other` and why.
    */
   drivers: DriverBridge;
+  /**
+   * **What is open to check, in money** (review PR 9.3). Summed from the same
+   * `anomalies` list below, so the tile and the panel cannot disagree.
+   */
+  exposure: ExposureSummary;
   /**
    * Employees whose gross or net was absent, so the totals above exclude them.
    * A null figure must never read as zero — that is how a wrong total hides.
@@ -279,5 +383,7 @@ export interface AggregatedSummary {
     type: string;
     severity: "info" | "warning" | "critical";
     description: string;
+    /** Review PR 9.3. Null where no amount is defensible. */
+    exposure: FlagExposure | null;
   }>;
 }

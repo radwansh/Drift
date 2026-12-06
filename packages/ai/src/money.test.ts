@@ -97,6 +97,7 @@ function makeSummary(overrides: Partial<AggregatedSummary> = {}): AggregatedSumm
     companyNotes: [],
     departmentBreakdown: [],
     topMovers: [],
+    exposure: { total: 0, byType: [], counted: 0, uncounted: 0 },
     anomalies: [],
     ...overrides,
   };

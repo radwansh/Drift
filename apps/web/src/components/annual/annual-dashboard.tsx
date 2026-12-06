@@ -20,6 +20,7 @@ import { AnnualStatutory } from "@/components/annual/annual-statutory";
 // Review PR 5.8: the stored Payday Super position. Renders nothing for a
 // company whose periods the check does not run for.
 import { AnnualSuper } from "@/components/annual/annual-super";
+import { AnnualExceptions } from "@/components/annual/annual-exceptions";
 import { AnnualHeadcountChart } from "@/components/annual/annual-headcount-chart";
 import { AnnualCategories } from "@/components/annual/annual-categories";
 import { AnnualAbsences } from "@/components/annual/annual-absences";
@@ -299,6 +300,14 @@ export function AnnualDashboard({
             what the register's own qualifying earnings imply.
           */}
           <AnnualSuper year={year} currency={summary.currency} />
+
+          {/*
+            Review PR 9.3 item 4. Directly below the super panel, which is one
+            of its three sources: the panel above is the whole superannuation
+            position, period by period, and this is where its called shortfall
+            is added to everything else the year has open.
+          */}
+          <AnnualExceptions year={year} currency={summary.currency} />
 
           <AnnualYoY summary={summary} />
 

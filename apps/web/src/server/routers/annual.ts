@@ -56,6 +56,8 @@ import { buildAnnualWorkbook, annualWorkbookSheets } from "../export/annual-work
 import { limitInsightGeneration } from "../rate-limit";
 // Review PR 5.8: the stored Payday Super check, read back for the panel.
 import { readSuperCompliance, countPeriodsWithoutCheck } from "../payday-super";
+import { readAnnualExceptions } from "../annual-exceptions";
+import { resolveEmployeeFileScope } from "../employee-file/scope";
 import { countryOfSettings } from "../company-jurisdiction";
 
 const PeriodTypeSchema = z.enum(["monthly", "weekly", "bi_monthly", "bi_weekly"]);
@@ -1331,6 +1333,53 @@ export const annualRouter = router({
          * is the only honest answer. Re-uploading it fills it in.
          */
         uncheckedPeriods: unchecked,
+      };
+    }),
+
+  /**
+   * **"Exceptions this year"** (review PR 9.3 item 4).
+   *
+   * A `payDetailProcedure`, and the one place in this router where that is the
+   * stricter choice rather than the matching one: the table names individuals
+   * and puts a figure on each, which is reading an individual's pay detail. The
+   * super panel beside it is a `memberProcedure` because a compliance position
+   * is the company's; a list of who was overpaid and by how much is not.
+   *
+   * It costs its own round trips — the scope batch, one snapshot read, the
+   * super pair, and at most one `readUsYearToDate` per tax year in range — and
+   * is deliberately outside `getSummary`, which `annual-router.test.ts` pins at
+   * exactly two. Folding it in would fail that assertion rather than quietly
+   * cost four requests on every dashboard view.
+   *
+   * The scope comes from the **Employee File's** resolver, not the annual
+   * engine's, because the figures come from the Employee File's engine: one
+   * answer about which periods, which cadence and which currency, so the year
+   * table and a person's own file cannot disagree about a finding.
+   */
+  getExceptions: payDetailProcedure
+    .input(
+      z.object({
+        year: z.number().int().min(2000).max(2100),
+        currency: CurrencyCodeSchema.optional(),
+        periodType: PeriodTypeSchema.optional(),
+      }),
+    )
+    .query(async ({ ctx, input }) => {
+      const scope = await resolveEmployeeFileScope(ctx, {
+        year: input.year,
+        range: "full_year",
+        currency: input.currency,
+        periodType: input.periodType,
+      });
+      const exceptions = await readAnnualExceptions(ctx, scope);
+      return {
+        ...exceptions,
+        year: scope.fiscalYear,
+        label: scope.label,
+        currency: scope.currency,
+        periodType: scope.periodType,
+        /** Slots of the year with no upload. Every total is a floor without them. */
+        slotsWithoutUpload: scope.expected.length - scope.coveredSlotIndexes.length,
       };
     }),
 

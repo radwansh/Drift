@@ -36,11 +36,39 @@ describe("aggregateResults", () => {
 
   it("counts employee statuses correctly", () => {
     const results: ComparisonOutput[] = [
-      makeComparison({ employeeExternalId: "1", status: "increased", netDelta: 500, previousComponents: { salary: 5000 }, currentComponents: { salary: 5500 } }),
-      makeComparison({ employeeExternalId: "2", status: "decreased", netDelta: -300, previousComponents: { salary: 5000 }, currentComponents: { salary: 4700 } }),
-      makeComparison({ employeeExternalId: "3", status: "unchanged", netDelta: 0, previousComponents: { salary: 5000 }, currentComponents: { salary: 5000 } }),
-      makeComparison({ employeeExternalId: "4", status: "new", previousComponents: {}, currentComponents: { salary: 4000 } }),
-      makeComparison({ employeeExternalId: "5", status: "departed", previousComponents: { salary: 4000 }, currentComponents: {} }),
+      makeComparison({
+        employeeExternalId: "1",
+        status: "increased",
+        netDelta: 500,
+        previousComponents: { salary: 5000 },
+        currentComponents: { salary: 5500 },
+      }),
+      makeComparison({
+        employeeExternalId: "2",
+        status: "decreased",
+        netDelta: -300,
+        previousComponents: { salary: 5000 },
+        currentComponents: { salary: 4700 },
+      }),
+      makeComparison({
+        employeeExternalId: "3",
+        status: "unchanged",
+        netDelta: 0,
+        previousComponents: { salary: 5000 },
+        currentComponents: { salary: 5000 },
+      }),
+      makeComparison({
+        employeeExternalId: "4",
+        status: "new",
+        previousComponents: {},
+        currentComponents: { salary: 4000 },
+      }),
+      makeComparison({
+        employeeExternalId: "5",
+        status: "departed",
+        previousComponents: { salary: 4000 },
+        currentComponents: {},
+      }),
     ];
 
     const result = aggregateResults(results);
@@ -81,7 +109,12 @@ describe("aggregateResults", () => {
     expect(result.totalPayrollVariance.absolute).toBe(0);
     expect(result.totalPayrollVariance.percentage).toBe(0);
     expect(result.totalNet).toEqual({ previous: 8000, current: 8000, absolute: 0, percentage: 0 });
-    expect(result.totalGross).toEqual({ previous: 10_000, current: 10_000, absolute: 0, percentage: 0 });
+    expect(result.totalGross).toEqual({
+      previous: 10_000,
+      current: 10_000,
+      absolute: 0,
+      percentage: 0,
+    });
   });
 
   /**
@@ -196,9 +229,30 @@ describe("aggregateResults", () => {
     const results: ComparisonOutput[] = [
       // Bucketing is against each employee's own previous net, so these need
       // net populated — the component values alone no longer stand in for it.
-      makeComparison({ status: "increased", netDelta: 1500, previousNet: 5000, currentNet: 6500, previousComponents: { salary: 5000 }, currentComponents: { salary: 6500 } }),
-      makeComparison({ status: "decreased", netDelta: -1000, previousNet: 5000, currentNet: 4000, previousComponents: { salary: 5000 }, currentComponents: { salary: 4000 } }),
-      makeComparison({ status: "unchanged", netDelta: 0, previousNet: 5000, currentNet: 5000, previousComponents: { salary: 5000 }, currentComponents: { salary: 5000 } }),
+      makeComparison({
+        status: "increased",
+        netDelta: 1500,
+        previousNet: 5000,
+        currentNet: 6500,
+        previousComponents: { salary: 5000 },
+        currentComponents: { salary: 6500 },
+      }),
+      makeComparison({
+        status: "decreased",
+        netDelta: -1000,
+        previousNet: 5000,
+        currentNet: 4000,
+        previousComponents: { salary: 5000 },
+        currentComponents: { salary: 4000 },
+      }),
+      makeComparison({
+        status: "unchanged",
+        netDelta: 0,
+        previousNet: 5000,
+        currentNet: 5000,
+        previousComponents: { salary: 5000 },
+        currentComponents: { salary: 5000 },
+      }),
     ];
 
     const result = aggregateResults(results);
@@ -272,7 +326,9 @@ describe("aggregateResults", () => {
       makeComparison({
         employeeExternalId: "1",
         employeeName: "Alice",
-        anomalyFlags: [{ type: "test", severity: "critical", description: "Critical issue" }],
+        anomalyFlags: [
+          { type: "test", severity: "critical", description: "Critical issue", exposure: null },
+        ],
       }),
     ];
 

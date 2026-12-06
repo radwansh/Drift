@@ -3699,3 +3699,170 @@ describe("PR 9.1: why the pay run cost what it did", () => {
     expect(keys).toContain("Employer Social Security");
   });
 });
+
+/**
+ * Review PR 9.3: every exception says how much money is at stake.
+ *
+ * The acceptance is three figures, and each is checked against the thing that
+ * actually prints it: the Dashboard tile reads `summary.exposure`, the annual
+ * table reads `annual.getExceptions`.
+ */
+describe("PR 9.3: what each exception costs", () => {
+  /**
+   * Both year reports, read once. `getExceptions` builds an Employee File per
+   * employee — 53 of them for the Australian year and 46 for the US one — so
+   * calling it per assertion spent five of these where two will do, and the
+   * last test, which needed both, ran long enough to trip the 30s timeout
+   * whenever the machine was busy.
+   */
+  let auReport: Awaited<ReturnType<ReturnType<typeof annualCaller>["getExceptions"]>>;
+  let usReport: typeof auReport;
+
+  beforeAll(async () => {
+    auReport = await annualCaller().getExceptions({ year: 2026 });
+    usReport = await annualCaller(US_USER).getExceptions({ year: 2026 });
+  }, 120_000);
+
+  it("prices the Australian February tile at the duplicate payment, to the cent", () => {
+    // auRuns[6] is the January → February 2027 pair, where QH-1004's salary
+    // was paid twice. The review's acceptance: "the tile is at least
+    // 13,173.33". It is exactly that, because the duplicate is the only
+    // priced finding in the pair.
+    const { summary } = auRuns[6]!;
+    expect(summary.exposure.total).toBeGreaterThanOrEqual(13173.33);
+    expect(summary.exposure.total).toBeCloseTo(13173.33, 2);
+    expect(summary.exposure.byType).toEqual([
+      { type: "possible_duplicate_payment", amount: 13173.33, count: 1 },
+    ]);
+    // The pay above a normal month, not the whole month: one of the two
+    // payments was due.
+    expect(summary.exposure.counted).toBe(1);
+  });
+
+  it("keeps the size of a base movement off the total", () => {
+    /**
+     * The March pair holds the *reversal* of the same duplicate: base pay
+     * falls 13,173.33 as February's double unwinds. Counting it would charge
+     * the company twice for one overpayment, which is why
+     * `FlagExposure.counted` is false for a base movement — the flag keeps the
+     * figure and the total does not take it.
+     */
+    const { results, summary } = auRuns[7]!;
+    const fall = results
+      .find((r) => r.employeeExternalId === "QH-1004")
+      ?.anomalyFlags?.find((f) => f.type === "base_rate_change");
+    expect(fall?.exposure?.amount).toBeCloseTo(13173.33, 2);
+    expect(fall?.exposure?.counted).toBe(false);
+    expect(summary.exposure.total).toBe(0);
+    expect(summary.exposure.uncounted).toBeGreaterThan(0);
+  });
+
+  it("adds up the Australian year, with the uncertain super named apart", () => {
+    const report = auReport;
+    // The acceptance, exactly: 10,584.31 called by the check plus 728.15 that
+    // rests on whether leave loading counts towards qualifying earnings.
+    expect(report.totals.super).toBeCloseTo(10584.31, 2);
+    expect(report.uncertain.super).toBeCloseTo(728.15, 2);
+    // Together they are the answer key's 11,312.46 of unpaid super — and the
+    // headline is the certain half, because adding the second would settle a
+    // question the ATO's draft guidance has not.
+    expect(report.totals.super + report.uncertain.super).toBeCloseTo(11312.46, 2);
+    expect(report.totals.total).toBeCloseTo(23757.64, 2);
+    expect(report.totals.total).toBe(report.totals.flags + report.totals.super);
+
+    const group = (type: string) => report.groups.find((g) => g.type === type);
+    // QH-1004's duplicate reaches the year table, which it could not before:
+    // `buildEmployeeFlags` never passed the series to the detector, so
+    // `checkDuplicatePayment` returned on `sample.length < 2` for every pair
+    // and the Employee File — the one view holding the whole year — was the
+    // only one that could not see a month's salary paid twice.
+    expect(group("possible_duplicate_payment")?.amount).toBeCloseTo(13173.33, 2);
+    expect(group("possible_duplicate_payment")?.worst[0]?.externalId).toBe("QH-1004");
+    expect(report.totals.flags).toBeCloseTo(13173.33, 2);
+
+    // The uncertain super is a row in the table with its figure, marked out of
+    // the total — not folded in and not dropped.
+    expect(group("super_guarantee_uncertain")?.inTotal).toBe(false);
+    expect(group("super_guarantee_uncertain")?.amount).toBeCloseTo(728.15, 2);
+    expect(group("super_guarantee_shortfall")?.inTotal).toBe(true);
+
+    /**
+     * The base movements are listed **with** their figures and none of it is in
+     * the total: a group is wholly in or wholly out, because
+     * `FlagExposure.counted` is a property of the rule. Printing a dash there
+     * would hide a number the reader wants; adding it would double-count
+     * QH-1004's duplicate (February's rise is already priced, and March's fall
+     * is the same money) and would still miss QH-1020's 6,712.08, which is
+     * neither of its two steps.
+     */
+    const movements = group("base_rate_change");
+    expect(movements?.inTotal).toBe(false);
+    expect(movements?.unquantified).toBe(0);
+    expect(movements?.amount).toBeGreaterThan(0);
+    expect(movements?.worst.map((w) => w.externalId)).toContain("QH-1004");
+    // None of it reaches the headline, which is the duplicate plus the super.
+    expect(report.totals.total).toBeCloseTo(23757.64, 2);
+
+    // Every period of this year has a stored check, so the super figure is not
+    // a floor for that reason.
+    expect(report.uncheckedSuperPeriods).toBe(0);
+  });
+
+  it("adds up the US year above the review's floor, with every part traceable", () => {
+    const report = usReport;
+    const group = (type: string) => report.groups.find((g) => g.type === type);
+
+    // The acceptance: "at least 12,746.54".
+    expect(report.totals.total).toBeGreaterThanOrEqual(12746.54);
+    expect(report.totals.total).toBeCloseTo(17921.27, 2);
+
+    /**
+     * Each of the review's four parts, and why two read higher than the
+     * figures it quotes:
+     *
+     *   - **Paid after termination, 4,862.15 → 6,057.28.** The review's own
+     *     item 1 defines this exposure as "gross plus employer cost for the
+     *     periods after the date". PO-0218's two periods are 2,358.98 and
+     *     2,503.17 of gross — the quoted 4,862.15 exactly — and 1,195.13 of
+     *     employer cost on top.
+     *   - **Social Security above the base, 3,979.60 → 7,959.20.** The review
+     *     quotes the employee half. `UsStatutoryReport.totals.over` counts both
+     *     deliberately: the employee's was withheld from them and the
+     *     employer's was paid on top, and the employer reclaims both.
+     */
+    expect(group("paid_after_termination")?.amount).toBeCloseTo(6057.28, 2);
+    expect(group("paid_after_termination")?.worst[0]?.externalId).toBe("PO-0218");
+    expect(group("exempt_overtime")?.amount).toBeCloseTo(3313.44, 2);
+    expect(group("employer_match_stopped")?.amount).toBeCloseTo(591.35, 2);
+    expect(group("social_security_over_maximum")?.amount).toBeCloseTo(3979.6, 2);
+    expect(group("employer_social_security_over_maximum")?.amount).toBeCloseTo(3979.6, 2);
+    expect(report.totals.statutory).toBeCloseTo(7959.2, 2);
+
+    /**
+     * The statutory half is run **per period and `over` summed**, never
+     * `overYearToDate` off the last register: `runUsStatutoryCheck` iterates
+     * the rows it is given, so reading the final period alone would miss every
+     * employee who crossed a limit and then left. Six periods carry a share of
+     * PO-0101's excess and they add to the cumulative figure exactly once.
+     */
+    expect(group("social_security_over_maximum")?.flags).toBe(6);
+    expect(group("social_security_over_maximum")?.employees).toBe(1);
+
+    // 9–22 Aug 2026 is missing on purpose, and it is the fortnight PO-0101
+    // actually crosses the wage base in — so the figure is a floor and says so.
+    expect(report.incomplete).toBe(true);
+    expect(report.statutoryNote).toContain("not uploaded");
+    expect(report.slotsWithoutUpload).toBeGreaterThan(0);
+  });
+
+  it("says nothing about Australian super on the US year, and nothing about US limits on the Australian one", () => {
+    // Two gates, each the engine's own: `readSuperCompliance` stores
+    // `not_australian` for every US period, and `runUsStatutoryCheck` is not
+    // called at all for a company Clarivo does not read as American.
+    expect(usReport.totals.super).toBe(0);
+    expect(usReport.uncertain.super).toBe(0);
+
+    expect(auReport.totals.statutory).toBe(0);
+    expect(auReport.statutoryNote).toBeNull();
+  });
+});

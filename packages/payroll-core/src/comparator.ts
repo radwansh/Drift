@@ -185,6 +185,7 @@ function applyLifeEvent(
     current !== null && opts.currentPeriod !== undefined
       ? detectPaidAfterTermination(current, opts.currentPeriod, {
           formatMoney: opts.formatMoney,
+          categoryOf: opts.categoryOf,
         })
       : null;
   if (paidAfter !== null) {
@@ -192,6 +193,17 @@ function applyLifeEvent(
       type: "paid_after_termination",
       severity: paidAfter.severity,
       description: paidAfter.description,
+      /**
+       * **Gross plus the employer cost on the same row** (review PR 9.3), the
+       * review's own basis: the person was paid after the date and the
+       * employer paid on top of it. On the US year PO-0105's two periods after
+       * 18 July come to 4,862.15 of gross.
+       */
+      exposure: {
+        amount: paidAfter.gross + paidAfter.employerCost,
+        basis: "gross and employer cost paid after the termination date",
+        counted: true,
+      },
     });
   }
 
@@ -202,7 +214,13 @@ function applyLifeEvent(
   const rewritten = flags.map((flag) => {
     if (flag.severity === "critical") return flag;
     if (!MOVEMENT_FLAGS.has(flag.type)) return flag;
-    return { type: flag.type, severity: "info" as const, description: note };
+    /**
+     * **The exposure goes with the warning** (review PR 9.3). A life event
+     * explains the movement, so there is no money to check: leaving the figure
+     * on a downgraded flag would put an explained first or final pay into the
+     * approval total, which is the opposite of what the downgrade says.
+     */
+    return { type: flag.type, severity: "info" as const, description: note, exposure: null };
   });
 
   return [...rewritten, ...extra];
