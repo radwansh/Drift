@@ -2,14 +2,11 @@ import { z } from "zod";
 import { TRPCError } from "@trpc/server";
 import { sql } from "drizzle-orm";
 import { employeeFileAccessLog } from "@saas/db";
-import {
-  assignSlot,
-  buildEmployeeFile,
-  type EmployeeSnapshotRow,
-} from "@saas/payroll-core";
+import { assignSlot, buildEmployeeFile, type EmployeeSnapshotRow } from "@saas/payroll-core";
 import { formatMoney } from "@/components/annual/annual-utils";
 import { payDetailProcedure, router, type MemberContext } from "../trpc";
 import { parseRows, Numeric, IntLike, toIsoDate } from "../parse-rows";
+import { SnapshotRowSchema, toSnapshotRows } from "../employee-file/snapshots";
 import {
   CurrencyCodeSchema,
   PeriodTypeSchema,
@@ -96,56 +93,7 @@ const DimensionValueRowSchema = z.object({
   value: z.string(),
 });
 
-const SnapshotRowSchema = z.object({
-  id: z.string(),
-  payrollPeriodId: z.string(),
-  employeeExternalId: z.string(),
-  employeeName: z.string(),
-  department: z.string().nullable(),
-  grossSalary: Numeric,
-  netSalary: Numeric,
-  currencyCode: z.string(),
-  components: z.unknown(),
-  hireDate: z.union([z.string(), z.date()]).transform(toIsoDate).nullable(),
-  terminationDate: z.union([z.string(), z.date()]).transform(toIsoDate).nullable(),
-  fte: Numeric.nullable(),
-  dimensions: z.unknown(),
-});
-
 const ExistenceRowSchema = z.object({ periods: IntLike });
-
-/**
- * `components` and `dimensions` are jsonb, so what comes back is already parsed
- * but untyped. Values may be numbers, numeric strings, or `null` for a blank
- * cell — and a blank cell is **absent, never 0**: coalescing it would read as a
- * removed component and make "received overtime" true for everyone.
- */
-function toComponentMap(raw: unknown): Record<string, number | null> {
-  if (raw === null || typeof raw !== "object") return {};
-  const out: Record<string, number | null> = {};
-  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
-    if (value === null || value === undefined || value === "") {
-      out[key] = null;
-      continue;
-    }
-    const n = Number(value);
-    // A non-numeric cell (a cost-centre code mapped as a component) is absent
-    // rather than 0, for the same reason: a real figure in the bridge for every
-    // employee is worse than a declared gap.
-    out[key] = Number.isFinite(n) ? n : null;
-  }
-  return out;
-}
-
-function toDimensionMap(raw: unknown): Record<string, string> {
-  if (raw === null || typeof raw !== "object") return {};
-  const out: Record<string, string> = {};
-  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
-    if (value === null || value === undefined) continue;
-    out[key] = String(value);
-  }
-  return out;
-}
 
 /** Dimension values per key, capped so a high-cardinality key degrades. */
 const DIMENSION_VALUE_LIMIT = 50;
@@ -338,8 +286,7 @@ export const employeeFileRouter = router({
        */
       const baseIdSet = new Set(baseIdList);
       const latestIds = scope.latestSlotPeriodIds.filter((id) => baseIdSet.has(id));
-      const currentlyEmployedKnown =
-        latestIds.length > 0 || scope.latestSlotPeriodIds.length === 0;
+      const currentlyEmployedKnown = latestIds.length > 0 || scope.latestSlotPeriodIds.length === 0;
       const currentlyEmployed =
         latestIds.length === 0
           ? scope.latestSlotPeriodIds.length === 0
@@ -418,8 +365,7 @@ export const employeeFileRouter = router({
       if (input.hasFlag === "duplicate") having.push(sql`(${hasDuplicate})`);
       if (input.scope === "paid_in_range") having.push(sql`(${paidInRange})`);
       if (input.scope === "currently_employed") having.push(sql`(${currentlyEmployed})`);
-      const flagFilter =
-        having.length > 0 ? sql`HAVING ${sql.join(having, sql` AND `)}` : sql``;
+      const flagFilter = having.length > 0 ? sql`HAVING ${sql.join(having, sql` AND `)}` : sql``;
 
       /**
        * Default sort is "critical first, then name", and the column header says
@@ -511,11 +457,13 @@ export const employeeFileRouter = router({
                 ${searchFilter}
                 ${departmentFilter}
               GROUP BY r.employee_external_id
-              ${input.hasFlag === "critical"
-                ? sql`HAVING (${criticalFlagCount}) > 0`
-                : input.hasFlag === "duplicate"
-                  ? sql`HAVING (${hasDuplicate})`
-                  : sql``}
+              ${
+                input.hasFlag === "critical"
+                  ? sql`HAVING (${criticalFlagCount}) > 0`
+                  : input.hasFlag === "duplicate"
+                    ? sql`HAVING (${hasDuplicate})`
+                    : sql``
+              }
             ) counted
           `),
           ctx.db.execute(sql`
@@ -806,24 +754,7 @@ export const employeeFileRouter = router({
         throw new TRPCError({ code: "NOT_FOUND", message: "Employee not found" });
       }
 
-      // `Number(string)` happens here, once per value, on the way in. The
-      // engine works in `number` throughout; nothing goes back out, because the
-      // feature is read-only.
-      const rows: EmployeeSnapshotRow[] = parsed.map((row) => ({
-        id: row.id,
-        payrollPeriodId: row.payrollPeriodId,
-        employeeExternalId: row.employeeExternalId,
-        employeeName: row.employeeName,
-        department: row.department,
-        gross: row.grossSalary,
-        net: row.netSalary,
-        currency: row.currencyCode,
-        components: toComponentMap(row.components),
-        hireDate: row.hireDate,
-        terminationDate: row.terminationDate,
-        fte: row.fte,
-        dimensions: toDimensionMap(row.dimensions),
-      }));
+      const rows: EmployeeSnapshotRow[] = toSnapshotRows(parsed);
 
       return {
         scope: scopeResponse(scope),

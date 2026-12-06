@@ -12,6 +12,8 @@ import { Button, EmptyState, Notice, PageHeader } from "@/components/cv";
 import { PeriodSelector } from "@/components/dashboard/period-selector";
 import { AiSummaryBanner } from "@/components/dashboard/ai-summary-banner";
 import { KpiCards } from "@/components/dashboard/kpi-cards";
+import { DriverBridgePanel } from "@/components/dashboard/driver-bridge-panel";
+import { ToCheckPanel } from "@/components/dashboard/to-check-panel";
 import { VarianceDistributionChart } from "@/components/dashboard/variance-distribution-chart";
 import { ComponentBreakdown } from "@/components/dashboard/component-breakdown";
 import { AnomalyFlagsPanel } from "@/components/dashboard/anomaly-flags-panel";
@@ -173,9 +175,27 @@ export default function DashboardPage() {
 
       <KpiCards summary={summary} currency={currency} previousLabel={previousLabel} />
 
+      {/*
+        The review's KPI order: what it costs, why it moved, then the money to
+        check before anybody approves it.
+      */}
+      <div className="grid grid-cols-1 items-start gap-6 xl:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
+        <DriverBridgePanel
+          drivers={summary.drivers}
+          currency={currency}
+          previousLabel={previousLabel}
+          currentLabel={currentLabel}
+        />
+        <ToCheckPanel
+          exposure={summary.exposure}
+          currency={currency}
+          currentLabel={currentLabel}
+        />
+      </div>
+
       <div className="grid grid-cols-1 items-stretch gap-6 xl:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
         {narrative && <AiSummaryBanner narrative={narrative} source="rules" />}
-        <AnomalyFlagsPanel anomalies={summary.anomalies} />
+        <AnomalyFlagsPanel anomalies={summary.anomalies} currency={currency} />
       </div>
 
       <div className="grid grid-cols-1 items-start gap-6 xl:grid-cols-2">

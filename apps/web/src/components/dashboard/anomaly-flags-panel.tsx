@@ -9,6 +9,7 @@ import {
   type Severity,
 } from "@/components/cv";
 import { Skeleton } from "@/components/ui/skeleton";
+import { formatMoney } from "@/components/annual/annual-utils";
 
 interface AnomalyFlag {
   employeeId: string;
@@ -16,10 +17,20 @@ interface AnomalyFlag {
   type: string;
   severity: Severity;
   description: string;
+  /**
+   * Review PR 9.3. Null where no amount is defensible. `counted` says whether
+   * the amount is in the "To check before approval" total beside this panel —
+   * false for a base movement, which is the size of a step rather than money
+   * anybody owes. Printed either way, and said so when it is not counted, so
+   * the two panels cannot appear to contradict each other.
+   */
+  exposure?: { amount: number; basis: string; counted?: boolean } | null;
 }
 
 interface AnomalyFlagsPanelProps {
   anomalies?: AnomalyFlag[];
+  /** Needed to print an amount; the panel renders without one if omitted. */
+  currency?: string;
 }
 
 /** "net_change_beyond_tolerance" -> "Net change beyond tolerance". Sentence case, no caps. */
@@ -39,7 +50,7 @@ function typeLabel(type: string): string {
  * nowhere, which is a control that lies. Linking a row to the Employee File is a product
  * decision (that page is limited to admins and managers), so it is left for later.
  */
-export function AnomalyFlagsPanel({ anomalies }: AnomalyFlagsPanelProps) {
+export function AnomalyFlagsPanel({ anomalies, currency }: AnomalyFlagsPanelProps) {
   const sorted = anomalies
     ? [...anomalies].sort((a, b) => SEVERITY_ORDER[a.severity] - SEVERITY_ORDER[b.severity])
     : null;
@@ -85,6 +96,22 @@ export function AnomalyFlagsPanel({ anomalies }: AnomalyFlagsPanelProps) {
                 <span className="text-xs leading-4 text-cv-ink-subtle">{typeLabel(flag.type)}</span>
               </div>
               <p className="m-0 text-sm leading-5 text-cv-ink-muted">{flag.description}</p>
+              {/*
+                Review PR 9.3: the amount, with the basis beside it rather than
+                alone. "USD 13,173.33" on a flag means nothing until the reader
+                knows it is base pay above this employee's own median.
+              */}
+              {flag.exposure && currency && (
+                <p className="m-0 text-xs leading-4 text-cv-ink-subtle">
+                  <span className="cv-num text-cv-ink">
+                    {formatMoney(Math.abs(flag.exposure.amount), currency)}
+                  </span>{" "}
+                  &middot; {flag.exposure.basis}
+                  {flag.exposure.counted === false
+                    ? " · a movement to look at, not in the total to check"
+                    : ""}
+                </p>
+              )}
             </li>
           ))}
         </ul>

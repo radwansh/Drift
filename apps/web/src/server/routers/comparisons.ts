@@ -80,6 +80,31 @@ const ResultRowSchema = z.object({
         type: z.string(),
         severity: z.enum(["info", "warning", "critical"]),
         description: z.string(),
+        /**
+         * **A row stored before review PR 9.3 has no `exposure` key**, so it
+         * parses as `null` and reads as "no amount recorded" — which is the
+         * honest answer and the same shape `ai_narrative_source` uses for text
+         * written before migration 0012. The Dashboard's approval total is
+         * computed live by `aggregateResults` from `comparisons.run`, so it is
+         * never short because of an old row; a stored row's exposure is read by
+         * the Detailed View, the workbook and the AI context.
+         */
+        exposure: z
+          .object({
+            amount: z.number(),
+            basis: z.string(),
+            /**
+             * Defaults to **false**, which is the direction that cannot overstate
+             * exposure: a stored flag with no record of whether its amount is a
+             * claim stays out of every money total rather than inflating one. No
+             * such row exists — `exposure` and `counted` shipped together, so a row
+             * either has the whole object or none of it — and this is what happens
+             * if one ever does.
+             */
+            counted: z.boolean().default(false),
+          })
+          .nullish()
+          .transform((value) => value ?? null),
       }),
     )
     .nullable(),
