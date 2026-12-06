@@ -3603,4 +3603,99 @@ describe("PR 9.1: why the pay run cost what it did", () => {
     expect(Math.abs(everyMoneyColumn - summary.totalNet.absolute)).toBeGreaterThan(1);
     expect(Math.abs(everyMoneyColumn - summary.totalEmploymentCost.absolute)).toBeGreaterThan(1);
   });
+
+  /**
+   * **The aggregate half**, which is a different question with a different
+   * shape. 2026 is not 2025's workforce with different numbers on it, so a raw
+   * category delta reads a headcount change as a pay rise: the headcount comes
+   * out first at last year's cost per head, and every other line is stated per
+   * head.
+   *
+   * Over the 22 slot-aligned periods the US years share — 2026 is missing the
+   * register for 9–22 August, so 2025's 23 August period is left out of the
+   * comparator too — every figure below is the review's own acceptance.
+   */
+  it("explains the US year against the one before it, to the cent", async () => {
+    const { yoy } = await annualCaller(US_USER).getSummary({ year: 2026 });
+    const drivers = yoy.drivers!;
+
+    expect(yoy.comparablePeriods).toBe(22);
+    expect(drivers.basis).toBe("tec");
+    expect(drivers.start).toBeCloseTo(3_464_576.97, 2);
+    expect(drivers.end).toBeCloseTo(3_602_310.64, 2);
+    expect(drivers.change).toBeCloseTo(137_733.67, 2);
+
+    const line = (id: DriverLineId) => drivers.lines.find((l) => l.id === id);
+
+    /**
+     * **Headcount comes out first, and it is priced on the figure the panel
+     * prints.** The year-on-year strip shows the mean of the registers' row
+     * counts beside "Cost per head" — 43.5 against 43.41 — so the bridge
+     * divides by that. The mean of the period-end *employed* counts would give
+     * −18,139.15 for the same step, and a reader cannot check a line against a
+     * headcount that is nowhere on the screen.
+     */
+    expect(line("headcount")?.amount).toBeCloseTo(-7_240.5, 2);
+    expect(yoy.previous.headcount).toBeCloseTo(43.5, 2);
+    expect(yoy.current.headcount).toBeCloseTo(43.41, 2);
+
+    expect(line("base")?.amount).toBeCloseTo(105_514.7, 2);
+    expect(line("overtime")?.amount).toBeCloseTo(3_643.44, 2);
+    expect(line("employer_costs")?.amount).toBeCloseTo(15_330.46, 2);
+
+    /**
+     * **The review's grouping is two categories, and the keys carry it.** It
+     * reads "Bonus and retro +14,208.10, Commission +6,277.47" — but Retro Pay
+     * classifies as `other_earning` (rule `one-off-earning`) while Bonus and
+     * Commission are both `bonus_commission`, so the lines cannot be grouped
+     * that way without the classifier lying about one of them. Naming the keys
+     * reproduces the review's split exactly and keeps the categories honest.
+     */
+    const keyOf = (id: DriverLineId, key: string) =>
+      line(id)?.keys.find((k: { key: string }) => k.key === key)?.amount;
+
+    expect(keyOf("bonus_commission", "Bonus")).toBeCloseTo(9_946.9, 2);
+    expect(keyOf("bonus_commission", "Commission")).toBeCloseTo(6_277.47, 2);
+    expect(keyOf("other_earnings", "Retro Pay")).toBeCloseTo(4_261.2, 2);
+    expect(
+      (keyOf("bonus_commission", "Bonus") ?? 0) + (keyOf("other_earnings", "Retro Pay") ?? 0),
+    ).toBeCloseTo(14_208.1, 2);
+
+    // Both sides hold 22 periods, so there is no calendar step.
+    expect(line("calendar")).toBeUndefined();
+
+    /**
+     * **One cent of rounding, and it is in `other` rather than hidden.** Each
+     * line is `(after/HC₁ − before/HC₀) × HC₁` rounded on its own, so seven of
+     * them need not add to the change to the cent before the residual is
+     * taken. It is the same cent the review's own figures carry: 14,208.10 plus
+     * 6,277.47 is 20,485.57 against a category total of 20,485.56. Folding it
+     * into the largest line would make the bridge look tidier and the
+     * arithmetic invisible.
+     */
+    expect(Math.abs(line("other")?.amount ?? 0)).toBeLessThanOrEqual(0.05);
+
+    const sum = drivers.lines.reduce((t, l) => t + l.amount, 0);
+    expect(Math.round(sum * 100) / 100).toBeCloseTo(137_733.67, 2);
+  });
+
+  /**
+   * **A deduction is never a line here either.** Federal income tax, employee
+   * Social Security and the 401(k) deferral all moved between the two years
+   * and all sit inside gross.
+   */
+  it("raises no year-on-year line for money already inside gross", async () => {
+    const { yoy } = await annualCaller(US_USER).getSummary({ year: 2026 });
+    const keys = yoy.drivers!.lines.flatMap((l) => l.keys.map((k: { key: string }) => k.key));
+    for (const inside of [
+      "Federal Income Tax",
+      "Employee Social Security",
+      "401(k) Pre-Tax",
+      "Medical Pre-Tax",
+    ]) {
+      expect(keys).not.toContain(inside);
+    }
+    // The employer side is a cost on top of gross, so it *is* a line.
+    expect(keys).toContain("Employer Social Security");
+  });
 });

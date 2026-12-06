@@ -4,6 +4,8 @@ import { computeYoY } from "./yoy";
 import { monthPeriod, period, pos, neg, qty, monthStart } from "./test-utils";
 import { endOfMonth } from "./dates";
 import type { WarningCode } from "./warnings";
+import { EARNING_CATEGORIES, type Category } from "./types";
+import { classifyComponent } from "./classify";
 
 function summaryFor(overrides: Partial<Parameters<typeof computeSummary>[0]> = {}) {
   return computeSummary({
@@ -28,7 +30,13 @@ describe("computeSummary sign conventions and quantities", () => {
       periodEnd: "2026-01-31",
       gross: 1500,
       net: 1250,
-      components: [pos("Base Salary", 2000), neg("Bonus", 500), pos("Income Tax", 250), qty("Absence Days", 3), pos("Mystery X", 100)],
+      components: [
+        pos("Base Salary", 2000),
+        neg("Bonus", 500),
+        pos("Income Tax", 250),
+        qty("Absence Days", 3),
+        pos("Mystery X", 100),
+      ],
     });
 
     const s = summaryFor({ periods: [jan] });
@@ -43,7 +51,9 @@ describe("computeSummary sign conventions and quantities", () => {
     expect(s.bridge.actual.employeeDeductions).toBe(250);
     expect(s.bridge.actual.net).toBe(1250);
     // Bridge always balances: net === gross - employee deductions - balance
-    expect(s.bridge.actual.gross - s.bridge.actual.employeeDeductions - s.bridge.actual.balance).toBeCloseTo(s.bridge.actual.net, 2);
+    expect(
+      s.bridge.actual.gross - s.bridge.actual.employeeDeductions - s.bridge.actual.balance,
+    ).toBeCloseTo(s.bridge.actual.net, 2);
   });
 
   it("never counts quantities in money totals", () => {
@@ -144,9 +154,27 @@ describe("computeSummary ambiguous components", () => {
 describe("computeSummary category byKey", () => {
   it("sums each component across periods instead of keeping only the last", () => {
     const months = [
-      period({ periodStart: "2026-01-01", periodEnd: "2026-01-31", gross: 1000, net: 800, components: [pos("Base Salary", 1000), pos("Income Tax", 200)] }),
-      period({ periodStart: "2026-02-01", periodEnd: "2026-02-28", gross: 1000, net: 800, components: [pos("Base Salary", 1000), pos("Income Tax", 200)] }),
-      period({ periodStart: "2026-03-01", periodEnd: "2026-03-31", gross: 1000, net: 800, components: [pos("Base Salary", 1000), pos("Income Tax", 200)] }),
+      period({
+        periodStart: "2026-01-01",
+        periodEnd: "2026-01-31",
+        gross: 1000,
+        net: 800,
+        components: [pos("Base Salary", 1000), pos("Income Tax", 200)],
+      }),
+      period({
+        periodStart: "2026-02-01",
+        periodEnd: "2026-02-28",
+        gross: 1000,
+        net: 800,
+        components: [pos("Base Salary", 1000), pos("Income Tax", 200)],
+      }),
+      period({
+        periodStart: "2026-03-01",
+        periodEnd: "2026-03-31",
+        gross: 1000,
+        net: 800,
+        components: [pos("Base Salary", 1000), pos("Income Tax", 200)],
+      }),
     ];
 
     const s = summaryFor({ periods: months });
@@ -258,7 +286,7 @@ describe("computeSummary coverage and warnings", () => {
 
   it("keeps the floor at the currency's own minor unit, not a fixed cent", () => {
     // A tenth of a fils is below KWD's unit, so it is residue rather than a
-     // gap; one fils is not. A fixed 0.01 floor would miss the fils entirely.
+    // gap; one fils is not. A fixed 0.01 floor would miss the fils entirely.
     const fils = period({
       periodStart: "2026-01-01",
       periodEnd: "2026-01-31",
@@ -266,7 +294,9 @@ describe("computeSummary coverage and warnings", () => {
       net: 19_999_999.999,
       components: [pos("Base Salary", 20_000_000)],
     });
-    expect(hasCode(summaryFor({ periods: [fils], currency: "KWD" }), "RECONCILIATION_GAP")).toBe(true);
+    expect(hasCode(summaryFor({ periods: [fils], currency: "KWD" }), "RECONCILIATION_GAP")).toBe(
+      true,
+    );
   });
   it("does not emit RECONCILIATION_GAP when both balancing lines reconcile", () => {
     const jan = period({
@@ -371,7 +401,10 @@ describe("computeSummary estimated past periods", () => {
 
   it("leaves the gap visible but unestimated when estimateMissing is off", () => {
     const months = [1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12];
-    const s = summaryFor({ periods: months.map((m) => monthPeriod(2026, m)), estimateMissing: false });
+    const s = summaryFor({
+      periods: months.map((m) => monthPeriod(2026, m)),
+      estimateMissing: false,
+    });
 
     expect(s.coverage.estimatedLabels).toEqual([]);
     expect(s.periods.find((p) => p.label === "Jun 2026")!.kind).toBe("missing");
@@ -410,7 +443,11 @@ describe("computeSummary departments", () => {
       periodEnd: "2026-01-31",
       gross: 1200,
       net: 1000,
-      components: [pos("Base Salary", 1200), neg("Income Tax", 200), pos("Employer Social Security", 150)],
+      components: [
+        pos("Base Salary", 1200),
+        neg("Income Tax", 200),
+        pos("Employer Social Security", 150),
+      ],
     });
 
     const s = summaryFor({
@@ -642,10 +679,20 @@ describe("computeYoY", () => {
 
   it("returns null rather than +100% when the previous base is zero", () => {
     const current = [
-      period({ periodStart: monthStart(2026, 1), periodEnd: endOfMonth(2026, 1), gross: 1000, net: 800 }),
+      period({
+        periodStart: monthStart(2026, 1),
+        periodEnd: endOfMonth(2026, 1),
+        gross: 1000,
+        net: 800,
+      }),
     ];
     const previous = [
-      period({ periodStart: monthStart(2025, 1), periodEnd: endOfMonth(2025, 1), gross: 0, net: 0 }),
+      period({
+        periodStart: monthStart(2025, 1),
+        periodEnd: endOfMonth(2025, 1),
+        gross: 0,
+        net: 0,
+      }),
     ];
     const yoy = computeYoY({ current, previous });
     expect(yoy.changePct.gross).toBeNull();
@@ -682,8 +729,7 @@ describe("FORECAST_HOLDS_HEADCOUNT (step 12a)", () => {
     );
 
   const summaryOf = (heads: readonly number[]) => summaryFor({ periods: months(heads) });
-  const has = (heads: readonly number[]) =>
-    hasCode(summaryOf(heads), "FORECAST_HOLDS_HEADCOUNT");
+  const has = (heads: readonly number[]) => hasCode(summaryOf(heads), "FORECAST_HOLDS_HEADCOUNT");
 
   it("fires when the roster has grown past the bar", () => {
     // 100 -> 110 is +10, a tenth of the opening roster.
@@ -755,5 +801,148 @@ describe("FORECAST_HOLDS_HEADCOUNT (step 12a)", () => {
     // And the warning is the only thing that differs in kind.
     expect(hasCode(quiet, "FORECAST_HOLDS_HEADCOUNT")).toBe(false);
     expect(hasCode(loud, "FORECAST_HOLDS_HEADCOUNT")).toBe(true);
+  });
+});
+
+/* ------------------- the year-on-year driver bridge (PR 9.1) ------------------ */
+
+/**
+ * **A raw category delta across two years reads a bigger workforce as a pay
+ * rise**, which is the one thing a driver bridge must not say. So the headcount
+ * comes out first at the old cost per head and every other line is stated per
+ * head.
+ *
+ * The acceptance figures are the US year's, reproduced in
+ * `apps/web/test/review-au-us.test.ts` against the real registers; these pin
+ * the algebra on numbers small enough to check by hand.
+ */
+describe("computeYoY drivers", () => {
+  const categoryTotalsFor = (period: { components: readonly { key: string; total: number }[] }) => {
+    const byKey: Record<string, { category: Category; total: number }> = {};
+    const byCategory: Partial<Record<Category, number>> = {};
+    for (const c of period.components) {
+      const category = classifyComponent(c.key);
+      // Mirrors `buildCategoryTotals`: earnings keep their sign, everything
+      // else is absolute per component.
+      const magnitude = EARNING_CATEGORIES.includes(category) ? c.total : Math.abs(c.total);
+      byKey[c.key] = { category, total: c.total };
+      byCategory[category] = (byCategory[category] ?? 0) + magnitude;
+    }
+    return { byCategory, byKey };
+  };
+
+  /** Twelve identical months, so every figure below is exact. */
+  const year = (y: number, headcount: number, base: number, superannuation: number) =>
+    [1, 2, 3].map((m) =>
+      period({
+        periodType: "monthly",
+        periodStart: monthStart(y, m),
+        periodEnd: endOfMonth(y, m),
+        gross: base * headcount,
+        net: base * headcount * 0.8,
+        headcount,
+        components: [
+          pos("Base Salary", base * headcount),
+          pos("Employer Super", superannuation * headcount),
+          neg("Income Tax", base * headcount * 0.2),
+        ],
+      }),
+    );
+
+  it("is null when the caller supplies no categories", () => {
+    const yoy = computeYoY({ current: year(2026, 10, 100, 10), previous: year(2025, 10, 100, 10) });
+    expect(yoy.drivers).toBeNull();
+  });
+
+  it("prices a pure headcount change as headcount, and nothing else", () => {
+    // 10 -> 11 people on identical pay. Per head nothing moved.
+    const yoy = computeYoY({
+      current: year(2026, 11, 100, 10),
+      previous: year(2025, 10, 100, 10),
+      employerCostFor: (period) =>
+        period.components
+          .filter((c) => c.key === "Employer Super")
+          .reduce((t, c) => t + c.total, 0),
+      categoryTotalsFor,
+    });
+
+    const drivers = yoy.drivers!;
+    // 3 months x 10 people x 110 = 3,300 -> 3 x 11 x 110 = 3,630.
+    expect(drivers.start).toBeCloseTo(3_300, 2);
+    expect(drivers.end).toBeCloseTo(3_630, 2);
+    expect(drivers.lines.map((l) => l.id)).toEqual(["headcount"]);
+    expect(drivers.lines[0]!.amount).toBeCloseTo(330, 2);
+  });
+
+  it("prices a pure pay rise as pay, with the headcount line absent", () => {
+    const yoy = computeYoY({
+      current: year(2026, 10, 110, 10),
+      previous: year(2025, 10, 100, 10),
+      employerCostFor: (period) =>
+        period.components
+          .filter((c) => c.key === "Employer Super")
+          .reduce((t, c) => t + c.total, 0),
+      categoryTotalsFor,
+    });
+
+    const drivers = yoy.drivers!;
+    expect(drivers.lines.map((l) => l.id)).toEqual(["base"]);
+    expect(drivers.lines[0]!.amount).toBeCloseTo(300, 2);
+    expect(drivers.lines[0]!.keys.map((k) => k.key)).toEqual(["Base Salary"]);
+  });
+
+  /**
+   * **Both at once**, which is where a raw delta goes wrong: base rose 760 in
+   * total, of which 330 is simply one more person on the old pay.
+   */
+  it("separates a pay rise from the people it was paid to", () => {
+    const yoy = computeYoY({
+      current: year(2026, 11, 110, 10),
+      previous: year(2025, 10, 100, 10),
+      employerCostFor: (period) =>
+        period.components
+          .filter((c) => c.key === "Employer Super")
+          .reduce((t, c) => t + c.total, 0),
+      categoryTotalsFor,
+    });
+
+    const drivers = yoy.drivers!;
+    expect(drivers.start).toBeCloseTo(3_300, 2);
+    expect(drivers.end).toBeCloseTo(3_960, 2);
+    expect(drivers.change).toBeCloseTo(660, 2);
+
+    const amount = (id: string) => drivers.lines.find((l) => l.id === id)?.amount ?? 0;
+    expect(amount("headcount")).toBeCloseTo(330, 2);
+    expect(amount("base")).toBeCloseTo(330, 2);
+    expect(amount("employer_costs")).toBeCloseTo(0, 2);
+    expect(drivers.lines.reduce((t, l) => t + l.amount, 0)).toBeCloseTo(660, 2);
+  });
+
+  /**
+   * **Never a line for the tax inside gross.** Income Tax is an employee
+   * deduction: it moves with gross, so a line for it would count the same pay
+   * twice. This is what the Dashboard's old component chart did.
+   */
+  it("raises no line for an employee deduction", () => {
+    const yoy = computeYoY({
+      current: year(2026, 10, 110, 10),
+      previous: year(2025, 10, 100, 10),
+      categoryTotalsFor,
+    });
+    const keys = yoy.drivers!.lines.flatMap((l) => l.keys.map((k) => k.key));
+    expect(keys).not.toContain("Income Tax");
+  });
+
+  it("withholds the bridge when a comparable slot has no categories", () => {
+    const current = year(2026, 10, 110, 10);
+    const previous = year(2025, 10, 100, 10);
+    const blind = new Set([current[1]!.id]);
+    const yoy = computeYoY({
+      current,
+      previous,
+      categoryTotalsFor: (period) =>
+        blind.has(period.id) ? (undefined as never) : categoryTotalsFor(period),
+    });
+    expect(yoy.drivers).toBeNull();
   });
 });

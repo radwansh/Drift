@@ -36,9 +36,19 @@ import type { ComparisonOutput } from "./types";
  *     a key that is positive for one group of employees and negative for
  *     another is not perfectly additive across those groups.
  *
- * In both sample years `other` is **0.00**, which is the assertion worth
- * having: the engine does not need it, and when it is not zero the register has
- * a column nobody mapped.
+ * On the period-to-period bridge, `other` is **0.00** in both sample years,
+ * which is the assertion worth having: the engine does not need it, and when it
+ * is not zero the register has a column nobody mapped.
+ *
+ * On the aggregate bridge there is a fourth, smaller thing: **rounding**. Every
+ * line there is `(after/HC₁ − before/HC₀) × HC₁` and is rounded to the
+ * currency's minor units on its own, so a bridge of seven lines can be up to
+ * three or four cents away from the change before the residual is taken. The US
+ * year lands one cent in `other` — the same cent the review's own figures show,
+ * where "Bonus and retro 14,208.10" plus "Commission 6,277.47" comes to
+ * 20,485.57 against a category total of 20,485.56. Putting that cent in the
+ * largest line instead would make the bridge look tidier and the arithmetic
+ * invisible, which is the wrong trade for a figure somebody checks.
  *
  * ## Two shapes, because the question changes
  *
@@ -322,6 +332,17 @@ export function bridgeAggregates(
     }
 
     // Key detail, on the same per-head basis so the parts sum to the line.
+    //
+    // Magnitude per key, because `buildCategoryTotals` makes a deduction or
+    // employer-cost **category** absolute but leaves its `byKey` entry signed.
+    // A register that writes employer super as a negative column would
+    // otherwise have a line and a key detail of opposite signs — the line
+    // right and the detail under it wrong, which is worse than no detail.
+    const magnitude = (entry: { category: Category; total: number } | undefined): number => {
+      if (entry === undefined) return 0;
+      return EARNING_CATEGORIES.includes(entry.category) ? entry.total : Math.abs(entry.total);
+    };
+
     const keyNames = new Set([
       ...Object.keys(previous.byKey ?? {}),
       ...Object.keys(current.byKey ?? {}),
@@ -332,9 +353,9 @@ export function bridgeAggregates(
       const id = lineOf(entry.category, basis);
       if (id === null) continue;
       const amount = perHead(
-        current.byKey?.[key]?.total ?? 0,
+        magnitude(current.byKey?.[key]),
         current,
-        previous.byKey?.[key]?.total ?? 0,
+        magnitude(previous.byKey?.[key]),
         previous,
       );
       if (amount === 0) continue;

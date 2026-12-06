@@ -25,6 +25,7 @@ import { AnnualCategories } from "@/components/annual/annual-categories";
 import { AnnualAbsences } from "@/components/annual/annual-absences";
 import { AnnualDepartments } from "@/components/annual/annual-departments";
 import { AnnualYoY } from "@/components/annual/annual-yoy";
+import { AnnualYoYDrivers } from "@/components/annual/annual-yoy-drivers";
 import { AnnualMix } from "@/components/annual/annual-mix";
 import { AnnualWarnings } from "@/components/annual/annual-warnings";
 import { CategoryManager } from "@/components/annual/category-manager";
@@ -300,6 +301,12 @@ export function AnnualDashboard({
           <AnnualSuper year={year} currency={summary.currency} />
 
           <AnnualYoY summary={summary} />
+
+          {/*
+            Review PR 9.1. Directly below the strip, because it decomposes the
+            same comparison and is priced on the headcount the strip prints.
+          */}
+          <AnnualYoYDrivers summary={summary} />
 
           <AnnualHeadcountChart summary={summary} />
 

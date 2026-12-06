@@ -783,6 +783,16 @@ export function computeSummary(opts: AnnualSummaryOptions): AnnualSummary {
     previous: previousYear?.periods ?? [],
     forecastFullYearGross: forecastAvailable ? fullYearGross : undefined,
     employerCostFor: employerCostForPeriod,
+    /**
+     * The company's own saved categories reach the year-on-year driver bridge
+     * through the same `resolve` every other total here uses (review PR 9.1),
+     * so a heading a payroll admin categorised in the wizard is categorised on
+     * that panel too.
+     */
+    categoryTotalsFor: (p) => {
+      const totals = buildCategoryTotals(p.components, resolve);
+      return { byCategory: totals.byCategory, byKey: totals.byKey };
+    },
     fiscalStartMonth,
     decimals,
   });
