@@ -113,8 +113,23 @@ function Steps({ state }: { state: State }) {
   );
   const [country, setCountry] = useState<string | null>(state.country);
   const [industry, setIndustry] = useState<string>(state.industry ?? NO_INDUSTRY);
+  /**
+   * The country's default, **unless the currency is locked**.
+   *
+   * `currencyLocked` means the company already has a ready payroll period, so
+   * step 3 renders read-only and shows `state.currencyCode`. Deriving the
+   * value from the country anyway made the step display one currency and
+   * submit another: `saveCurrency` compared the submitted value with the
+   * stored one, found a change, saw that payroll existed and refused — an
+   * unescapable dead end on a step with no input to correct.
+   *
+   * It only ever bit companies that predate onboarding, because
+   * `stepsSaved < 3` is true for exactly those — which is also the only group
+   * that can have payroll already. The guard meant to protect existing figures
+   * fired against the one population it must never block.
+   */
   const [currency, setCurrency] = useState(() =>
-    state.country && state.stepsSaved < 3
+    state.country && state.stepsSaved < 3 && !state.currencyLocked
       ? defaultCurrencyForCountry(state.country)
       : state.currencyCode,
   );
@@ -186,7 +201,11 @@ function Steps({ state }: { state: State }) {
         await saveBasics.mutateAsync({ name: name.trim(), country: country! });
         // The later steps' defaults follow the country, so they are re-seeded
         // from it here rather than kept from an earlier country's answer.
-        if (state.stepsSaved < 3) setCurrency(defaultCurrencyForCountry(country));
+        // Not when the currency is locked: the step is read-only, so the value
+        // it submits must stay the one it displays.
+        if (state.stepsSaved < 3 && !state.currencyLocked) {
+          setCurrency(defaultCurrencyForCountry(country));
+        }
         if (state.fiscalStartMonth === null) setMonth(defaultFiscalMonthForCountry(country));
       } else if (step === 2) {
         await saveIndustry.mutateAsync({
