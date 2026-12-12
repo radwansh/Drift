@@ -8,7 +8,7 @@ import type {
 import { collectAnomalies } from "./anomaly-detector";
 import { DEFAULT_MINOR_UNITS, roundToMinorUnits, smallestUnit } from "./money";
 import { classifyComponent } from "./annual/classify";
-import { EMPLOYER_COST_CATEGORIES, type Category } from "./annual/types";
+import { EMPLOYER_COST_CATEGORIES, isQuantityCategory, type Category } from "./annual/types";
 import { bridgeComparison } from "./driver-bridge";
 
 /** Rounds to the currency's minor units; see ./money. */
@@ -335,7 +335,7 @@ function computeComponentBreakdown(
 
   /** Neither money nor a figure this chart can add up. */
   const isQuantity = (category: Category): boolean =>
-    category === "other_quantity" || category === "absence_days";
+    isQuantityCategory(category);
   const isIgnored = (category: Category): boolean => category === "ignore";
 
   type Tally = { totalChange: number; employeeCount: number; category: Category };

@@ -348,7 +348,7 @@ export interface AggregatedSummary {
     totalChange: number;
   }>;
   /**
-   * Hours, days and anything else `other_quantity` or `absence_days`.
+   * Hours, days and anything else on `QUANTITY_CATEGORIES`.
    *
    * Its own list because these are **not money**: they went into the component
    * breakdown and were drawn on a currency axis, so "Ordinary Hours" led the

@@ -383,7 +383,8 @@ describe("every column of every file is placed, with the rule that placed it", (
   it("Employment Hero, both periods", () => {
     for (const f of byName("employment_hero")) {
       expect(placements(f), f.layout.file).toEqual({
-        Hours: ["other_quantity", "quantity"],
+        // A bare `Hours` column is the hours somebody worked (review PR 11.2).
+        Hours: ["hours_worked", "quantity-hours-worked"],
         "Pre Tax Deductions": ["other_deduction", "taxable-base-deduction"],
         "Tax Exempt Earnings": ["ignore", "aggregate-column"],
         "Taxable Earnings": ["ignore", "aggregate-column"],

@@ -65,7 +65,11 @@ describe("computeSummary sign conventions and quantities", () => {
       components: [pos("Base Salary", 1100), qty("Overtime Hours", 40), qty("Absence Days", 2)],
     });
     const s = summaryFor({ periods: [jan] });
-    expect(s.quantities.other_quantity).toBe(40);
+    // Review PR 11.2: overtime hours have a bucket of their own, so they no
+    // longer land in `other_quantity` where nothing could tell them from
+    // regular hours.
+    expect(s.quantities.overtime_hours).toBe(40);
+    expect(s.quantities.other_quantity).toBeUndefined();
     expect(s.quantities.absence_days).toBe(2);
     expect(s.bridge.actual.gross).toBe(1100);
   });

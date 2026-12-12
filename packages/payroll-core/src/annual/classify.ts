@@ -410,6 +410,16 @@ const MULTI_WORD_SURFACES = [...SURFACE_TO_CANON.keys()]
   .sort((a, b) => b.length - a.length);
 
 /**
+ * Hours a register counts but nobody worked (review PR 11.2).
+ *
+ * The same words as `NOT_WORKED` in `hourly-rate.ts`, which has been filtering
+ * exactly this set out of the hourly pairing since PR 5.7 — the two must agree,
+ * or a column could be `hours_worked` here and refused as a pairing there.
+ * `overtime` is deliberately absent: it has a category of its own.
+ */
+const NOT_WORKED_HOURS = /absence|leave|sick|annual|holiday|pto|vacation|unpaid/;
+
+/**
  * The canonical vocabulary present in a key.
  *
  * Multi-word phrases are matched first and then *removed* from the text before
@@ -903,7 +913,10 @@ export const CATEGORY_CHOICE_GROUPS: readonly CategoryChoiceGroup[] = [
   { label: "Employee taxes", categories: ["income_tax", "social_security_employee"] },
   { label: "Employee deductions", categories: ["other_deduction", "absence_deduction"] },
   { label: "Employer costs", categories: ["social_security_employer", "other_employer_cost"] },
-  { label: "Quantities (hours, days)", categories: ["other_quantity", "absence_days"] },
+  {
+    label: "Quantities (hours, days)",
+    categories: ["hours_worked", "overtime_hours", "other_quantity", "absence_days"],
+  },
   { label: "Not pay", categories: ["ignore"] },
 ];
 
@@ -1143,12 +1156,35 @@ export function classifyComponentWithReason(key: string): ClassificationReason {
 
   // 3. Quantities are not money.
   if (has("days") || has("hours")) {
-    const isAbsence = has("absence");
-    return {
-      category: isAbsence ? "absence_days" : "other_quantity",
-      rule: isAbsence ? "quantity-absence" : "quantity",
-      matched,
-    };
+    if (has("absence")) {
+      return { category: "absence_days", rule: "quantity-absence", matched };
+    }
+    /**
+     * Review PR 11.2. `Regular Hours` and `Overtime Hours` both landed here as
+     * `other_quantity`, so the US year reported one quantity of 76,846.9 that
+     * was 72,632 regular hours plus 4,214.9 overtime hours — a figure that
+     * states nothing, and from which no overtime share can be taken, because
+     * the numerator and the denominator were already added together.
+     *
+     * Two narrowings, and both are load-bearing:
+     *
+     * - **Only `hours` splits.** A register does not print "Overtime Days",
+     *   and filing one under `overtime_hours` would be a lie about the unit.
+     * - **Only hours somebody worked become `hours_worked`.** `PTO Hours` and
+     *   `Annual Leave Hours` are counted time that nobody worked. Counting
+     *   them as worked would inflate the denominator of the overtime share and
+     *   hand `findHourlyPairing` a rate of pay over hours not worked. They
+     *   stay in `other_quantity`, which is where they already were.
+     */
+    if (has("hours")) {
+      if (has("overtime") || US.doubleTime.test(text)) {
+        return { category: "overtime_hours", rule: "quantity-overtime-hours", matched };
+      }
+      if (!NOT_WORKED_HOURS.test(text)) {
+        return { category: "hours_worked", rule: "quantity-hours-worked", matched };
+      }
+    }
+    return { category: "other_quantity", rule: "quantity", matched };
   }
 
   // 3b. An FTE column is a headcount quantity, and it unblocks cost per FTE.

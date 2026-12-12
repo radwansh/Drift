@@ -1,4 +1,4 @@
-import type { Category, ComponentAggregate } from "../annual/types";
+import type { Category, ComponentAggregate, QuantityCategory } from "../annual/types";
 import {
   EARNING_CATEGORIES,
   EMPLOYEE_DEDUCTION_CATEGORIES,
@@ -70,7 +70,7 @@ export function buildComponentAggregates(
 
 export interface SlotMoney {
   byCategory: Partial<Record<Category, number>>;
-  quantities: Partial<Record<"absence_days" | "other_quantity", number>>;
+  quantities: Partial<Record<QuantityCategory, number>>;
   byKey: Record<string, { category: Category; total: number }>;
   components: ComponentAggregate[];
   earnings: number;

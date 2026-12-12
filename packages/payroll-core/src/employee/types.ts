@@ -1,4 +1,10 @@
-import type { Category, ComponentAggregate, ExpectedSlot, PeriodType } from "../annual/types";
+import type {
+  Category,
+  ComponentAggregate,
+  ExpectedSlot,
+  PeriodType,
+  QuantityCategory,
+} from "../annual/types";
 import type { EmploymentSpell } from "./employment";
 import type { FlagExposure } from "../types";
 
@@ -105,7 +111,7 @@ export interface EmployeeSlotRow {
   gross: number | null;
   net: number | null;
   byCategory: Partial<Record<Category, number>>;
-  quantities: Partial<Record<"absence_days" | "other_quantity", number>>;
+  quantities: Partial<Record<QuantityCategory, number>>;
   byKey: Record<string, { category: Category; total: number }>;
   /** Per-key totals as the register names them, for the component matrix. */
   components: ComponentAggregate[];

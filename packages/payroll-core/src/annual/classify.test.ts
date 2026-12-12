@@ -17,10 +17,41 @@ import {
 
 describe("classifyComponent", () => {
   it("classifies quantities before money categories", () => {
-    expect(classifyComponent("Overtime Hours")).toBe("other_quantity");
+    // Still quantities, and now specific ones (review PR 11.2): the hours
+    // somebody worked and the hours of overtime are different facts, and one
+    // bucket could state neither.
+    expect(classifyComponent("Overtime Hours")).toBe("overtime_hours");
     expect(classifyComponent("Absence Days")).toBe("absence_days");
     expect(classifyComponent("Sick-leave days")).toBe("absence_days");
-    expect(classifyComponent("Hours worked")).toBe("other_quantity");
+    expect(classifyComponent("Hours worked")).toBe("hours_worked");
+  });
+
+  it("keeps hours nobody worked out of hours_worked", () => {
+    /**
+     * Review PR 11.2. Counting paid leave as worked would inflate the
+     * denominator of the overtime share and hand `findHourlyPairing` a rate of
+     * pay over hours nobody worked.
+     *
+     * These three land in the catch-all rather than in `absence_days`, because
+     * the absence branch runs on the absence vocabulary and none of them
+     * reaches it: `holiday` is a `leave_type` token, and `vacation` and `pto`
+     * are in no vocabulary at all. The not-worked list is what catches them,
+     * which is the point — it does not depend on the vocabulary knowing every
+     * name a company gives its leave.
+     */
+    expect(classifyComponent("Holiday Hours")).toBe("other_quantity");
+    expect(classifyComponent("Vacation Hours")).toBe("other_quantity");
+    expect(classifyComponent("PTO Hours")).toBe("other_quantity");
+
+    // Double time is overtime under another name, and `US.doubleTime` is what
+    // says so — "double time" carries no `overtime` token.
+    expect(classifyComponent("Double Time Hours")).toBe("overtime_hours");
+
+    // Days are never split by this rule: no register prints "Overtime Days",
+    // and filing one under a category named for hours would be a lie about the
+    // unit. A bare `leave` *is* the absence vocabulary, so this one reaches
+    // the absence branch above and never gets as far as the hours split.
+    expect(classifyComponent("Leave Days")).toBe("absence_days");
   });
 
   it("buckets employer social security and other employer costs", () => {

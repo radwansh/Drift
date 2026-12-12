@@ -4,6 +4,7 @@ import {
   EARNING_CATEGORIES,
   EMPLOYEE_DEDUCTION_CATEGORIES,
   EMPLOYER_COST_CATEGORIES,
+  isQuantityCategory,
   type Category,
 } from "./types";
 import { suggestColumnRole } from "../ingest";
@@ -105,8 +106,12 @@ describe("the US vocabulary — spec 4.1's table", () => {
     // --- other employer costs ---
     ["Workers' Comp", "other_employer_cost"],
     // --- quantities ---
-    ["Regular Hours", "other_quantity"],
-    ["Overtime Hours", "other_quantity"],
+    // Review PR 11.2 split the one quantity bucket. The spec's point was that
+    // these are counts and not the pay they measure, which still holds — they
+    // are now counts of a stated kind.
+    ["Regular Hours", "hours_worked"],
+    ["Overtime Hours", "overtime_hours"],
+    // Paid leave is counted time nobody worked, so it stays in the catch-all.
     ["PTO Hours", "other_quantity"],
     // --- not money ---
     ["Gross Pay", "ignore"],
@@ -324,9 +329,18 @@ describe("what the US block must not claim", () => {
 
   it("leaves a quantity a quantity", () => {
     // The leave and regular-earnings rules sit after the quantity rule, so a
-    // column that measures hours is not the pay it measures.
-    for (const key of ["Regular Hours", "PTO Hours", "Overtime Hours"]) {
-      expect(classifyComponent(key), key).toBe("other_quantity");
+    // column that measures hours is not the pay it measures. Review PR 11.2
+    // made the bucket specific; what this test guards is that none of these
+    // becomes money.
+    const quantities: Record<string, string> = {
+      "Regular Hours": "hours_worked",
+      "PTO Hours": "other_quantity",
+      "Overtime Hours": "overtime_hours",
+    };
+    for (const [key, expected] of Object.entries(quantities)) {
+      const category = classifyComponent(key);
+      expect(category, key).toBe(expected);
+      expect(isQuantityCategory(category), key).toBe(true);
     }
   });
 

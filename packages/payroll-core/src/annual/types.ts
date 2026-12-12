@@ -25,6 +25,10 @@ export type Category =
   | "benefits_employer"
   | "other_employer_cost"
   | "absence_days"
+  /** Regular hours worked: ordinary time, the hours a salary is stated over. */
+  | "hours_worked"
+  /** Overtime hours, separate from the hours they are worked on top of. */
+  | "overtime_hours"
   | "other_quantity"
   | "ignore"
   | "uncategorised";
@@ -73,10 +77,31 @@ export const BENEFITS_AND_RETIREMENT_EMPLOYER_CATEGORIES: readonly Category[] = 
   "benefits_employer",
 ];
 
-export const QUANTITY_CATEGORIES: readonly ("absence_days" | "other_quantity")[] = [
+/**
+ * **The categories that are counted, not paid** (review PR 11.2).
+ *
+ * Every hours column used to land in `other_quantity`, so the US year reported
+ * one figure of 76,846.9 that was 72,632 regular hours and 4,214.9 overtime
+ * hours added together — a number that states nothing, and from which no
+ * overtime share can be taken. `hours_worked` and `overtime_hours` separate
+ * them; `other_quantity` keeps the FTE column and anything else counted.
+ *
+ * Never pass one of these through `formatMoney` — see the note on
+ * `quantityBreakdown` in CLAUDE.md.
+ */
+export const QUANTITY_CATEGORIES = [
   "absence_days",
+  "hours_worked",
+  "overtime_hours",
   "other_quantity",
-];
+] as const;
+
+export type QuantityCategory = (typeof QUANTITY_CATEGORIES)[number];
+
+/** Narrowing guard, so a `Category` can be bucketed without a cast. */
+export function isQuantityCategory(category: Category): category is QuantityCategory {
+  return (QUANTITY_CATEGORIES as readonly Category[]).includes(category);
+}
 
 export const MONEY_CATEGORIES: readonly Category[] = [
   ...EARNING_CATEGORIES,
@@ -111,6 +136,8 @@ export const ALL_CATEGORIES = [
   "benefits_employer",
   "other_employer_cost",
   "absence_days",
+  "hours_worked",
+  "overtime_hours",
   "other_quantity",
   "ignore",
   "uncategorised",
@@ -136,6 +163,8 @@ export const CATEGORY_LABELS: Record<Category, string> = {
   benefits_employer: "Benefits (employer)",
   other_employer_cost: "Other employer costs",
   absence_days: "Absence days",
+  hours_worked: "Hours worked",
+  overtime_hours: "Overtime hours",
   other_quantity: "Other quantities",
   ignore: "Ignored",
   uncategorised: "Uncategorised",
@@ -235,7 +264,7 @@ export interface ExpectedSlot {
 
 export interface CategoryTotals {
   byCategory: Partial<Record<Category, number>>;
-  quantities: Partial<Record<"absence_days" | "other_quantity", number>>;
+  quantities: Partial<Record<QuantityCategory, number>>;
   byKey: Record<string, { category: Category; total: number }>;
   mixedSignKeys: string[];
   uncategorisedKeys: string[];

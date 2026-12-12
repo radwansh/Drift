@@ -102,7 +102,7 @@ describe("the classifier puts the sample registers' columns on the right side", 
       // rather than treat it as a missing 776.70, which is what it did on the
       // first run of this test.
       "Expense Reimbursement": "uncategorised",
-      "Overtime Hours": "other_quantity",
+      "Overtime Hours": "overtime_hours",
       "Absence Days": "absence_days",
       "Income Tax": "income_tax",
       "Social Security Employee": "social_security_employee",

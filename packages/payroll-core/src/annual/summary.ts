@@ -7,6 +7,7 @@ import type {
   Money,
   PeriodKind,
   PeriodType,
+  QuantityCategory,
 } from "./types";
 import {
   BENEFITS_AND_RETIREMENT_EMPLOYER_CATEGORIES,
@@ -270,7 +271,7 @@ export interface AnnualSummary {
     categories: Category[];
     byCategory: Partial<Record<Category, Money>>;
   } | null;
-  quantities: Partial<Record<"absence_days" | "other_quantity", number>>;
+  quantities: Partial<Record<QuantityCategory, number>>;
   bridge: { actual: BridgeLine; forecast: BridgeLine; fullYear: BridgeLine };
   forecastPerPeriod: {
     label: string;
@@ -464,7 +465,7 @@ export function computeSummary(opts: AnnualSummaryOptions): AnnualSummary {
   const ytdGross = round(actual.reduce((a, p) => a + p.gross, 0));
   const ytdNet = round(actual.reduce((a, p) => a + p.net, 0));
 
-  const quantityTotals: Partial<Record<"absence_days" | "other_quantity", number>> = {};
+  const quantityTotals: Partial<Record<QuantityCategory, number>> = {};
   for (const row of periodRows) {
     for (const q of QUANTITY_CATEGORIES) {
       const v = row.quantities[q];

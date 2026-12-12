@@ -463,9 +463,10 @@ describe("K7 keeps the history whole and marks what is not comparable", () => {
 describe("K11 reports quantities under their own register names", () => {
   it("never infers days or hours from the category", () => {
     /**
-     * `absence_days` and `other_quantity` both hold counts, and a register with
-     * an "Overtime Hours" column puts hours in `other_quantity`. So nothing
-     * reads a count as a unit.
+     * Every category on `QUANTITY_CATEGORIES` holds a count, and since review
+     * PR 11.2 an "Overtime Hours" column lands in `overtime_hours`. So nothing
+     * reads a count as a unit, and the KPI reports the register's own name for
+     * it rather than inferring "days" or "hours" from the category.
      */
     const file = fileFor({
       coveredMonths: [1, 2, 3],
@@ -483,7 +484,7 @@ describe("K11 reports quantities under their own register names", () => {
 
     const absence = value(file.kpis.absence);
     const keys = absence.quantities.map((q) => `${q.key}:${q.category}:${q.total}`).sort();
-    expect(keys).toEqual(["Absence Days:absence_days:4.5", "Overtime Hours:other_quantity:24"]);
+    expect(keys).toEqual(["Absence Days:absence_days:4.5", "Overtime Hours:overtime_hours:24"]);
   });
 });
 
