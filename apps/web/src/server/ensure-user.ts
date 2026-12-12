@@ -1,4 +1,4 @@
-import { and, eq, isNull, or } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 import { companies, users, type DbClient } from "@saas/db";
 
 /**
@@ -37,6 +37,13 @@ export interface CurrentUserRow {
 export interface ClerkProfile {
   email?: string | null;
   name?: string | null;
+  /**
+   * Whether Clerk has verified **the address in `email`**, not merely some
+   * address on the account. It is the only evidence behind claiming a row that
+   * already belongs to a different Clerk id, so it is tied to the address
+   * actually used rather than to the account in general.
+   */
+  emailVerified?: boolean;
 }
 
 /** Deterministic, so re-entry after a partial failure finds the same company. */
@@ -65,10 +72,14 @@ async function loadClerkProfile(): Promise<ClerkProfile> {
     const { currentUser } = await import("@clerk/nextjs/server");
     const user = await currentUser();
     if (!user) return {};
-    const email =
-      user.primaryEmailAddress?.emailAddress ?? user.emailAddresses[0]?.emailAddress ?? null;
+    const primary = user.primaryEmailAddress ?? user.emailAddresses[0] ?? null;
+    const email = primary?.emailAddress ?? null;
     const name = [user.firstName, user.lastName].filter(Boolean).join(" ").trim();
-    return { email, name: name.length > 0 ? name : null };
+    return {
+      email,
+      name: name.length > 0 ? name : null,
+      emailVerified: primary?.verification?.status === "verified",
+    };
   } catch {
     // Clerk unavailable, or called outside a request context (tests). Fall back
     // to placeholders rather than failing provisioning.
@@ -90,25 +101,51 @@ export async function ensureUser(
   const email = resolved.email?.trim() || placeholderEmailFor(clerkUserId);
   const displayName = resolved.name?.trim() || "Owner";
 
-  // An invitation created a row with this email and no Clerk id
-  // (auth.inviteUser). Claim it so an invited user joins the company they were
-  // invited to instead of silently getting a company of their own.
-  //
-  // Matches NULL as of migration 0008, and `""` as well so rows written before
-  // it are still claimable on a database that has not been migrated yet.
-  const invited = await db.query.users.findFirst({
-    where: and(
-      eq(users.email, email),
-      or(isNull(users.clerkUserId), eq(users.clerkUserId, "")),
-    ),
+  /**
+   * A row already holds this address. Claim it rather than build a second
+   * company — and decide it **before any company is inserted**, which is the
+   * structural half of this fix. The old order created the company first and
+   * discovered the collision only when the user insert was dropped, which is
+   * how production came to hold four companies with no users in them.
+   *
+   * Two reasons a row can be claimable, and they rest on different evidence:
+   *
+   * - **No Clerk id** (`NULL`, or `""` on a database still behind migration
+   *   0008) — an invitation from `auth.inviteUser`. The invitation is itself
+   *   the grant, so nothing further is required.
+   * - **A different Clerk id** — the same person signing in through a Clerk
+   *   account this row has never seen. That is what *every* existing user
+   *   looks like once the instance moves from `pk_test_` to `pk_live_`: the
+   *   two directories issue different ids for the same human. Claimed **only
+   *   when Clerk has verified the address**, because here the address is the
+   *   whole of the evidence.
+   *
+   * Unverified, nothing is claimed and nothing is created. The caller gets an
+   * error naming the remedy instead of a brand-new empty company that reads as
+   * a successful sign-up — which was the worst outcome of the three, because a
+   * user who is locked out at least knows it, while a user quietly moved into
+   * an empty tenant thinks their payroll history has been lost.
+   */
+  const sameEmail = await db.query.users.findFirst({
+    where: eq(users.email, email),
   });
-  if (invited) {
-    const [claimed] = await db
-      .update(users)
-      .set({ clerkUserId, updatedAt: new Date() })
-      .where(eq(users.id, invited.id))
-      .returning();
-    if (claimed) return claimed;
+  if (sameEmail) {
+    const unclaimed = sameEmail.clerkUserId === null || sameEmail.clerkUserId === "";
+    if (unclaimed || resolved.emailVerified === true) {
+      const [claimed] = await db
+        .update(users)
+        .set({ clerkUserId, updatedAt: new Date() })
+        .where(eq(users.id, sameEmail.id))
+        .returning();
+      if (claimed) return claimed;
+    }
+    /**
+     * **The address is not in the message**, for the reason given at the foot
+     * of this function: three call sites log it with `console.error`.
+     */
+    throw new Error(
+      `Could not provision a user for Clerk user ${clerkUserId}: its email address already belongs to another account and this sign-in has not verified it. Verify the address in Clerk, or clear clerk_user_id on the existing row to release it.`,
+    );
   }
 
   const slug = companySlugFor(clerkUserId);
@@ -145,8 +182,12 @@ export async function ensureUser(
   });
   if (!row) {
     /**
-     * The insert was dropped and no row exists for this Clerk id, so the
-     * collision was on `email` against a row belonging to someone else.
+     * The insert was dropped and no row exists for this Clerk id.
+     *
+     * An email collision is answered above, before the company is built, so
+     * reaching here means a **concurrent** request claimed the address between
+     * that check and this insert. Rare, and self-correcting on the next
+     * request, which finds the row by its Clerk id.
      *
      * **The address is not in the message.** Three call sites log this error
      * with `console.error`, so putting it here publishes an email address into

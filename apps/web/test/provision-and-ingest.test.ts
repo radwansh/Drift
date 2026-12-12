@@ -153,6 +153,86 @@ describe("step 1: provisioning a signed-in account", () => {
   });
 });
 
+describe("a Clerk instance change must not strand an account", () => {
+  /**
+   * Production moved from a Clerk development instance (`pk_test_`) to a
+   * production one (`pk_live_`). The two directories issue **different ids for
+   * the same person**, so every existing user arrived with a Clerk id no row
+   * had ever seen. `ensureUser` matched only on that id, missed, and went
+   * straight to building a company — which then collided on the UNIQUE email
+   * column and dropped the user insert.
+   *
+   * The result was the worst of both: the person could not reach their payroll,
+   * **and** an empty company was left behind for every attempt. Four of them
+   * are in the production database.
+   */
+
+  async function companyCount(): Promise<number> {
+    const res = await ctx.db.execute(sql`SELECT count(*)::int AS n FROM companies`);
+    return (res.rows[0] as { n: number }).n;
+  }
+
+  it("claims a row held by a different Clerk id when the address is verified", async () => {
+    const before = await ensureUser(ctx.db, "clerk_dev_instance", {
+      email: "moved@example.test",
+      name: "Moved Account",
+    });
+    const companiesBefore = await companyCount();
+
+    const after = await ensureUser(ctx.db, "clerk_live_instance", {
+      email: "moved@example.test",
+      emailVerified: true,
+    });
+
+    // The same row, re-pointed — not a second account and not a second company.
+    expect(after.id).toBe(before.id);
+    expect(after.companyId).toBe(before.companyId);
+    expect(after.clerkUserId).toBe("clerk_live_instance");
+    expect(await companyCount()).toBe(companiesBefore);
+  });
+
+  it("refuses an unverified address, and leaves no company behind", async () => {
+    await ensureUser(ctx.db, "clerk_holder", { email: "guard@example.test" });
+    const companiesBefore = await companyCount();
+
+    const error = await ensureUser(ctx.db, "clerk_unverified", {
+      email: "guard@example.test",
+    }).catch((e: unknown) => e as Error);
+
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toMatch(/has not verified it/);
+
+    // The address is never in the message: three call sites log it with
+    // `console.error`, and CLAUDE.md keeps personal data out of the logs.
+    expect((error as Error).message).not.toContain("guard@example.test");
+
+    // The structural half of the fix. Before it, this attempt built a company
+    // and then threw, which is how production came to hold four empty ones.
+    expect(await companyCount()).toBe(companiesBefore);
+  });
+
+  it("still claims an invited row without any verification", async () => {
+    // An invitation is itself the grant, so `emailVerified` is not required for
+    // it. The two invited tests above pass none at all; this one pins the
+    // interaction directly — an invited row is claimable even when Clerk
+    // reports the address unverified.
+    const owner = await ensureUser(ctx.db, "clerk_inviter_unverified", {
+      email: "owner@unverified.test",
+    });
+    await ctx.db.execute(sql`
+      INSERT INTO users (company_id, email, name, role, clerk_user_id)
+      VALUES (${owner.companyId}, 'invitee@unverified.test', 'Invitee', 'viewer', NULL)
+    `);
+
+    const joined = await ensureUser(ctx.db, "clerk_invitee_unverified", {
+      email: "invitee@unverified.test",
+      emailVerified: false,
+    });
+    expect(joined.companyId).toBe(owner.companyId);
+    expect(joined.role).toBe("viewer");
+  });
+});
+
 describe("finding 4c: more than one invitation per company", () => {
   it("accepts several pending invitations, which the UNIQUE index used to block", async () => {
     const owner = await ensureUser(ctx.db, "clerk_multi_inviter", {
