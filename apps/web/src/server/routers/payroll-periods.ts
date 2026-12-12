@@ -6,7 +6,6 @@ import {
   componentCategories,
   payrollPeriods,
   uploadSessions,
-  users,
 } from "@saas/db";
 import { ColumnRole } from "@saas/types";
 import {
@@ -23,7 +22,6 @@ import {
 import {
   editorProcedure,
   memberProcedure,
-  protectedProcedure,
   router,
   type MemberContext,
   type ProtectedContext,
@@ -98,7 +96,7 @@ function describeIngestFailure(cause: unknown): string {
 }
 
 export const payrollPeriodsRouter = router({
-  list: protectedProcedure
+  list: memberProcedure
     .input(
       z.object({
         periodType: PeriodType.optional(),
@@ -109,12 +107,7 @@ export const payrollPeriodsRouter = router({
       }),
     )
     .query(async ({ ctx, input }) => {
-      const currentUser = await ctx.db.query.users.findFirst({
-        where: eq(users.clerkUserId, ctx.userId),
-      });
-      if (!currentUser) throw new TRPCError({ code: "NOT_FOUND" });
-
-      const filters = [eq(payrollPeriods.companyId, currentUser.companyId)];
+      const filters = [eq(payrollPeriods.companyId, ctx.companyId)];
       if (input.periodType) filters.push(eq(payrollPeriods.periodType, input.periodType));
       if (input.status) filters.push(eq(payrollPeriods.status, input.status));
       if (input.search) filters.push(like(payrollPeriods.sourceFilename, `%${input.search}%`));
@@ -145,7 +138,7 @@ export const payrollPeriodsRouter = router({
             category: componentCategories.category,
           })
           .from(componentCategories)
-          .where(eq(componentCategories.companyId, currentUser.companyId)),
+          .where(eq(componentCategories.companyId, ctx.companyId)),
       ]);
       const categoryOf = savedCategoryResolver(savedRows);
 
@@ -160,11 +153,28 @@ export const payrollPeriodsRouter = router({
       };
     }),
 
-  getById: protectedProcedure
+  /**
+   * One period, **scoped to the caller's company**.
+   *
+   * This read used to match on `eq(payrollPeriods.id, input.id)` and nothing
+   * else, on a `protectedProcedure` with no `ctx.companyId` to scope with — so
+   * any signed-in member holding another company's period id received that
+   * period's row: its gross, its net, its control totals and the name of the
+   * file it was uploaded from. The same shape as the `ai.*` leak that
+   * CLAUDE.md records, and not a defence that period ids are random UUIDs:
+   * ids travel in URLs, logs and screenshots.
+   *
+   * `NOT_FOUND` rather than `FORBIDDEN`, so the refusal does not confirm that
+   * the id exists.
+   */
+  getById: memberProcedure
     .input(z.object({ id: z.string().uuid() }))
     .query(async ({ ctx, input }) => {
       const period = await ctx.db.query.payrollPeriods.findFirst({
-        where: eq(payrollPeriods.id, input.id),
+        where: and(
+          eq(payrollPeriods.id, input.id),
+          eq(payrollPeriods.companyId, ctx.companyId),
+        ),
       });
       if (!period) throw new TRPCError({ code: "NOT_FOUND", message: "Payroll period not found" });
       return period;
@@ -614,7 +624,7 @@ export const payrollPeriodsRouter = router({
     return { deleted: deleted.length };
   }),
 
-  getUploadUrl: protectedProcedure
+  getUploadUrl: memberProcedure
     .input(
       z.object({
         filename: z.string().min(1),
@@ -622,17 +632,12 @@ export const payrollPeriodsRouter = router({
       }),
     )
     .query(async ({ ctx, input }) => {
-      const currentUser = await ctx.db.query.users.findFirst({
-        where: eq(users.clerkUserId, ctx.userId),
-      });
-      if (!currentUser) throw new TRPCError({ code: "NOT_FOUND" });
-
-      const fileKey = `${currentUser.companyId}/${Date.now()}-${input.filename}`;
+      const fileKey = `${ctx.companyId}/${Date.now()}-${input.filename}`;
 
       const [session] = await ctx.db
         .insert(uploadSessions)
         .values({
-          companyId: currentUser.companyId,
+          companyId: ctx.companyId,
           filename: input.filename,
           fileKey,
           status: "processing",
