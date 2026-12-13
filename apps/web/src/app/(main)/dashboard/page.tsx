@@ -81,10 +81,42 @@ export default function DashboardPage() {
       setNarrative(buildNarrative(result.summary, result.currency));
     },
   });
-  const loading = comparison.isPending;
+
+  /**
+   * **The stored comparison this page opens on** (review PR 12.1).
+   *
+   * The page used to preselect two periods and then wait for a click, so
+   * arriving showed an empty screen with a Compare button on a company whose
+   * comparisons are already stored. `latest` reads the newest completed run
+   * and computes nothing, so the figures are on screen before anyone presses
+   * anything — and a **viewer**, who may not create a run, sees the same
+   * screen an admin does.
+   */
+  const latest = trpc.comparisons.latest.useQuery(undefined, {
+    // The stored run does not change while this page is open unless this page
+    // changes it, and `run`'s own `onSuccess` already sets the state.
+    refetchOnWindowFocus: false,
+  });
+
+  const loading = comparison.isPending || latest.isLoading;
+
+  /**
+   * Draw the stored run as soon as it arrives (review PR 12.1).
+   *
+   * Only while nothing has been computed in this session: once `run` has
+   * answered, its figures are the newer ones and this must not overwrite them.
+   */
+  useEffect(() => {
+    const stored = latest.data;
+    if (!stored || summary) return;
+    setSummary(stored.summary as AggregatedSummary);
+    setCurrency(stored.currency);
+    setNarrative(buildNarrative(stored.summary as AggregatedSummary, stored.currency));
+  }, [latest.data, summary]);
 
   // Preselect: the period named in the URL (from the Payroll Periods page's Compare
-  // action) against the one before it, else the two most recent.
+  // action) against the one before it, else the stored run's own pair, else the
+  // two most recent.
   useEffect(() => {
     if (periods.length === 0) return;
     const requested = searchParams.get("periodId");
@@ -96,9 +128,29 @@ export default function DashboardPage() {
       if (prior) setPreviousPeriodId(prior.id);
       return;
     }
+
+    /**
+     * The pair the figures on screen actually belong to (review PR 12.1).
+     * Preselecting the two most recent periods while drawing a stored run of
+     * an older pair would put one comparison in the dropdowns and another in
+     * the cards — which is the mismatch the stored ids exist to prevent. Both
+     * ids must still be periods this cadence lists, or the selectors would
+     * show blanks.
+     */
+    const stored = latest.data;
+    if (
+      stored &&
+      periods.some((p) => p.id === stored.currentPeriodId) &&
+      periods.some((p) => p.id === stored.previousPeriodId)
+    ) {
+      setCurrentPeriodId(stored.currentPeriodId);
+      setPreviousPeriodId(stored.previousPeriodId);
+      return;
+    }
+
     setCurrentPeriodId(periods[periods.length - 1]!.id);
     if (periods.length >= 2) setPreviousPeriodId(periods[periods.length - 2]!.id);
-  }, [periods, searchParams]);
+  }, [periods, searchParams, latest.data]);
 
   const runComparisonHandler = useCallback(() => {
     if (!currentPeriodId || !previousPeriodId || currentPeriodId === previousPeriodId) return;

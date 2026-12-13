@@ -20,7 +20,13 @@ import {
   DuplicateEmployeeIdsError,
 } from "@saas/payroll-core";
 import type { Category, ComparisonOutput, EmployeeRecord } from "@saas/payroll-core";
-import { memberProcedure, payDetailProcedure, router, PAY_DETAIL_ROLES } from "../trpc";
+import {
+  memberProcedure,
+  payDetailProcedure,
+  router,
+  PAY_DETAIL_ROLES,
+  EDITOR_ROLES,
+} from "../trpc";
 import { CategoryEnum } from "../categories";
 import { formatMoney } from "@/components/annual/annual-utils";
 import { parseRows } from "../parse-rows";
@@ -247,16 +253,84 @@ export const comparisonsRouter = router({
           fte: s.fte === null ? null : Number(s.fte),
         }));
 
-      const [run] = await ctx.db
-        .insert(comparisonRuns)
-        .values({
-          companyId: ctx.companyId,
-          currentPeriodId: input.currentPeriodId,
-          previousPeriodId: input.previousPeriodId,
-          status: "running",
-          createdById: ctx.currentUser.id,
-        })
-        .returning();
+      /**
+       * **One row per pair, not one per press** (review PR 12.1).
+       *
+       * This inserted unconditionally, so pressing Compare twice wrote a
+       * second `comparison_runs` row and a second full set of
+       * `comparison_results` — every employee, every component delta — for
+       * an answer the first row already held. `comparisons.list` filled with
+       * duplicates of one comparison, and the Dashboard's narrative and
+       * anomaly review were attached to whichever row the last press made.
+       *
+       * So a stored run for the same pair is **reused in place**: the pipeline
+       * still runs (it is pure, and the snapshots are already fetched above),
+       * but its output replaces that row's results rather than arriving beside
+       * them.
+       *
+       * **What "unchanged" means**: the run `completed` and was created after
+       * both periods were last written. `payroll_periods.updated_at` moves on
+       * a re-ingest, so a corrected upload stops qualifying without anything
+       * having to remember it — and the failure direction is a recompute, not
+       * a stale answer.
+       *
+       * Reusing rather than returning early is deliberate: the two returns
+       * would otherwise carry different shapes (the stored row holds
+       * `comparison_results`, the live path `ComparisonOutput[]`), and the
+       * Detailed View reads the latter. Rebuilding the outputs from storage is
+       * what `exportWorkbook` does in ~120 lines; a second copy of that is a
+       * worse trade than recomputing a pure function.
+       */
+      const reusable = await ctx.db.query.comparisonRuns.findFirst({
+        where: and(
+          eq(comparisonRuns.companyId, ctx.companyId),
+          eq(comparisonRuns.currentPeriodId, input.currentPeriodId),
+          eq(comparisonRuns.previousPeriodId, input.previousPeriodId),
+          eq(comparisonRuns.status, "completed"),
+          sql`${comparisonRuns.createdAt} >= ${currentPeriod.updatedAt}`,
+          sql`${comparisonRuns.createdAt} >= ${previousPeriod.updatedAt}`,
+        ),
+        orderBy: desc(comparisonRuns.createdAt),
+      });
+
+      /**
+       * **A viewer reads comparisons; it does not create them** (review PR
+       * 12.1). With a stored run there is nothing to decide — the pair has
+       * been compared and everyone may open it. Without one, answering means
+       * writing two tables, and that is a write on a procedure CLAUDE.md keeps
+       * open to viewers for *reading*.
+       *
+       * `FORBIDDEN` with the remedy named, not `NOT_FOUND`: nothing is being
+       * hidden, and the person needs to know an admin or manager has to run
+       * the pair once. The Dashboard reaches `comparisons.latest` first, so a
+       * viewer normally never gets here at all.
+       */
+      if (!reusable && !EDITOR_ROLES.includes(ctx.currentUser.role as (typeof EDITOR_ROLES)[number])) {
+        throw new TRPCError({
+          code: "FORBIDDEN",
+          message:
+            "This pair of periods has not been compared yet. An admin or manager needs to run it once, and then everyone can open it.",
+        });
+      }
+
+      let run = reusable;
+      if (run) {
+        // The stored results are about to be replaced, not added to.
+        await ctx.db
+          .delete(comparisonResults)
+          .where(eq(comparisonResults.comparisonRunId, run.id));
+      } else {
+        [run] = await ctx.db
+          .insert(comparisonRuns)
+          .values({
+            companyId: ctx.companyId,
+            currentPeriodId: input.currentPeriodId,
+            previousPeriodId: input.previousPeriodId,
+            status: "running",
+            createdById: ctx.currentUser.id,
+          })
+          .returning();
+      }
 
       try {
         /**
@@ -832,6 +906,84 @@ export const comparisonsRouter = router({
       ]);
 
       return { data, total: Number(total[0].count), page: input.page, pageSize: input.pageSize };
+    }),
+
+  /**
+   * **The comparison the Dashboard opens on** (review PR 12.1).
+   *
+   * The Dashboard preselected two periods and then waited for a click, so
+   * arriving at it showed an empty screen with a Compare button — on a company
+   * whose last twelve comparisons are already stored. Worse, the click spends
+   * the pipeline and a write for an answer that exists.
+   *
+   * This is the read that lets the page render on arrival: the newest
+   * `completed` run for the company, with the figures the Dashboard draws.
+   * It computes nothing and writes nothing, so a **viewer** opening the
+   * Dashboard gets the same screen an admin does without creating anything —
+   * which is the other half of 12.1.
+   *
+   * `null` rather than `NOT_FOUND` when a company has no run yet: "nothing
+   * compared yet" is a state the page draws, not an error it reports.
+   *
+   * It returns the two period ids so the page can set its own selectors to
+   * match what it is showing. Without them the figures would be one pair's and
+   * the dropdowns another's.
+   */
+  latest: memberProcedure
+    .input(
+      z
+        .object({
+          /**
+           * Narrow to one pair — what the page asks for once the user has
+           * chosen periods, so an existing run is drawn instead of recomputed.
+           */
+          currentPeriodId: z.string().uuid().optional(),
+          previousPeriodId: z.string().uuid().optional(),
+        })
+        .optional(),
+    )
+    .query(async ({ ctx, input }) => {
+      const filters = [
+        eq(comparisonRuns.companyId, ctx.companyId),
+        eq(comparisonRuns.status, "completed"),
+      ];
+      if (input?.currentPeriodId) {
+        filters.push(eq(comparisonRuns.currentPeriodId, input.currentPeriodId));
+      }
+      if (input?.previousPeriodId) {
+        filters.push(eq(comparisonRuns.previousPeriodId, input.previousPeriodId));
+      }
+
+      const run = await ctx.db.query.comparisonRuns.findFirst({
+        where: and(...filters),
+        orderBy: desc(comparisonRuns.createdAt),
+      });
+
+      if (!run || !run.resultSummary) return null;
+
+      const company = await ctx.db.query.companies.findFirst({
+        where: eq(companies.id, ctx.companyId),
+        columns: { currencyCode: true },
+      });
+
+      return {
+        comparisonRunId: run.id,
+        currentPeriodId: run.currentPeriodId,
+        previousPeriodId: run.previousPeriodId,
+        summary: run.resultSummary,
+        aiNarrative: run.aiNarrative,
+        /**
+         * What wrote the stored narrative. NULL is "unattributed" — a row from
+         * before migration 0012 — and the UI must not label it with a model.
+         */
+        aiNarrativeSource: run.aiNarrativeSource,
+        aiNarrativeModel: run.aiNarrativeModel,
+        currency: company?.currencyCode ?? "USD",
+        createdAt: run.createdAt,
+        canExport: PAY_DETAIL_ROLES.includes(
+          ctx.currentUser.role as (typeof PAY_DETAIL_ROLES)[number],
+        ),
+      };
     }),
 
   getSummary: memberProcedure
