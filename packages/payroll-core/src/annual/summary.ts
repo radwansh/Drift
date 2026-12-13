@@ -28,6 +28,7 @@ import {
   type OneOffsExcluded,
 } from "./forecast";
 import { computeHeadcountFlows, type HeadcountFlows } from "./headcount";
+import { leaveTagOf, leaveTotalsOf, type LeaveTag } from "./leave";
 import { computeYoY, type YoYResult } from "./yoy";
 import {
   computeBudgetView,
@@ -47,6 +48,41 @@ import type { AnnualWarning } from "./warnings";
 import { average, pct, roundMoney } from "./math";
 import { computeMonthlyView, type MonthlyPeriodInput, type MonthlyView } from "./monthly";
 import { minorUnits, smallestUnit } from "../money";
+
+/**
+ * **Paid leave, which the product could not see** (review PR 11.1).
+ *
+ * Every figure is inside `base_salary` and stays there: this view reports it,
+ * it does not reclassify it. See `leave.ts` for why the tag is read from the
+ * component key rather than from the classifier rule alone.
+ */
+export interface LeaveView {
+  /** Every tagged component, across the year. */
+  total: Money;
+  byTag: Partial<Record<LeaveTag, Money>>;
+  /** Paid leave over base salary. The AU year is 5.7%. */
+  shareOfBase: number | null;
+  /** Personal and sick leave, the part HR is asked about. */
+  personal: Money;
+  /**
+   * Employee-periods with a positive personal-leave amount — 130 on the AU
+   * year. `null` where no aggregate carries row counts, which is not 0.
+   */
+  personalOccurrences: number | null;
+  /**
+   * Leave days, where a days or hours column is mapped. `null` means the
+   * figures are **amount only**, and the panel says so rather than printing 0.
+   */
+  days: number | null;
+  /** The components behind the figures, largest first. */
+  components: {
+    key: string;
+    tag: LeaveTag;
+    category: Category;
+    total: Money;
+    occurrences: number | null;
+  }[];
+}
 
 export interface DepartmentTotalsInput {
   department: string;
@@ -94,6 +130,12 @@ export interface DepartmentView {
   costPerHeadFullYear: Money;
   /** Cost to date over average heads. Shown as the secondary figure. */
   costPerHeadYtd: Money;
+  /**
+   * **Paid leave inside this department's base pay** (review PR 11.1), and the
+   * personal/sick part of it, which is the one HR is asked about.
+   */
+  leaveTotal: Money;
+  personalLeaveTotal: Money;
   /**
    * **Overtime hours, by the department that worked them** (review PR 11.2).
    *
@@ -379,6 +421,11 @@ export interface AnnualSummary {
    * bug this PR exists to fix.
    */
   hours: HoursView;
+  /**
+   * **The year's paid leave** (review PR 11.1) — inside base pay, reported
+   * rather than reclassified.
+   */
+  leave: LeaveView;
   statutory: {
     effectiveTaxRate: number | null;
     employeeSocialSecurityRate: number | null;
@@ -867,6 +914,79 @@ export function computeSummary(opts: AnnualSummaryOptions): AnnualSummary {
 
   const uncategorisedKeys = Array.from(new Set(periodRows.flatMap((r) => r.uncategorisedKeys)));
 
+  /**
+   * Hoisted out of the returned object so paid leave can be taken from exactly
+   * the figures the categories panel shows (review PR 11.1). Summed across
+   * periods, not overwritten — see the note that used to sit here.
+   */
+  const ytdByKey = periodRows.reduce<Record<string, { category: Category; total: number }>>(
+    (acc, r) => {
+      for (const [k, v] of Object.entries(r.byKey)) {
+        const running = acc[k];
+        acc[k] = { category: v.category, total: (running?.total ?? 0) + v.total };
+      }
+      return acc;
+    },
+    {},
+  );
+
+  // ---- paid leave (review PR 11.1) ----
+  //
+  // Occurrences are **employee-periods**, taken from the per-component
+  // positive-row counts the aggregates already carry: a component paid to 12
+  // people in each of 11 months is 132 occurrences. That is the figure HR asks
+  // for ("how much personal leave did we have?") and it is not the number of
+  // people, which one id appearing in 11 months would overstate elevenfold.
+  const occurrencesByKey = new Map<string, number>();
+  for (const p of actual) {
+    for (const c of p.components) {
+      if (c.posRows > 0) {
+        occurrencesByKey.set(c.key, (occurrencesByKey.get(c.key) ?? 0) + c.posRows);
+      }
+    }
+  }
+
+  const leaveTotals = leaveTotalsOf(ytdByKey);
+  const leaveComponents = Object.entries(ytdByKey)
+    .map(([key, entry]) => ({ key, entry, tag: leaveTagOf(key, entry.category) }))
+    .filter((c): c is { key: string; entry: { category: Category; total: number }; tag: LeaveTag } =>
+      c.tag !== null,
+    )
+    .map((c) => ({
+      key: c.key,
+      tag: c.tag,
+      category: c.entry.category,
+      total: round(c.entry.total),
+      occurrences: occurrencesByKey.get(c.key) ?? null,
+    }))
+    .sort((a, b) => Math.abs(b.total) - Math.abs(a.total));
+
+  const baseForLeave = ytdCategories.base_salary ?? 0;
+  const personalKeys = leaveComponents.filter((c) => c.tag === "personal");
+  const personalOccurrences = personalKeys.reduce<number | null>(
+    (acc, c) => (c.occurrences === null ? acc : (acc ?? 0) + c.occurrences),
+    null,
+  );
+
+  /**
+   * Days only where a days or hours column is actually mapped. With none, the
+   * panel says "amount only" rather than printing 0 days beside a six-figure
+   * amount — which would read as "we paid 216,209.12 for no time off".
+   */
+  const leaveDays = quantityTotals.absence_days ?? null;
+
+  const leave: LeaveView = {
+    total: round(leaveTotals.total),
+    byTag: Object.fromEntries(
+      Object.entries(leaveTotals.byTag).map(([tag, value]) => [tag, round(value)]),
+    ) as Partial<Record<LeaveTag, Money>>,
+    shareOfBase: pct(leaveTotals.total, baseForLeave),
+    personal: round(leaveTotals.byTag.personal ?? 0),
+    personalOccurrences,
+    days: leaveDays,
+    components: leaveComponents,
+  };
+
   // An ambiguous column is uncategorised, so it would otherwise appear in both
   // warnings with two different explanations. It gets the specific question and
   // is taken out of the generic notice.
@@ -1044,6 +1164,8 @@ export function computeSummary(opts: AnnualSummaryOptions): AnnualSummary {
       absencesAmount: round(row.byCategory.absence_deduction ?? 0),
       // Hours are counts too, and absent means absent rather than zero
       // (review PR 11.2).
+      leaveTotal: round(leaveTotalsOf(row.byKey).total),
+      personalLeaveTotal: round(leaveTotalsOf(row.byKey).byTag.personal ?? 0),
       overtimeHours:
         row.quantities.overtime_hours === undefined
           ? null
@@ -1215,13 +1337,7 @@ export function computeSummary(opts: AnnualSummaryOptions): AnnualSummary {
       // year's label, the "Uncategorised components" row contradicted the
       // "Earnings not categorised" row three lines above it in the same table,
       // and the Excel Components sheet headed "Total to date" was December.
-      byKey: periodRows.reduce<Record<string, { category: Category; total: number }>>((acc, r) => {
-        for (const [k, v] of Object.entries(r.byKey)) {
-          const running = acc[k];
-          acc[k] = { category: v.category, total: (running?.total ?? 0) + v.total };
-        }
-        return acc;
-      }, {}),
+      byKey: ytdByKey,
       quantities: quantityTotals,
       mixedSignKeys: mixedKeys,
       uncategorisedKeys,
@@ -1229,6 +1345,7 @@ export function computeSummary(opts: AnnualSummaryOptions): AnnualSummary {
       // manager can put the question beside the column it is about.
       ambiguousKeys: ambiguousEntries,
     },
+    leave,
     categoryForecast: categoryForecast,
     categoryFullYear: categoryFullYear,
     oneOffsExcluded: forecast.oneOffs,

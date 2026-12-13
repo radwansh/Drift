@@ -232,6 +232,15 @@ export interface PresenceResult {
 
 export type ChangeLogKind =
   | "base_rate"
+  /**
+   * **A movement between components inside base pay** (review PR 11.1).
+   *
+   * A month of annual leave moves pay out of ordinary time and into a leave
+   * column without changing what the employee is paid. Logged as `base_rate`,
+   * that produced two entries a month saying the rate had changed: QH-1015 had
+   * **29** of them in a year with one real rate change.
+   */
+  | "leave"
   | "allowance"
   | "component_added"
   | "component_removed"

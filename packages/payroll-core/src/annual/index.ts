@@ -11,6 +11,7 @@ export * from "./forecast";
 export * from "./headcount";
 export * from "./yoy";
 export * from "./monthly";
+export * from "./leave";
 export * from "./budget";
 export * from "./summary";
 export * from "./math";

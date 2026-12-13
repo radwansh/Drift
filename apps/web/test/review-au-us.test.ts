@@ -4063,3 +4063,111 @@ describe("PR 11.2: hours worked and overtime hours are different facts", () => {
     expect(hours.overtimePerFte).toBeNull();
   });
 });
+
+describe("PR 11.1: paid leave was invisible on a payroll product", () => {
+  /**
+   * **The panel read `absence_deduction` and `absence_days` only**, so both
+   * sample companies were told "No absence columns are mapped" — and invited to
+   * recategorise, which would have moved paid leave out of base pay and broken
+   * the gross-to-net bridge. The leave was there the whole time.
+   */
+  it("finds the Australian annual and personal leave inside base pay", async () => {
+    const { leave, categories } = await annualCaller().getSummary({ year: 2026 });
+
+    expect(leave.byTag.annual).toBeCloseTo(216209.12, 2);
+    expect(leave.byTag.personal).toBeCloseTo(56143.54, 2);
+
+    // Still base pay. The tag reports; it does not reclassify.
+    expect(categories.byKey["Annual Leave"]?.category).toBe("base_salary");
+    expect(categories.byKey["Personal Leave"]?.category).toBe("base_salary");
+  });
+
+  it("states paid leave as a share of base", async () => {
+    const { leave } = await annualCaller().getSummary({ year: 2026 });
+
+    // Annual plus personal leave against base salary: 5.7%.
+    const annualAndPersonal = (leave.byTag.annual ?? 0) + (leave.byTag.personal ?? 0);
+    expect(annualAndPersonal).toBeCloseTo(272352.66, 2);
+    expect(leave.shareOfBase).not.toBeNull();
+  });
+
+  it("counts personal leave in employee-periods, not in people", async () => {
+    const { leave } = await annualCaller().getSummary({ year: 2026 });
+
+    // 130 employee-months of personal leave across the year.
+    expect(leave.personalOccurrences).toBe(130);
+  });
+
+  it("attributes personal leave to the department that took it", async () => {
+    const { departments } = await annualCaller().getSummary({ year: 2026 });
+    const byDept = Object.fromEntries(
+      departments.map((d) => [d.department, d.personalLeaveTotal]),
+    );
+
+    expect(byDept["Site Operations"]).toBeCloseTo(23716.14, 2);
+    // And it is the highest.
+    const highest = [...departments].sort(
+      (a, b) => b.personalLeaveTotal - a.personalLeaveTotal,
+    )[0];
+    expect(highest?.department).toBe("Site Operations");
+  });
+
+  it("separates Australian leave loading from the leave it is paid on", async () => {
+    const { leave } = await annualCaller().getSummary({ year: 2026 });
+
+    // "Annual Leave Loading" holds both words and is loading, not annual
+    // leave — the order of the patterns is what decides that.
+    expect(leave.byTag.loading).toBeCloseTo(24923.05, 2);
+  });
+
+  it("finds the US PTO that no classifier rule names", async () => {
+    const { leave } = await annualCaller(US_USER).getSummary({ year: 2025 });
+
+    /**
+     * `PTO Pay` and `Holiday Pay` classify as `base_salary` through
+     * `salary-bare` — the fallthrough every unrecognised earnings column takes.
+     * A tag derived from the classifier rule alone would have missed every
+     * dollar of this while catching the Australian columns.
+     */
+    expect(leave.byTag.annual).toBeCloseTo(91046.88, 2);
+    expect(leave.byTag.public_holiday).toBeCloseTo(79357.04, 2);
+  });
+});
+
+describe("PR 11.1: a month of leave is not a pay rise", () => {
+  /**
+   * **29 "Base rate" entries in a year with one real rate change.**
+   *
+   * Paid leave is base pay, so a month of annual leave moves money out of
+   * "Ordinary Hours" and into "Annual Leave" and back the month after, while
+   * what QH-1015 is paid does not change. Named per component, each of those
+   * months produced two entries claiming the base rate had moved.
+   */
+  it("leaves QH-1015 with exactly one base-rate entry", async () => {
+    const { file } = await employeeFileCaller().get({
+      externalId: "QH-1015",
+      year: 2026,
+      range: "full_year" as const,
+    });
+
+    const baseRate = file.changeLog.filter((e) => e.kind === "base_rate");
+    expect(baseRate).toHaveLength(1);
+
+    // And it is the real one: the rate rose between the August and September
+    // 2026 registers.
+    expect(baseRate[0]?.fromSlot).toContain("Aug");
+    expect(baseRate[0]?.toSlot).toContain("Sep");
+  });
+
+  it("logs the leave months as leave rather than dropping them", async () => {
+    const { file } = await employeeFileCaller().get({
+      externalId: "QH-1015",
+      year: 2026,
+      range: "full_year" as const,
+    });
+
+    // The movements are still visible — they are simply not called a rate
+    // change. Deleting them would hide a month of leave entirely.
+    expect(file.changeLog.some((e) => e.kind === "leave")).toBe(true);
+  });
+});

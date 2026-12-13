@@ -24,7 +24,7 @@ import { AnnualSuper } from "@/components/annual/annual-super";
 import { AnnualExceptions } from "@/components/annual/annual-exceptions";
 import { AnnualHeadcountChart } from "@/components/annual/annual-headcount-chart";
 import { AnnualCategories } from "@/components/annual/annual-categories";
-import { AnnualAbsences } from "@/components/annual/annual-absences";
+import { AnnualLeave } from "@/components/annual/annual-leave";
 import { AnnualHours } from "@/components/annual/annual-hours";
 import { AnnualDepartments } from "@/components/annual/annual-departments";
 import { AnnualYoY } from "@/components/annual/annual-yoy";
@@ -332,7 +332,7 @@ export function AnnualDashboard({
           <div className="grid grid-cols-1 items-start gap-6 xl:grid-cols-2">
             <AnnualCategories summary={summary} onCategorise={openCategoriser} />
             <div className="grid grid-cols-1 items-start gap-6">
-              <AnnualAbsences summary={summary} onCategorise={openCategoriser} />
+              <AnnualLeave summary={summary} onCategorise={openCategoriser} />
               {/* Review PR 11.2. Beside the absence panel, because the two
                   answer the same kind of question — what the register counted
                   rather than what it paid. */}

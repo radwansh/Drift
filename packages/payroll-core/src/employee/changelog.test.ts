@@ -46,7 +46,18 @@ describe("the July event (spec 8.1)", () => {
     const base = log.filter((e) => e.kind === "base_rate");
     expect(base).toHaveLength(1);
     const entry = base[0];
-    expect(entry?.key).toBe("Base Salary");
+    /**
+     * **No key: the entry is about total base** (review PR 11.1).
+     *
+     * This fixture has one base component, so the total and the component move
+     * by the same 679.87 — but the rule cannot depend on that. QH-1015's real
+     * September rise moved three base components at once and produced three
+     * "Base rate" entries for one rise, and an entry that names a key only
+     * when there happens to be one base component would read differently for
+     * the same event on two registers. The per-component detail is in the
+     * component matrix.
+     */
+    expect(entry?.key).toBeNull();
     expect(entry?.fromSlot).toBe("Jun 2025");
     expect(entry?.toSlot).toBe("Jul 2025");
     expect(entry?.previous).toBe(16187.41);
