@@ -315,6 +315,33 @@ describe("it produces a real file", () => {
     expect(wb.SheetNames).not.toContain("Bridge");
     expect(rowsOf(wb, "Flags")[0]).not.toContain("Exposure");
   });
+
+  /**
+   * Review PR 12.3. Without these the file was a list of everything the
+   * detector ever found, so the US year exported 345 commission warnings a
+   * payroll manager had already settled — and whoever received the file could
+   * not tell which of them anyone had looked at.
+   */
+  it("carries the review columns on the Flags sheet", async () => {
+    const header = rowsOf(workbookOf((await exportFor()).base64), "Flags")[0];
+    expect(header).toContain("Review");
+    expect(header).toContain("Note");
+  });
+
+  it("reads Open for a flag nobody has recorded anything about", async () => {
+    const rows = rowsOf(workbookOf((await exportFor()).base64), "Flags");
+    const header = rows[0]!;
+    const reviewAt = header.indexOf("Review");
+    const noteAt = header.indexOf("Note");
+
+    // Every flag here is untouched, which is what an unreviewed comparison
+    // looks like. "Open" rather than an empty cell: the absence of a review is
+    // the same fact as an open one, and a blank would read as missing data.
+    for (const row of rows.slice(1)) {
+      expect(row[reviewAt]).toBe("Open");
+      expect(row[noteAt]).toBe("");
+    }
+  });
 });
 
 describe("the Employees sheet", () => {

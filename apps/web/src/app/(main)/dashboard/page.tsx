@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useCallback, useEffect } from "react";
+import { useState, useCallback, useEffect, useMemo } from "react";
 import { useSearchParams } from "next/navigation";
 import type { AggregatedSummary } from "@saas/payroll-core";
 import type { AiNarrative } from "@saas/types";
@@ -17,6 +17,11 @@ import { ToCheckPanel } from "@/components/dashboard/to-check-panel";
 import { VarianceDistributionChart } from "@/components/dashboard/variance-distribution-chart";
 import { ComponentBreakdown } from "@/components/dashboard/component-breakdown";
 import { AnomalyFlagsPanel } from "@/components/dashboard/anomaly-flags-panel";
+import {
+  openExposureTotal,
+  withReviews,
+} from "@/components/dashboard/anomaly-groups";
+import { EDITOR_ROLES, PAY_DETAIL_ROLES } from "@/lib/roles";
 import { DepartmentBreakdown } from "@/components/dashboard/department-breakdown";
 import { TopMovers } from "@/components/dashboard/top-movers";
 
@@ -119,6 +124,57 @@ export default function DashboardPage() {
   });
 
   const loading = comparison.isPending || latest.isLoading;
+
+  /**
+   * **Review PR 12.3: the anomaly review state for the pair on screen.**
+   *
+   * Keyed on the two period ids rather than the run, so it survives a re-run —
+   * see `server/routers/anomaly-reviews.ts` for why that is the design.
+   */
+  const pairReady = currentPeriodId !== "" && previousPeriodId !== "";
+  const anomalyReviews = trpc.anomalyReviews.listForPair.useQuery(
+    { currentPeriodId, previousPeriodId },
+    { enabled: pairReady },
+  );
+
+  const account = trpc.auth.getMe.useQuery();
+  const role = account.data?.role ?? null;
+  const canReadPayDetail = role !== null && PAY_DETAIL_ROLES.includes(role as never);
+  const canSetReview = role !== null && EDITOR_ROLES.includes(role as never);
+
+  const setReviewMutation = trpc.anomalyReviews.set.useMutation({
+    onSuccess: () => {
+      void anomalyReviews.refetch();
+    },
+  });
+
+  const setReview = useCallback(
+    (input: { employeeExternalId: string; flagType: string; status: "open" | "reviewed" | "accepted" }) => {
+      if (!pairReady) return;
+      setReviewMutation.mutate({ ...input, currentPeriodId, previousPeriodId });
+    },
+    [setReviewMutation, currentPeriodId, previousPeriodId, pairReady],
+  );
+
+  /**
+   * **No department filter on this screen** (review PR 12.3).
+   *
+   * `AnomalyResult` carries the employee id and not their department, and the
+   * Dashboard holds only the `AggregatedSummary` — it never fetches the
+   * per-employee rows, which is what makes it two round trips. The panel
+   * supports the filter and hides it when no lookup is supplied; the Detailed
+   * View has the rows and is where it belongs. Reaching for the department
+   * here would mean fetching every employee to filter a panel.
+   */
+
+  /** Open exposure, which is what the tile reports (review PR 12.3). */
+  const openExposure = useMemo(
+    () =>
+      summary
+        ? openExposureTotal(withReviews(summary.anomalies, anomalyReviews.data ?? []))
+        : 0,
+    [summary, anomalyReviews.data],
+  );
 
   /**
    * Draw the stored run as soon as it arrives (review PR 12.1).
@@ -263,6 +319,12 @@ export default function DashboardPage() {
         />
         <ToCheckPanel
           exposure={summary.exposure}
+          /*
+            Review PR 12.3: the tile counts what nobody has dealt with. It
+            summed every finding, so marking one reviewed changed nothing on it
+            and the figure only ever grew.
+          */
+          openExposure={openExposure}
           currency={currency}
           currentLabel={currentLabel}
         />
@@ -270,7 +332,14 @@ export default function DashboardPage() {
 
       <div className="grid grid-cols-1 items-stretch gap-6 xl:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
         {narrative && <AiSummaryBanner narrative={narrative} source="rules" />}
-        <AnomalyFlagsPanel anomalies={summary.anomalies} currency={currency} />
+        <AnomalyFlagsPanel
+          anomalies={summary.anomalies}
+          currency={currency}
+          /* Review PR 12.3: the recorded judgements for this pair. */
+          reviews={anomalyReviews.data ?? []}
+          onSetReview={canSetReview ? setReview : undefined}
+          canReadPayDetail={canReadPayDetail}
+        />
       </div>
 
       <div className="grid grid-cols-1 items-start gap-6 xl:grid-cols-2">

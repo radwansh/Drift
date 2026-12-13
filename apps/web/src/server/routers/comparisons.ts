@@ -10,6 +10,7 @@ import {
   employeeSnapshots,
   users,
   companies,
+  anomalyReviews,
 } from "@saas/db";
 import {
   aggregateResults,
@@ -577,7 +578,8 @@ export const comparisonsRouter = router({
 
       // One batch: `db.batch` on neon-http sends the whole array as a single
       // HTTP request, so this costs one round trip rather than five.
-      const [companyRows, periodRows, resultRows, snapshotRows, overrideRows] = await ctx.db.batch([
+      const [companyRows, periodRows, resultRows, snapshotRows, overrideRows, flagReviews] =
+        await ctx.db.batch([
         ctx.db
           .select({ name: companies.name, currencyCode: companies.currencyCode })
           .from(companies)
@@ -644,6 +646,29 @@ export const comparisonsRouter = router({
           })
           .from(componentCategories)
           .where(eq(componentCategories.companyId, ctx.companyId)),
+        /**
+         * **Review PR 12.3: the judgements recorded for this pair.**
+         *
+         * In the same batch, so the Flags sheet's review columns cost no extra
+         * round trip. Keyed on the period pair rather than the run, which is
+         * what lets a note survive the re-run that follows a corrected upload —
+         * see `server/routers/anomaly-reviews.ts`.
+         */
+        ctx.db
+          .select({
+            employeeExternalId: anomalyReviews.employeeExternalId,
+            flagType: anomalyReviews.flagType,
+            status: anomalyReviews.status,
+            note: anomalyReviews.note,
+          })
+          .from(anomalyReviews)
+          .where(
+            and(
+              eq(anomalyReviews.companyId, ctx.companyId),
+              eq(anomalyReviews.currentPeriodId, run.currentPeriodId),
+              eq(anomalyReviews.previousPeriodId, run.previousPeriodId),
+            ),
+          ),
       ]);
 
       const current = periodRows.find((p) => p.id === run.currentPeriodId);
@@ -850,7 +875,13 @@ export const comparisonsRouter = router({
       const isCsv = input.format === "csv";
       const base64 = isCsv
         ? Buffer.from(buildComparisonCsv(filtered, meta), "utf8").toString("base64")
-        : buildComparisonWorkbook(filtered, summary, meta, { columns: input.columns });
+        : buildComparisonWorkbook(filtered, summary, meta, {
+            columns: input.columns,
+            // Review PR 12.3: the judgements already recorded for this pair, so
+            // the file does not present 345 settled commission warnings to an
+            // auditor as if nobody had looked at them.
+            reviews: flagReviews,
+          });
 
       /**
        * The export history, and it is a record of a download rather than a

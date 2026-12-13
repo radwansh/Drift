@@ -267,13 +267,57 @@ function componentRows(
   return rows;
 }
 
-/** One row per flag. */
-function flagRows(results: readonly ComparisonOutput[]): Cell[][] {
+export interface FlagReviewRow {
+  employeeExternalId: string;
+  flagType: string;
+  status: string;
+  note: string | null;
+}
+
+/**
+ * One row per flag, **with whatever anybody has concluded about it** (review
+ * PR 12.3).
+ *
+ * Without the review columns the file was a list of everything the detector
+ * ever found, so the US year exported 345 commission warnings a payroll
+ * manager had already settled — and whoever received the file had no way to
+ * tell which of them anyone had looked at. This is the file that goes to an
+ * auditor or into a board pack, which is exactly where "checked, and here is
+ * why" belongs.
+ *
+ * `Review` reads "Open" for a flag with no row: the absence of a review is the
+ * same fact as an open one, and an empty cell would read as missing data.
+ *
+ * The lookup key is `JSON.stringify([id, type])` rather than a joined string,
+ * so no separator can appear inside an employee id or a flag type and collide.
+ */
+function flagRows(
+  results: readonly ComparisonOutput[],
+  reviews: readonly FlagReviewRow[] = [],
+): Cell[][] {
   const rows: Cell[][] = [
-    ["Employee ID", "Employee", "Department", "Severity", "Type", "Description"],
+    [
+      "Employee ID",
+      "Employee",
+      "Department",
+      "Severity",
+      "Type",
+      "Description",
+      "Review",
+      "Note",
+    ],
   ];
+
+  const byKey = new Map(
+    reviews.map((r) => [JSON.stringify([r.employeeExternalId, r.flagType]), r] as const),
+  );
+
+  const label = (status: string) =>
+    status === "reviewed" ? "Reviewed" : status === "accepted" ? "Accepted" : "Open";
+
   for (const r of results) {
     for (const f of r.anomalyFlags ?? []) {
+      const review = byKey.get(JSON.stringify([r.employeeExternalId, f.type]));
       rows.push([
         r.employeeExternalId,
         r.employeeName,
@@ -281,6 +325,8 @@ function flagRows(results: readonly ComparisonOutput[]): Cell[][] {
         f.severity,
         f.type,
         f.description,
+        label(review?.status ?? "open"),
+        review?.note ?? "",
       ]);
     }
   }
@@ -374,6 +420,14 @@ function summaryRows(
 export interface ComparisonWorkbookOptions {
   /** Component keys to carry on the Components sheet. All of them when absent. */
   columns?: readonly string[];
+  /**
+   * **Review PR 12.3: what anybody has concluded about each flag.**
+   *
+   * From `anomaly_reviews`, for this period pair. Absent means no review state
+   * is available and every flag exports as "Open" — which is also what an
+   * untouched comparison looks like, correctly.
+   */
+  reviews?: readonly FlagReviewRow[];
 }
 
 /** Builds the workbook. Returns the raw bytes, base64-encoded for transport. */
@@ -391,7 +445,11 @@ export function buildComparisonWorkbook(
     sheet(componentRows(results, meta, options.columns), meta.decimals),
     "Components",
   );
-  XLSX.utils.book_append_sheet(wb, sheet(flagRows(results), meta.decimals), "Flags");
+  XLSX.utils.book_append_sheet(
+    wb,
+    sheet(flagRows(results, options.reviews ?? []), meta.decimals),
+    "Flags",
+  );
 
   return XLSX.write(wb, { type: "base64", bookType: "xlsx" });
 }
