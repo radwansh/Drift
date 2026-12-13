@@ -149,6 +149,9 @@ export default function PayrollPeriodsPage() {
       totalNet: Number(row.totalNet ?? 0),
       rawFileKey: row.rawFileKey,
       errorMessage: row.errorMessage,
+      // Review PR 12.7: so the row can say "Extra run" rather than showing two
+      // identical dates with no explanation.
+      runKind: row.runKind as PayrollPeriod["runKind"],
       createdAt: new Date(row.createdAt).toISOString(),
       updatedAt: new Date(row.updatedAt).toISOString(),
     }));

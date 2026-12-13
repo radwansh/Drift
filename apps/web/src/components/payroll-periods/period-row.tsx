@@ -103,7 +103,22 @@ export function PeriodRow({ period, check, onDelete, onCompare }: PeriodRowProps
 
   return (
     <TableRow>
-      <TableCell className="font-semibold text-cv-ink">{periodLabel}</TableCell>
+      <TableCell className="font-semibold text-cv-ink">
+        <span className="flex flex-wrap items-center gap-1.5">
+          {periodLabel}
+          {/*
+            Review PR 12.7. A second pay run carries the regular period's own
+            dates, so without this the list shows two rows reading "Feb 2026"
+            and a reader would take one for a mistake. Neutral, not a status
+            colour: an extra pay run is the payroll working.
+          */}
+          {period.runKind === "supplementary" && (
+            <Badge tone="neutral">
+              Extra run
+            </Badge>
+          )}
+        </span>
+      </TableCell>
       <TableCell className="whitespace-nowrap text-cv-ink-muted">
         {formatDateRange(period.dateRange.from, period.dateRange.to)}
       </TableCell>

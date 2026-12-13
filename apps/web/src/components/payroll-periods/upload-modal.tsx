@@ -24,6 +24,7 @@ import {
 import { MappingRow } from "./mapping-row";
 import { ArrowLeft, FileSpreadsheet, RefreshCw } from "lucide-react";
 import { cn, formatCurrency } from "@/lib/utils";
+import { formatPeriodLabel } from "@/lib/date";
 import type { PeriodType } from "@saas/types";
 import {
   isAustralianCompany,
@@ -429,6 +430,19 @@ export function UploadModal({ open, onOpenChange, defaults }: UploadModalProps) 
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
 
+  /**
+   * **What kind of run this is, asked only when it has to be** (review PR
+   * 12.7).
+   *
+   * `null` means unasked — the ordinary case, where nothing with these dates
+   * exists and the column is left NULL rather than guessed as "regular". The
+   * question appears only when the chosen dates already have a period, because
+   * that is the only time the answer changes anything: one answer replaces the
+   * stored register, the other adds a second pay run beside it, and getting it
+   * wrong silently removed a whole register from the year.
+   */
+  const [runKind, setRunKind] = useState<"replacement" | "supplementary" | null>(null);
+
   const [payDate, setPayDate] = useState("");
   const [payDateEdited, setPayDateEdited] = useState(false);
   const [mappings, setMappings] = useState<ColumnMappingState[]>([]);
@@ -631,6 +645,24 @@ export function UploadModal({ open, onOpenChange, defaults }: UploadModalProps) 
    * on a different period from the one being imported would report on a period
    * nobody is landing.
    */
+  /**
+   * **Does something already hold these dates?** (review PR 12.7)
+   *
+   * Reads the periods list the page has already fetched — the same query key,
+   * so React Query serves it from cache and this costs no request. Matched on
+   * the exact start and end: an *overlap* in the looser sense (a fortnight
+   * inside a month) is a different question with a different answer, and
+   * asking "is this a replacement?" about a period that merely intersects
+   * would be wrong.
+   *
+   * `ready` only. A period still processing, or one that failed, is not a
+   * register this could be a second run of.
+   */
+  const existingPeriods = trpc.payrollPeriods.list.useQuery(
+    { page: 1, pageSize: 100, status: "ready" },
+    { enabled: open },
+  );
+
   const periodRange = () => {
     const monthly = periodType === "monthly" && selectedYear && selectedMonth;
     return {
@@ -656,6 +688,33 @@ export function UploadModal({ open, onOpenChange, defaults }: UploadModalProps) 
    * learn from the lag is 0, which is the period end itself, and the hint
    * below says that is a guess rather than this company's habit.
    */
+  /**
+   * The stored period these dates would land on, or `null`.
+   *
+   * Recomputed as the dates change, so answering the question and then editing
+   * a date cannot leave a stale answer attached to a different period.
+   */
+  const overlappingPeriod = useMemo(() => {
+    const { from, to } = periodRange();
+    if (!from || !to) return null;
+    return (
+      existingPeriods.data?.data.find(
+        (row) => row.periodType === periodType && row.periodStart === from && row.periodEnd === to,
+      ) ?? null
+    );
+    // `periodRange` is a plain function over exactly the state in these deps.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [existingPeriods.data, periodType, dateFrom, dateTo, selectedMonth, selectedYear]);
+
+  /**
+   * An answer only means anything while the question is on screen. Clearing it
+   * when the overlap goes away stops a `replacement` chosen for one set of
+   * dates riding along to another.
+   */
+  useEffect(() => {
+    if (!overlappingPeriod) setRunKind(null);
+  }, [overlappingPeriod]);
+
   const proposedPayDate = (() => {
     const end = periodRange().to;
     if (!end || payDateHint.isPending) return null;
@@ -694,6 +753,12 @@ export function UploadModal({ open, onOpenChange, defaults }: UploadModalProps) 
         // the two dates are different facts, and a confident wrong QE day
         // would produce a confident wrong due date.
         payDate: payDate || null,
+        /**
+         * Review PR 12.7. Sent only when the question was asked and answered;
+         * `undefined` reaches the column as NULL, which is the pre-0017 rule
+         * and not a guessed "regular".
+         */
+        runKind: runKind ?? undefined,
         currencyCode: "USD",
         filename: fileName ?? "unknown",
         controlTotalGross: parseControlTotal(controlGross),
@@ -824,6 +889,9 @@ export function UploadModal({ open, onOpenChange, defaults }: UploadModalProps) 
     setValidationResult(null);
     setControlGross("");
     setControlNet("");
+    // Review PR 12.7: unasked again next time, rather than carrying an answer
+    // about one period's dates into another upload.
+    setRunKind(null);
     setSaved(false);
     setImportError(null);
     setImportResult(null);
@@ -847,12 +915,23 @@ export function UploadModal({ open, onOpenChange, defaults }: UploadModalProps) 
   const needsPeriodDates =
     step === 2 &&
     (periodType === "monthly" ? !selectedMonth || !selectedYear : !dateFrom || !dateTo);
+  /**
+   * **Review PR 12.7: the overlap question has to be answered, not defaulted.**
+   *
+   * Leaving it unanswered stores NULL, and NULL is newest-wins — the exact
+   * behaviour that took the US regular register off its slot when the March
+   * bonus arrived with the same dates. There is no safe default here: one
+   * answer deletes a register from the year and the other keeps two, so the
+   * person uploading is the only one who knows.
+   */
+  const needsRunKind = step === 2 && overlappingPeriod !== null && runKind === null;
   const needsIdentifier = step === 3 && !mappings.some((m) => m.isEmployeeId || m.isEmployeeName);
   const needsAnswers = step === 3 && unansweredQuestions.length > 0;
   const blockedByChecks = step === 4 && validationResult !== null && !validationResult.valid;
 
   const nextDisabled =
     needsPeriodDates ||
+    needsRunKind ||
     needsIdentifier ||
     needsAnswers ||
     blockedByChecks ||
@@ -865,6 +944,9 @@ export function UploadModal({ open, onOpenChange, defaults }: UploadModalProps) 
       return periodType === "monthly"
         ? "Choose a month and a year."
         : "Choose a start and an end date.";
+    }
+    if (needsRunKind) {
+      return "Say whether this replaces the stored period or is an extra run for the same dates.";
     }
     if (needsIdentifier) return "Tick Employee ID or Employee name on at least one column.";
     if (needsAnswers) {
@@ -1128,6 +1210,60 @@ export function UploadModal({ open, onOpenChange, defaults }: UploadModalProps) 
                 compliance panel says so rather than showing a date it worked
                 out from the wrong day.
               */}
+              {/*
+                Review PR 12.7. A second pay run carrying the regular period's
+                own dates used to supersede it: the US March 2026 bonus, paid
+                over 22 Feb–7 Mar 2026, took 129,502.95 of gross off that slot
+                and left "1 superseded upload ignored" as the only trace.
+                Asked here because the dates are chosen here, and only when
+                something already holds them.
+              */}
+              {overlappingPeriod && (
+                <Notice tone="warning" title="A period with these dates already exists">
+                  <p>
+                    {formatPeriodLabel(
+                      overlappingPeriod.periodType,
+                      overlappingPeriod.periodStart,
+                      overlappingPeriod.periodEnd,
+                    )}{" "}
+                    was uploaded from {overlappingPeriod.sourceFilename ?? "an earlier file"}. Which
+                    is this?
+                  </p>
+                  <div className="mt-3 flex flex-col gap-2">
+                    <label className="flex items-start gap-2 text-[13px]">
+                      <input
+                        type="radio"
+                        name="run-kind"
+                        className="mt-1"
+                        checked={runKind === "replacement"}
+                        onChange={() => setRunKind("replacement")}
+                      />
+                      <span>
+                        <span className="font-medium">A corrected version of that period.</span>{" "}
+                        <span className="text-cv-ink-muted">
+                          It replaces the stored register, and the year reports this one.
+                        </span>
+                      </span>
+                    </label>
+                    <label className="flex items-start gap-2 text-[13px]">
+                      <input
+                        type="radio"
+                        name="run-kind"
+                        className="mt-1"
+                        checked={runKind === "supplementary"}
+                        onChange={() => setRunKind("supplementary")}
+                      />
+                      <span>
+                        <span className="font-medium">An extra pay run for the same dates.</span>{" "}
+                        <span className="text-cv-ink-muted">
+                          A bonus or off-cycle run. Both are kept, and the year adds them together.
+                        </span>
+                      </span>
+                    </label>
+                  </div>
+                </Notice>
+              )}
+
               <TextField
                 label="Pay date"
                 type="date"
