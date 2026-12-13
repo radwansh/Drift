@@ -204,6 +204,15 @@ const COLUMN_ISSUE_MESSAGES: Record<string, string> = {
 interface UploadModalProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  /**
+   * **The period this was opened for** (review PR 12.5).
+   *
+   * A gap row on the periods list knows exactly which slot is missing, so the
+   * wizard opens on those dates rather than on a guess. Applied when the modal
+   * opens and not afterwards, so it seeds the form without fighting whoever is
+   * typing in it.
+   */
+  defaults?: { periodType?: string; periodStart?: string; periodEnd?: string } | null;
 }
 
 const PERIOD_TYPE_OPTIONS = Object.entries(PERIOD_TYPE_LABELS).map(([value, label]) => ({
@@ -341,7 +350,7 @@ function parseEmployeesFromData(
   });
 }
 
-export function UploadModal({ open, onOpenChange }: UploadModalProps) {
+export function UploadModal({ open, onOpenChange, defaults }: UploadModalProps) {
   const utils = trpc.useUtils();
   const ingest = trpc.payrollPeriods.ingest.useMutation();
   const checkData = trpc.payrollPeriods.checkData.useMutation();
@@ -400,6 +409,26 @@ export function UploadModal({ open, onOpenChange }: UploadModalProps) {
    * `payDateEdited` is what stops the proposal from overwriting a date the
    * admin typed when they then change the period end.
    */
+  /**
+   * Seed the period from the row that opened this (review PR 12.5).
+   *
+   * On `open` only: re-applying while the modal is up would overwrite a date
+   * the person had just corrected. A monthly slot also sets the month and year
+   * dropdowns, which are what the monthly form actually reads.
+   */
+  useEffect(() => {
+    if (!open || !defaults) return;
+    if (defaults.periodType) setPeriodType(defaults.periodType as PeriodType);
+    if (defaults.periodStart) setDateFrom(defaults.periodStart);
+    if (defaults.periodEnd) setDateTo(defaults.periodEnd);
+    if (defaults.periodType === "monthly" && defaults.periodEnd) {
+      setSelectedYear(defaults.periodEnd.slice(0, 4));
+      setSelectedMonth(String(Number(defaults.periodEnd.slice(5, 7))));
+    }
+    // `defaults` is read once per opening; see the comment above.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open]);
+
   const [payDate, setPayDate] = useState("");
   const [payDateEdited, setPayDateEdited] = useState(false);
   const [mappings, setMappings] = useState<ColumnMappingState[]>([]);
