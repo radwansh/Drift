@@ -2,6 +2,8 @@
 
 import { useState } from "react";
 import { useRouter } from "next/navigation";
+import { PeriodType } from "@saas/types";
+import { PERIOD_TYPE_LABELS } from "@/lib/constants";
 import {
   Badge,
   Button,
@@ -41,6 +43,12 @@ import { InviteStep } from "./invite-step";
 import { OnboardingStepper } from "./onboarding-stepper";
 
 type State = RouterOutputs["onboarding"]["getState"];
+
+/**
+ * The sentinel for "not sure yet" on pay frequency (review PR 12.4), for the
+ * same reason as `NO_INDUSTRY` below: Radix forbids an empty SelectItem value.
+ */
+const NO_PAY_FREQUENCY = "not-sure";
 
 /** The sentinel for "no industry": Radix forbids an empty SelectItem value. */
 const NO_INDUSTRY = "__none__";
@@ -113,6 +121,10 @@ function Steps({ state }: { state: State }) {
   );
   const [country, setCountry] = useState<string | null>(state.country);
   const [industry, setIndustry] = useState<string>(state.industry ?? NO_INDUSTRY);
+  /** Review PR 12.4. `NO_PAY_FREQUENCY` is "not sure yet", a real answer. */
+  const [payFrequency, setPayFrequency] = useState<string>(
+    state.payFrequency ?? NO_PAY_FREQUENCY,
+  );
   /**
    * The country's default, **unless the currency is locked**.
    *
@@ -214,7 +226,13 @@ function Steps({ state }: { state: State }) {
       } else if (step === 3) {
         await saveCurrency.mutateAsync({ currencyCode: currency });
       } else if (step === 4) {
-        await saveMonth.mutateAsync({ month });
+        await saveMonth.mutateAsync({
+          month,
+          // Review PR 12.4: `null` is "not said", and the wizard then infers
+          // the cadence from the registers instead.
+          payFrequency:
+            payFrequency === NO_PAY_FREQUENCY ? null : (payFrequency as PeriodType),
+        });
       } else {
         /**
          * Not re-sent if this exact address already went out. Step 5 is two
@@ -410,6 +428,47 @@ function Steps({ state }: { state: State }) {
                 {month === 1
                   ? "Your year totals run January to December."
                   : `Your year totals run ${MONTH_NAMES[month - 1]} to ${MONTH_NAMES[(month + 10) % 12]}.`}
+              </p>
+            </div>
+
+            {/*
+              **Review PR 12.4: how often the company pays**, beside the fiscal
+              start because both are "how your payroll year works".
+
+              It gates nothing. Its one job is to let the upload wizard propose
+              a period to a company that has uploaded nothing — which is exactly
+              when a proposal is worth most and when nothing can be inferred
+              from the registers. Skippable, and "Not sure yet" is a real answer
+              rather than a hidden default: a wrong frequency here would propose
+              wrong dates with a confident hint beside them.
+            */}
+            <div className="flex flex-col gap-2">
+              <label
+                htmlFor="onboarding-pay-frequency"
+                className="text-[13px] font-medium leading-[18px] text-cv-ink"
+              >
+                How often do you pay?
+              </label>
+              <Select
+                value={payFrequency}
+                onValueChange={(value) => setPayFrequency(value)}
+              >
+                <SelectTrigger id="onboarding-pay-frequency">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value={NO_PAY_FREQUENCY}>Not sure yet</SelectItem>
+                  {PeriodType.options.map((value) => (
+                    <SelectItem key={value} value={value}>
+                      {PERIOD_TYPE_LABELS[value] ?? value}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+              <p className="m-0 text-[13px] leading-[18px] text-cv-ink-subtle">
+                {payFrequency === NO_PAY_FREQUENCY
+                  ? "You can set this later. Uploads will tell us anyway."
+                  : "We will propose this period when you upload."}
               </p>
             </div>
             {/*

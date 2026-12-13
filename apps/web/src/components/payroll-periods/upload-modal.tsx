@@ -25,6 +25,7 @@ import { MappingRow } from "./mapping-row";
 import { ArrowLeft, FileSpreadsheet, RefreshCw } from "lucide-react";
 import { cn, formatCurrency } from "@/lib/utils";
 import { formatPeriodLabel } from "@/lib/date";
+import { datesFromFilename, suggestNextPeriod } from "./suggest-period";
 import type { PeriodType } from "@saas/types";
 import {
   isAustralianCompany,
@@ -689,6 +690,69 @@ export function UploadModal({ open, onOpenChange, defaults }: UploadModalProps) 
    * below says that is a guess rather than this company's habit.
    */
   /**
+   * **What to propose, and where the proposal came from** (review PR 12.4).
+   *
+   * The file name first, then the period after the last upload. The file name
+   * wins because it is about *this* file, where the sequence is about the last
+   * one — somebody re-uploading an older month wants that month, not the next
+   * one.
+   *
+   * `null` for both means four empty boxes, which is right: an invented date
+   * is worse than none.
+   */
+  const settings = trpc.settings.getCompany.useQuery(undefined, { enabled: open });
+  const proposedPeriod = useMemo(() => {
+    const fromName = fileName ? datesFromFilename(fileName) : null;
+    if (fromName) {
+      return {
+        periodType: fromName.periodType ?? null,
+        periodStart: fromName.periodStart,
+        periodEnd: fromName.periodEnd,
+        basis: "the file name",
+      };
+    }
+
+    const sequence = suggestNextPeriod(
+      (existingPeriods.data?.data ?? []).map((row) => ({
+        periodType: row.periodType,
+        periodStart: row.periodStart,
+        periodEnd: row.periodEnd,
+      })),
+      settings.data?.payFrequency ?? null,
+    );
+    return sequence
+      ? {
+          periodType: sequence.periodType as string,
+          periodStart: sequence.periodStart,
+          periodEnd: sequence.periodEnd,
+          basis: sequence.basis,
+        }
+      : null;
+  }, [fileName, existingPeriods.data, settings.data]);
+
+  /**
+   * Fill the empty boxes from the proposal, and never over a typed date or a
+   * gap row's own dates.
+   *
+   * `dateFrom` being empty is the test rather than a "touched" flag: the admin
+   * clearing a box back to empty is them asking for the proposal again, and the
+   * pay-date field beside this uses the same shape for the same reason.
+   */
+  useEffect(() => {
+    if (!open || !proposedPeriod || defaults) return;
+    if (dateFrom || dateTo) return;
+    if (proposedPeriod.periodType) setPeriodType(proposedPeriod.periodType as PeriodType);
+    setDateFrom(proposedPeriod.periodStart);
+    setDateTo(proposedPeriod.periodEnd);
+    if (proposedPeriod.periodType === "monthly") {
+      setSelectedYear(proposedPeriod.periodEnd.slice(0, 4));
+      setSelectedMonth(String(Number(proposedPeriod.periodEnd.slice(5, 7))));
+    }
+    // Only when the boxes are empty; see the comment above.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, proposedPeriod, defaults]);
+
+  /**
    * The stored period these dates would land on, or `null`.
    *
    * Recomputed as the dates change, so answering the question and then editing
@@ -1210,6 +1274,21 @@ export function UploadModal({ open, onOpenChange, defaults }: UploadModalProps) 
                 compliance panel says so rather than showing a date it worked
                 out from the wrong day.
               */}
+              {/*
+                Review PR 12.4: the proposal, and where it came from.
+                A guess the admin cannot see would be worse than four empty
+                boxes — these are the dates that decide which slot a register
+                lands on, so the basis is printed and the fields stay editable.
+              */}
+              {proposedPeriod &&
+                dateFrom === proposedPeriod.periodStart &&
+                dateTo === proposedPeriod.periodEnd && (
+                  <p className="m-0 text-xs leading-4 text-cv-ink-subtle">
+                    Proposed from {proposedPeriod.basis}. Change it if this file covers a
+                    different period.
+                  </p>
+                )}
+
               {/*
                 Review PR 12.7. A second pay run carrying the regular period's
                 own dates used to supersede it: the US March 2026 bonus, paid
