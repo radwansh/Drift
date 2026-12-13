@@ -21,13 +21,32 @@ export const MONTH_NAMES = [
  * This handles re-uploads of the *same* period. An off-cycle run with different
  * dates that belongs to the same calendar slot is a separate concern, merged by
  * groupBySlot in slots.ts.
+ *
+ * **A supplementary run is never superseded, and never supersedes**
+ * (review PR 12.7). Keeping the newest upload per date range is right for a
+ * corrected re-upload and silently wrong for a second pay run carrying the same
+ * dates: the US March 2026 bonus was paid as its own run over 22 Feb–7 Mar 2026,
+ * so this kept the 80,090.00 bonus and dropped **129,502.95** of regular gross,
+ * leaving one info line reading "1 superseded upload ignored" as the only
+ * trace. `groupBySlot` then sums both runs into the slot, which is what makes
+ * the slot's gross 209,592.95 again.
+ *
+ * `runKind` absent or NULL keeps the pre-0017 rule, because a period uploaded
+ * before the column existed recorded no kind and reporting it as regular would
+ * be a guess.
  */
-export function dedupePeriods<T extends { periodType: string; periodStart: string; periodEnd: string; createdAt: string }>(
+export function dedupePeriods<T extends { periodType: string; periodStart: string; periodEnd: string; createdAt: string; runKind?: string | null; id?: string }>(
   periods: readonly T[],
 ): T[] {
   const newest = new Map<string, T>();
   for (const p of periods) {
-    const key = `${p.periodType}|${p.periodStart}|${p.periodEnd}`;
+    // A supplementary run is keyed to itself, so it shares a bucket with
+    // nothing: it cannot lose to a later regular upload, and a later regular
+    // upload cannot lose to it.
+    const key =
+      p.runKind === "supplementary"
+        ? `supplementary|${p.id ?? `${p.periodStart}|${p.createdAt}`}`
+        : `${p.periodType}|${p.periodStart}|${p.periodEnd}`;
     const existing = newest.get(key);
     if (!existing || p.createdAt > existing.createdAt) newest.set(key, p);
   }
@@ -35,7 +54,7 @@ export function dedupePeriods<T extends { periodType: string; periodStart: strin
 }
 
 /** How many uploads were superseded by de-duplication (for DUPLICATES_IGNORED). */
-export function countSupersededUploads<T extends { periodType: string; periodStart: string; periodEnd: string; createdAt: string }>(
+export function countSupersededUploads<T extends { periodType: string; periodStart: string; periodEnd: string; createdAt: string; runKind?: string | null; id?: string }>(
   periods: readonly T[],
 ): number {
   return periods.length - dedupePeriods(periods).length;

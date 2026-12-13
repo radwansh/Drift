@@ -58,6 +58,13 @@ const PeriodRowSchema = z.object({
   currencyCode: z.string(),
   createdAt: z.union([z.string(), z.date()]).transform(toIsoTimestamp),
   /**
+   * **Review PR 12.7**, and it has to be on the schema rather than only in the
+   * SELECT: a zod object strips the keys it does not declare, so the column
+   * arrived, was dropped here, and `dedupePeriods` saw `undefined` and
+   * superseded the regular run exactly as before.
+   */
+  runKind: z.string().nullable(),
+  /**
    * `payroll_periods.pay_date`, nullable and null unless a pay-date column was
    * mapped (review PR 10 item 4). Not used by the Employee File itself — it is
    * carried on `payDateByPeriodId` below, for the exceptions report's tax-year
@@ -245,7 +252,11 @@ export async function resolveEmployeeFileScope(
              total_net            AS "totalNet",
              control_total_gross  AS "controlTotalGross",
              control_total_net    AS "controlTotalNet",
-             total_employees      AS "employeeCount"
+             total_employees      AS "employeeCount",
+             -- Review PR 12.7: dedupePeriods reads it. Without it every
+             -- supplementary run read as undefined here and was superseded,
+             -- which is the 129,502.95 the US March 2026 slot lost.
+             run_kind             AS "runKind"
       FROM payroll_periods
       WHERE company_id = ${companyId}
         AND status = 'ready'

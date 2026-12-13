@@ -452,6 +452,17 @@ export const payrollPeriodsRouter = router({
         filename: z.string().min(1).max(500),
         uploadSessionId: z.string().uuid().optional(),
         /**
+         * **What kind of pay run this is** (review PR 12.7).
+         *
+         * Optional, and absent means absent: a period uploaded without one is
+         * stored with NULL and keeps the pre-0017 de-duplication rule. Only
+         * `supplementary` changes anything — it exempts the period from
+         * de-duplication so a second run carrying the regular period's dates is
+         * summed into the slot instead of replacing it, which is the
+         * 129,502.95 of regular US gross that used to disappear.
+         */
+        runKind: z.enum(["regular", "supplementary", "replacement"]).optional(),
+        /**
          * **Review PR 5.8: the QE day** — the day the employees were paid.
          * `docs/AU_PAYROLL_SPEC.md` section 4.2 starts the Payday Super clock
          * on it, and it is neither `periodEnd` nor the day the run was
@@ -544,6 +555,7 @@ export const payrollPeriodsRouter = router({
           periodStart: input.periodStart,
           periodEnd: input.periodEnd,
           currencyCode: validation.detectedCurrency ?? input.currencyCode,
+          runKind: input.runKind,
           filename: input.filename,
           uploadSessionId: input.uploadSessionId,
           controlTotalGross: input.controlTotalGross,

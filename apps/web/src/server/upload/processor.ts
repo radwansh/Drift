@@ -57,6 +57,8 @@ interface ProcessInput {
   periodStart: string;
   periodEnd: string;
   currencyCode: string;
+  /** Review PR 12.7. Absent is stored as NULL and keeps the pre-0017 rule. */
+  runKind?: "regular" | "supplementary" | "replacement";
   filename: string;
   uploadSessionId?: string;
   /**
@@ -302,6 +304,10 @@ export async function processUpload(input: ProcessInput): Promise<ProcessResult>
     payDate,
     sourceFilename: input.filename,
     currencyCode: input.currencyCode,
+    // Review PR 12.7. Undefined stays undefined -> NULL: a caller that does
+    // not state a kind gets the pre-0017 behaviour rather than a guessed
+    // "regular", which is the distinction both de-duplication paths rest on.
+    runKind: input.runKind ?? null,
     status: "processing",
     totalEmployees: snapshots.length,
     totalGross: String(totalGross),
