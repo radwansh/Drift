@@ -26,6 +26,10 @@ import {
   fiscalYearInterval,
   fiscalYearOf,
   resolveFiscalStartMonth,
+  // Review PR 13: the decision, the merge, and the bound on a stored value.
+  DEFAULT_MIN_GROUP_SIZE,
+  normaliseMinGroupSize,
+  mergeDepartmentViews,
 } from "@saas/payroll-core";
 import {
   generateAnnualInsights,
@@ -598,6 +602,17 @@ interface SummaryContext {
   allPeriodTypes: PeriodType[];
   allCurrencies: string[];
   companyName: string | undefined;
+  /**
+   * **The company's minimum group size** (review PR 13), carried on the context
+   * because it comes off the `settings` column this already reads.
+   *
+   * It is on the **context** and not applied inside it, because the context is
+   * memoised for 30 seconds per inputs and the suppression depends on the
+   * caller's role. One computation serves an admin and a viewer, suppressed on
+   * the way out — the same reason review PR 11.3's leaver redaction sits where
+   * it does.
+   */
+  minGroupSize: number;
 }
 
 export interface SummaryInput {
@@ -616,6 +631,25 @@ export interface SummaryInput {
  */
 const SUMMARY_TTL_MS = 30_000;
 const summaryMemo = new Map<string, { at: number; value: SummaryContext }>();
+
+/**
+ * **Drop the memo when a setting it captured changes** (review PR 13).
+ *
+ * The memo keys on the procedure's *inputs* — year, cadence, currency, forecast
+ * method — and the context it caches carries three things that come off
+ * `companies.settings` instead: the fiscal start month, the statutory year basis
+ * and the minimum group size. So a company that changes one of those would keep
+ * seeing the old answer for up to thirty seconds, with nothing on screen to say
+ * why the number did not move.
+ *
+ * `writeFiscalStartMonth` has called this since it existed; it is exported now
+ * because `settings.updateCompany` writes `minGroupSize` and needs the same drop.
+ * Exported as a function rather than the map, so a caller cannot read or edit
+ * the cache — only discard it.
+ */
+export function clearSummaryMemo(): void {
+  summaryMemo.clear();
+}
 
 function memoKey(companyId: string, input: SummaryInput): string {
   return [
@@ -742,7 +776,10 @@ async function buildSummaryContext(
 
   const companyRow = companyRows[0];
   const companyCurrency = companyRow?.currencyCode;
-  const companySettings = (companyRow?.settings ?? {}) as { fiscalStartMonth?: number };
+  const companySettings = (companyRow?.settings ?? {}) as {
+    fiscalStartMonth?: number;
+    minGroupSize?: number;
+  };
   /**
    * **Which date decides the tax year** (review PR 10 item 4). Read here and
    * handed to the engine so the summary states the convention its statutory
@@ -952,6 +989,15 @@ async function buildSummaryContext(
     allPeriodTypes,
     allCurrencies,
     companyName: companyRow?.name,
+    /**
+     * Normalised here rather than at each reader: the write path validates, so
+     * an out-of-range value can only come from a direct SQL edit, and the right
+     * answer to one of those is the nearest sensible minimum — never a crash on
+     * the dashboard, and never a silent fall back to no suppression at all.
+     */
+    minGroupSize: normaliseMinGroupSize(
+      companySettings.minGroupSize ?? DEFAULT_MIN_GROUP_SIZE,
+    ),
   };
 }
 
@@ -1159,7 +1205,7 @@ export const annualRouter = router({
       }),
     )
     .query(async ({ ctx, input }) => {
-      const { summary } = await loadSummaryContext(ctx, input);
+      const { summary, minGroupSize } = await loadSummaryContext(ctx, input);
       /**
        * **The leavers table names individuals, so a viewer gets the counts.**
        *
@@ -1172,13 +1218,46 @@ export const annualRouter = router({
        *
        * `byType` and `tenure` are aggregates and stay: how many people left
        * and how long they had been there names nobody. A department with one
-       * leaver does identify that person to a reader who knows the team, which
-       * is what review PR 13's small-group suppression is for and is not
-       * settled here.
+       * leaver does identify that person to a reader who knows the team — which
+       * is what the small-group suppression below is for.
        */
-      if (canReadPayDetail(ctx.currentUser.role)) return summary;
+      /**
+       * `smallGroupNote` is on **both** branches, null here. A procedure whose
+       * two returns differ in shape gives the client a union, and every reader
+       * of the department table would have to narrow it before touching any
+       * field — so one shape, with the note empty where nothing was merged.
+       */
+      if (canReadPayDetail(ctx.currentUser.role)) return { ...summary, smallGroupNote: null };
+
+      /**
+       * **Small-group suppression** (review PR 13).
+       *
+       * AU Management is an average headcount of 1 and AUD 254,576.04, which is
+       * the General Manager's pay; US Executive is 1 and USD 303,185.84, the
+       * CEO's. A department table says "this department costs X", and for a
+       * department of one that sentence is a salary stated as a company fact.
+       *
+       * **The joiners, leavers and turnover ride inside the merged row** —
+       * `DepartmentView` carries them, and `mergeDepartmentViews` sums the
+       * counts and recomputes the rate over the group. There is no separate
+       * per-department flow series on `AnnualSummary` to suppress alongside it.
+       */
+      const { rows: departments, merged } = mergeDepartmentViews(
+        summary.departments,
+        minGroupSize,
+      );
       return {
         ...summary,
+        departments,
+        smallGroupNote: merged
+          ? {
+              label: merged.label,
+              departments: merged.departments.length,
+              headcount: merged.headcount,
+              belowMinimum: merged.belowMinimum,
+              minGroupSize,
+            }
+          : null,
         attrition: {
           ...summary.attrition,
           leavers: summary.attrition.leavers.map((l) => ({
@@ -1694,8 +1773,23 @@ export const annualRouter = router({
       }),
     )
     .query(async ({ ctx, input }) => {
-      const { summary, companyName } = await loadSummaryContext(ctx, input);
-      const base64 = buildAnnualWorkbook(summary, {
+      const { summary, companyName, minGroupSize } = await loadSummaryContext(ctx, input);
+      /**
+       * **Small-group suppression reaches the export too** (review PR 13), and
+       * this is the strongest case for it: the workbook leaves the product. A
+       * spreadsheet row reading "Executive · 1 · USD 303,185.84" is the CEO's
+       * salary in a file that can be mailed on, and this procedure is a
+       * `memberProcedure`, so a viewer may produce it.
+       *
+       * Suppressed **here rather than inside `buildAnnualWorkbook`** so there is
+       * one rule and one place it is decided — a workbook that applied its own
+       * would be a second answer to "is this group too small", which is exactly
+       * how five places came to match periods to slots by hand.
+       */
+      const exported = canReadPayDetail(ctx.currentUser.role)
+        ? summary
+        : { ...summary, departments: mergeDepartmentViews(summary.departments, minGroupSize).rows };
+      const base64 = buildAnnualWorkbook(exported, {
         companyName: companyName ?? "Company",
         generatedAt: new Date(),
         generatedBy: ctx.currentUser.id,
@@ -1704,7 +1798,7 @@ export const annualRouter = router({
       return {
         filename: `${safeName}-annual-${summary.year}-${summary.currency}.xlsx`,
         base64,
-        sheets: annualWorkbookSheets(summary),
+        sheets: annualWorkbookSheets(exported),
       };
     }),
 
@@ -1725,7 +1819,7 @@ export const annualRouter = router({
       }),
     )
     .query(async ({ ctx, input }) => {
-      const { summary } = await loadSummaryContext(ctx, input);
+      const { summary, minGroupSize } = await loadSummaryContext(ctx, input);
 
       if (!input.department) {
         return {
@@ -1736,7 +1830,28 @@ export const annualRouter = router({
         };
       }
 
-      const dept = summary.departments.find((d) => d.department === input.department);
+      /**
+       * **Review PR 13: the drill-down is the back door, and it takes a name.**
+       *
+       * This procedure finds a department by the name in the input, so
+       * suppressing the table on `getSummary` while leaving this open would be
+       * theatre — a viewer who knows a department is called "Management" asks
+       * for it here and reads AUD 254,576.04 anyway. The lookup therefore runs
+       * against **the same suppressed list** the caller's own table was built
+       * from, which has two consequences, both wanted:
+       *
+       * - Asking for a merged member returns `NOT_FOUND`, the refusal this
+       *   procedure already has for an unknown department. It does not say "you
+       *   may not", because that would confirm the department exists and how
+       *   many people are in it, which is the fact being withheld.
+       * - Asking for "Other (small teams)" returns the merged row, so the
+       *   group a viewer *can* see is still drillable to its periods.
+       */
+      const visible = canReadPayDetail(ctx.currentUser.role)
+        ? summary.departments
+        : mergeDepartmentViews(summary.departments, minGroupSize).rows;
+
+      const dept = visible.find((d) => d.department === input.department);
       if (!dept) throw new TRPCError({ code: "NOT_FOUND", message: "Department not found" });
 
       return {

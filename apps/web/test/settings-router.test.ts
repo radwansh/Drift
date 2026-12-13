@@ -442,6 +442,8 @@ describe("settings.updateCompany refuses the keys it does not own", () => {
       "country",
       "currencyCode",
       "id",
+      // Review PR 13: the privacy floor the department table is suppressed by.
+      "minGroupSize",
       "name",
       // Review PR 12.4: lifted out by name, like every other field here.
       "payFrequency",
@@ -461,6 +463,8 @@ describe("settings.updateCompany refuses the keys it does not own", () => {
       "country",
       "currencyCode",
       "id",
+      // Review PR 13: the privacy floor the department table is suppressed by.
+      "minGroupSize",
       "name",
       // Review PR 12.4: lifted out by name, like every other field here.
       "payFrequency",
@@ -641,6 +645,73 @@ describe("payFrequency", () => {
     const seeded = await seedCompany(ctx.db, "payfreq-viewer", "USD");
     await expect(
       caller(seeded, "viewer").updateCompany({ settings: { payFrequency: "monthly" } }),
+    ).rejects.toThrow();
+  });
+});
+
+/**
+ * **Review PR 13: the minimum group size.**
+ *
+ * A privacy floor, not a capability — nobody buys it, and raising it only hides
+ * more. It is writable for that reason, and validated because lowering it
+ * reveals more.
+ */
+describe("minGroupSize", () => {
+  it("defaults to 3 with nothing stored", async () => {
+    const seeded = await seedCompany(ctx.db, "mgs-default", "USD");
+    expect((await caller(seeded, "admin").getCompany()).minGroupSize).toBe(3);
+  });
+
+  it("is writable, and comes back from getCompany", async () => {
+    const seeded = await seedCompany(ctx.db, "mgs-write", "USD");
+    await caller(seeded, "admin").updateCompany({ settings: { minGroupSize: 5 } });
+    expect((await caller(seeded, "admin").getCompany()).minGroupSize).toBe(5);
+  });
+
+  it("takes 1, which means no suppression", async () => {
+    const seeded = await seedCompany(ctx.db, "mgs-one", "USD");
+    await caller(seeded, "admin").updateCompany({ settings: { minGroupSize: 1 } });
+    expect((await caller(seeded, "admin").getCompany()).minGroupSize).toBe(1);
+  });
+
+  it("refuses 0, a fraction, a string and null", async () => {
+    const seeded = await seedCompany(ctx.db, "mgs-bad", "USD");
+    const admin = caller(seeded, "admin");
+    // 0 would mean "suppress nothing" by a different route than 1, and leave two
+    // numbers meaning the same thing.
+    await expect(admin.updateCompany({ settings: { minGroupSize: 0 } })).rejects.toThrow(
+      /whole number between 1 and 100/,
+    );
+    await expect(admin.updateCompany({ settings: { minGroupSize: 2.5 } })).rejects.toThrow(
+      /whole number/,
+    );
+    await expect(admin.updateCompany({ settings: { minGroupSize: "3" } })).rejects.toThrow(
+      /whole number/,
+    );
+    // `null` is a real answer for `payFrequency` and not for this: there is no
+    // safe inference for a privacy floor.
+    await expect(admin.updateCompany({ settings: { minGroupSize: null } })).rejects.toThrow(
+      /whole number/,
+    );
+    await expect(admin.updateCompany({ settings: { minGroupSize: 101 } })).rejects.toThrow(
+      /whole number/,
+    );
+  });
+
+  it("reads a clamped value for one written straight into the column", async () => {
+    const seeded = await seedCompany(ctx.db, "mgs-raw", "USD");
+    await ctx.db.execute(
+      sql`UPDATE companies SET settings = settings || '{"minGroupSize":0}'::jsonb WHERE id = ${seeded.companyId}`,
+    );
+    // The nearest sensible minimum, never a crash on the dashboard and never a
+    // silent fall back to no suppression.
+    expect((await caller(seeded, "admin").getCompany()).minGroupSize).toBe(1);
+  });
+
+  it("refuses a viewer", async () => {
+    const seeded = await seedCompany(ctx.db, "mgs-viewer", "USD");
+    await expect(
+      caller(seeded, "viewer").updateCompany({ settings: { minGroupSize: 10 } }),
     ).rejects.toThrow();
   });
 });
