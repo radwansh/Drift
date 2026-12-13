@@ -36,7 +36,10 @@ type SortKey =
   | "shareOfTotal"
   | "costPerHeadFullYear"
   | "overtimeHours"
-  | "avgFte";
+  | "avgFte"
+  | "joiners"
+  | "leavers"
+  | "turnoverRate";
 
 const COLUMNS: { key: SortKey; label: string; numeric: boolean }[] = [
   { key: "department", label: "Department", numeric: false },
@@ -49,6 +52,10 @@ const COLUMNS: { key: SortKey; label: string; numeric: boolean }[] = [
   // `formatRatio`, never `formatMoney`.
   { key: "overtimeHours", label: "Overtime", numeric: true },
   { key: "avgFte", label: "Avg FTE", numeric: true },
+  // Review PR 11.3, on 6.2's definitions applied per department.
+  { key: "joiners", label: "Joiners", numeric: true },
+  { key: "leavers", label: "Leavers", numeric: true },
+  { key: "turnoverRate", label: "Turnover", numeric: true },
 ];
 
 /**
@@ -202,6 +209,26 @@ export function AnnualDepartments({ summary }: AnnualDepartmentsProps) {
                 <TableCell className="cv-num">
                   {d.avgFte === null ? "—" : formatRatio(d.avgFte)}
                 </TableCell>
+                <TableCell className="cv-num">{formatCount(d.joiners)}</TableCell>
+                <TableCell className="cv-num">{formatCount(d.leavers)}</TableCell>
+                <TableCell className="cv-num">
+                  {/* A rate over a handful of people is arithmetically right
+                      and says almost nothing — Safety & Quality is 1 leaver
+                      over an average of 1.92 people, which is 52%. The figure
+                      is shown with the reason beside it rather than hidden. */}
+                  {d.turnoverRate === null ? (
+                    "—"
+                  ) : d.smallGroup ? (
+                    <span
+                      className="text-cv-ink-muted"
+                      title={`Over an average of ${formatRatio(d.avgHeadcountEmployed)} people — too few for a rate to mean much`}
+                    >
+                      {formatPct(d.turnoverRate)}*
+                    </span>
+                  ) : (
+                    formatPct(d.turnoverRate)
+                  )}
+                </TableCell>
               </TableRow>
             ))}
             {totals && (
@@ -222,6 +249,9 @@ export function AnnualDepartments({ summary }: AnnualDepartmentsProps) {
                 <TableCell className="cv-num">
                   {summary.hours.avgFte === null ? "—" : formatRatio(summary.hours.avgFte)}
                 </TableCell>
+                <TableCell className="cv-num">{formatCount(summary.headcount.joinerTotal)}</TableCell>
+                <TableCell className="cv-num">{formatCount(summary.headcount.leaverTotal)}</TableCell>
+                <TableCell className="cv-num">{formatPct(summary.headcount.turnoverRate)}</TableCell>
               </TableRow>
             )}
           </TableBody>

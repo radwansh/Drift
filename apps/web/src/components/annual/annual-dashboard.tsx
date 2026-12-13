@@ -25,6 +25,7 @@ import { AnnualExceptions } from "@/components/annual/annual-exceptions";
 import { AnnualHeadcountChart } from "@/components/annual/annual-headcount-chart";
 import { AnnualCategories } from "@/components/annual/annual-categories";
 import { AnnualLeave } from "@/components/annual/annual-leave";
+import { AnnualAttrition } from "@/components/annual/annual-attrition";
 import { AnnualHours } from "@/components/annual/annual-hours";
 import { AnnualDepartments } from "@/components/annual/annual-departments";
 import { AnnualYoY } from "@/components/annual/annual-yoy";
@@ -328,6 +329,10 @@ export function AnnualDashboard({
           <AnnualYoYDrivers summary={summary} />
 
           <AnnualHeadcountChart summary={summary} />
+
+          {/* Review PR 11.3: under the headcount chart, because it answers the
+              question that chart raises — who left, and from where. */}
+          <AnnualAttrition summary={summary} />
 
           <div className="grid grid-cols-1 items-start gap-6 xl:grid-cols-2">
             <AnnualCategories summary={summary} onCategorise={openCategoriser} />

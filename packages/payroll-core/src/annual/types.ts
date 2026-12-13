@@ -241,6 +241,22 @@ export interface EmploymentRowInput {
   hireDate: string | null;
   terminationDate: string | null;
   gross: number;
+  /**
+   * The department on this row (review PR 11.3). A leaver belongs to the
+   * department on their **last** row, not their first.
+   */
+  department?: string | null;
+  /**
+   * The component keys on this row, supplied **only for a row carrying a
+   * termination date** (review PR 11.3).
+   *
+   * It is how a leaver's type is inferred: a final pay holding notice,
+   * redundancy or severance is an involuntary exit. Restricted to leaver rows
+   * on purpose — the keys of every row of every period would be the whole
+   * components JSON dragged through a query that does not need it, which is
+   * the fault the roster CTE's explicit column list exists to avoid.
+   */
+  finalPayKeys?: readonly string[] | null;
 }
 
 export interface ExpectedSlot {

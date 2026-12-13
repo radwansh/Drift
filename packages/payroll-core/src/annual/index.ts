@@ -12,6 +12,7 @@ export * from "./headcount";
 export * from "./yoy";
 export * from "./monthly";
 export * from "./leave";
+export * from "./attrition";
 export * from "./budget";
 export * from "./summary";
 export * from "./math";

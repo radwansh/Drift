@@ -43,6 +43,7 @@ import {
   type MemberContext,
 } from "../trpc";
 import { mergeCompanySettings } from "../company-settings";
+import { canReadPayDetail } from "@/lib/roles";
 import {
   parseRows,
   Numeric,
@@ -145,6 +146,9 @@ const EmployeeRowSchema = z.object({
   hireDate: z.union([z.string(), z.date()]).nullable().transform(toIsoDateOrNull),
   terminationDate: z.union([z.string(), z.date()]).nullable().transform(toIsoDateOrNull),
   gross: Numeric,
+  /** Review PR 11.3: the department on this row, and the leaver's final pay. */
+  department: z.string(),
+  finalPayKeys: z.array(z.string()).nullable(),
 });
 
 /**
@@ -380,7 +384,31 @@ function yearQueries(
              r.employee_name        AS "employeeName",
              r.hire_date            AS "hireDate",
              r.termination_date     AS "terminationDate",
-             COALESCE(r.gross_salary, 0)::numeric AS gross
+             COALESCE(r.gross_salary, 0)::numeric AS gross,
+             -- Review PR 11.3. A leaver belongs to the department on their
+             -- last row, so the department rides on the roster rather than
+             -- being looked up again.
+             COALESCE(r.department, 'Unassigned') AS department,
+             -- For a row carrying a termination date only: the components the
+             -- final pay actually held, which is what tells an involuntary
+             -- exit from a voluntary one. Every row's keys would be the whole
+             -- components JSON through a query that does not need it.
+             --
+             -- **Non-zero values only**, which is the whole of it: an upload
+             -- writes every mapped column, zeros included, so a bare key list
+             -- said every leaver had been paid in lieu of notice and made all
+             -- five Australian exits read as involuntary. The regex guard
+             -- before the cast is the one periodComponentTotals uses, because
+             -- a components map may legitimately hold a non-numeric value.
+             CASE
+               WHEN r.termination_date IS NOT NULL
+               THEN ARRAY(
+                 SELECT e.key
+                 FROM jsonb_each(r.components) AS e
+                 WHERE (e.value #>> '{}') ~ '^-?[0-9]+(\.[0-9]+)?$'
+                   AND (e.value #>> '{}')::numeric <> 0
+               )
+             END AS "finalPayKeys"
       FROM valid_periods p
       LEFT JOIN snaps r ON r.payroll_period_id = p.id
       WHERE r.id IS NOT NULL
@@ -469,6 +497,8 @@ function assemblePeriods(
       hireDate: r.hireDate,
       terminationDate: r.terminationDate,
       gross: r.gross,
+      department: r.department,
+      finalPayKeys: r.finalPayKeys,
     });
     employmentRowsByPeriod.set(r.id, rows);
   }
@@ -1106,7 +1136,36 @@ export const annualRouter = router({
     )
     .query(async ({ ctx, input }) => {
       const { summary } = await loadSummaryContext(ctx, input);
-      return summary;
+      /**
+       * **The leavers table names individuals, so a viewer gets the counts.**
+       *
+       * Review PR 11.3 asks for the table for admins and managers, and counts
+       * for everyone else. The redaction is here rather than inside
+       * `buildSummaryContext` on purpose: that is memoised for 30 seconds per
+       * inputs, so redacting inside it would serve whichever shape the first
+       * caller in the window happened to need — an admin's names to a viewer,
+       * or a viewer's blanks to an admin.
+       *
+       * `byType` and `tenure` are aggregates and stay: how many people left
+       * and how long they had been there names nobody. A department with one
+       * leaver does identify that person to a reader who knows the team, which
+       * is what review PR 13's small-group suppression is for and is not
+       * settled here.
+       */
+      if (canReadPayDetail(ctx.currentUser.role)) return summary;
+      return {
+        ...summary,
+        attrition: {
+          ...summary.attrition,
+          leavers: summary.attrition.leavers.map((l) => ({
+            ...l,
+            employeeExternalId: "",
+            employeeName: null,
+            finalPay: 0,
+            tenureMonths: null,
+          })),
+        },
+      };
     }),
 
   /**

@@ -4171,3 +4171,114 @@ describe("PR 11.1: a month of leave is not a pay rise", () => {
     expect(file.changeLog.some((e) => e.kind === "leave")).toBe(true);
   });
 });
+
+describe("PR 11.3: attrition by department, by type, and who left", () => {
+  /**
+   * **Turnover existed only for the whole company.** Every row carries a hire
+   * date and names its department, and three of the five Australian leavers
+   * were paid "Payment in Lieu of Notice" — so the data supported all of this
+   * before any of it was reported.
+   */
+  it("gives each Australian department its own turnover", async () => {
+    const { departments } = await annualCaller().getSummary({ year: 2026 });
+    const byDept = Object.fromEntries(departments.map((d) => [d.department, d]));
+
+    const site = byDept["Site Operations"];
+    expect(site?.leavers).toBe(4);
+    expect(site?.avgHeadcountEmployed).toBeCloseTo(24.83, 2);
+    expect(site?.turnoverRate).toBeCloseTo(16.1, 1);
+    expect(site?.smallGroup).toBe(false);
+  });
+
+  it("marks a rate taken over two people as a small group", async () => {
+    const { departments } = await annualCaller().getSummary({ year: 2026 });
+    const safety = departments.find((d) => d.department === "Safety & Quality");
+
+    // 1 leaver over an average of 1.92 people. Arithmetically right, and it
+    // says almost nothing about the department — so the figure is shown with
+    // a note rather than hidden.
+    expect(safety?.leavers).toBe(1);
+    expect(safety?.avgHeadcountEmployed).toBeCloseTo(1.92, 2);
+    expect(safety?.turnoverRate).toBeCloseTo(52, 0);
+    expect(safety?.smallGroup).toBe(true);
+  });
+
+  it("infers an involuntary exit from what the final pay contained", async () => {
+    const { attrition } = await annualCaller().getSummary({ year: 2026 });
+
+    expect(attrition.byType.involuntary_inferred).toBe(3);
+    expect(attrition.byType.voluntary_or_unknown).toBe(2);
+
+    // "Involuntary (inferred)" says what it is: read from a component key, not
+    // from a reason anybody recorded. No sample register maps a
+    // termination-reason column, and nothing here pretends one did.
+    expect(attrition.leavers).toHaveLength(5);
+  });
+
+  it("states tenure at exit and tenure of the people still there", async () => {
+    const { attrition } = await annualCaller().getSummary({ year: 2026 });
+
+    expect(attrition.tenure.exitAverageMonths).toBeCloseTo(54.2, 1);
+    expect(attrition.tenure.currentAverageMonths).toBeCloseTo(70.9, 1);
+    expect(attrition.tenure.underTwelveMonths).toBe(10);
+    expect(attrition.tenure.currentHeadcount).toBe(49);
+  });
+
+  it("names each leaver with the department they left from", async () => {
+    const { attrition } = await annualCaller().getSummary({ year: 2026 });
+
+    // A leaver belongs to the department on their **last** row, not their
+    // first, so a mid-year move counts against where they actually left.
+    for (const leaver of attrition.leavers) {
+      expect(leaver.department).not.toBe("");
+      expect(leaver.terminationDate).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+    }
+    const bySite = attrition.leavers.filter((l) => l.department === "Site Operations");
+    expect(bySite).toHaveLength(4);
+  });
+
+  it("gives the US departments their own turnover too", async () => {
+    const { departments } = await annualCaller(US_USER).getSummary({ year: 2026 });
+    const byDept = Object.fromEntries(
+      departments.map((d) => [d.department, d.turnoverRate]),
+    );
+
+    expect(byDept["Customer Service"]).toBeCloseTo(18.5, 1);
+    expect(byDept["Transport"]).toBeCloseTo(17.2, 1);
+    expect(byDept["Warehouse"]).toBeCloseTo(5.5, 1);
+  });
+});
+
+describe("PR 11.3: a viewer sees the counts, not the names", () => {
+  /**
+   * The leavers table names individuals and states what their final pay was,
+   * which is pay detail — so it follows `PAY_DETAIL_ROLES` rather than the
+   * summary's own `memberProcedure`. The counts and the tenure averages stay:
+   * how many people left and how long they had been there names nobody.
+   */
+  it("strips the names and the final pay for a viewer", async () => {
+    const au = await ensureUser(ctx.db, AU_USER, { email: "review-au@example.test" });
+    await ctx.db.execute(sql`
+      INSERT INTO users (company_id, email, name, role, clerk_user_id)
+      VALUES (${au.companyId}, 'viewer@review-au.test', 'viewer', 'viewer', 'clerk_review_au_viewer')
+      ON CONFLICT (email) DO NOTHING
+    `);
+
+    const asViewer = await annualCaller("clerk_review_au_viewer").getSummary({ year: 2026 });
+
+    expect(asViewer.attrition.leavers).toHaveLength(5);
+    for (const leaver of asViewer.attrition.leavers) {
+      expect(leaver.employeeName).toBeNull();
+      expect(leaver.employeeExternalId).toBe("");
+      expect(leaver.finalPay).toBe(0);
+    }
+
+    // The aggregates a viewer may see are untouched.
+    expect(asViewer.attrition.byType.involuntary_inferred).toBe(3);
+    expect(asViewer.attrition.tenure.exitAverageMonths).toBeCloseTo(54.2, 1);
+
+    // And an admin still gets the table.
+    const asAdmin = await annualCaller().getSummary({ year: 2026 });
+    expect(asAdmin.attrition.leavers.every((l) => l.employeeExternalId !== "")).toBe(true);
+  });
+});

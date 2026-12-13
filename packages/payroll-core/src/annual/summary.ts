@@ -29,6 +29,14 @@ import {
 } from "./forecast";
 import { computeHeadcountFlows, type HeadcountFlows } from "./headcount";
 import { leaveTagOf, leaveTotalsOf, type LeaveTag } from "./leave";
+import {
+  collectLeavers,
+  computeWorkforceTenure,
+  SMALL_GROUP_HEADCOUNT,
+  type LeaverRecord,
+  type LeaverType,
+  type WorkforceTenure,
+} from "./attrition";
 import { computeYoY, type YoYResult } from "./yoy";
 import {
   computeBudgetView,
@@ -84,6 +92,20 @@ export interface LeaveView {
   }[];
 }
 
+/**
+ * **Who left, why, and from where** (review PR 11.3).
+ *
+ * `leavers` names individuals, so the router strips the names and the final
+ * pay for a role without pay-detail access — a viewer sees the counts and the
+ * types, which is what the review asks for.
+ */
+export interface AttritionView {
+  leavers: LeaverRecord[];
+  /** How many of each type. The AU year is 3 involuntary, 2 voluntary or unknown. */
+  byType: Partial<Record<LeaverType, number>>;
+  tenure: WorkforceTenure;
+}
+
 export interface DepartmentTotalsInput {
   department: string;
   components: readonly {
@@ -130,6 +152,28 @@ export interface DepartmentView {
   costPerHeadFullYear: Money;
   /** Cost to date over average heads. Shown as the secondary figure. */
   costPerHeadYtd: Money;
+  /**
+   * **Joiners, leavers and turnover for this department** (review PR 11.3),
+   * from the company definitions applied to this department's rows — never a
+   * second derivation.
+   */
+  joiners: number;
+  leavers: number;
+  /**
+   * Leavers over this department's average **employed** headcount. That is the
+   * mean of the period-end employed figures, not `avgHeadcount` above, which
+   * is the register's row count: Site Operations is 4 over 24.83 = 16.1%.
+   */
+  turnoverRate: number | null;
+  avgHeadcountEmployed: number | null;
+  /**
+   * **True where the department is too small for a rate to mean much.**
+   *
+   * Safety & Quality is 1 leaver over an average of 1.92 people — 52%, which
+   * is arithmetically right and says almost nothing about the department. The
+   * UI shows the note rather than hiding the figure.
+   */
+  smallGroup: boolean;
   /**
    * **Paid leave inside this department's base pay** (review PR 11.1), and the
    * personal/sick part of it, which is the one HR is asked about.
@@ -426,6 +470,8 @@ export interface AnnualSummary {
    * rather than reclassified.
    */
   leave: LeaveView;
+  /** **Who left, why and from where** (review PR 11.3). */
+  attrition: AttritionView;
   statutory: {
     effectiveTaxRate: number | null;
     employeeSocialSecurityRate: number | null;
@@ -678,6 +724,58 @@ export function computeSummary(opts: AnnualSummaryOptions): AnnualSummary {
       return slot ? { label: slot.label, code: slot.code } : null;
     },
   });
+  /**
+   * ---- attrition by department (review PR 11.3) ----
+   *
+   * `computeHeadcountFlows` once per department, over that department's own
+   * rows. Nothing is re-derived: a department's turnover is the company
+   * definition applied to a subset, so the two cannot disagree about who left.
+   *
+   * `previousYearLastEmployeeIds` is deliberately not passed — it is a prior
+   * *company* roster, and only the no-hire-date fallback reads it. Handing a
+   * company roster to a department would make everybody on it look like a
+   * continuing member of every department at once.
+   */
+  const departmentNames = new Set<string>();
+  for (const p of actual) {
+    for (const r of p.employmentRows ?? []) {
+      departmentNames.add(r.department ?? "Unassigned");
+    }
+  }
+  const flowsByDepartment = new Map<string, HeadcountFlows>();
+  for (const dept of departmentNames) {
+    flowsByDepartment.set(
+      dept,
+      computeHeadcountFlows({
+        periods: actual.map((p) => ({
+          ...p,
+          employmentRows: (p.employmentRows ?? []).filter(
+            (r) => (r.department ?? "Unassigned") === dept,
+          ),
+        })),
+        slotIndexes: actualSlots.map((s) => s.index),
+        periodsPerYear: expected.length,
+        periodsElapsed,
+      }),
+    );
+  }
+
+  const leavers = collectLeavers(actual.map((p) => ({ rows: p.employmentRows ?? [] })));
+  const lastActualPeriod = actual[actual.length - 1];
+  const attrition: AttritionView = {
+    leavers,
+    byType: leavers.reduce<Partial<Record<LeaverType, number>>>((acc, l) => {
+      acc[l.type] = (acc[l.type] ?? 0) + 1;
+      return acc;
+    }, {}),
+    tenure: computeWorkforceTenure({
+      currentRows: lastActualPeriod?.employmentRows ?? [],
+      periodEnd: lastActualPeriod?.periodEnd ?? null,
+      leavers,
+      allRows: actual.flatMap((p) => p.employmentRows ?? []),
+    }),
+  };
+
   const avgHeadcountYtd = headcount.avgHeadcount;
   /**
    * What the forecast holds, and what an estimated or forecast row charts:
@@ -1146,6 +1244,7 @@ export function computeSummary(opts: AnnualSummaryOptions): AnnualSummary {
     // Cost = gross + employer costs. Employee deductions are already *inside*
     // gross, so adding them (as v1 did) inflated every department by its own
     // withholdings and pushed cost per head above the company average.
+    const deptFlows = flowsByDepartment.get(d.department);
     const deptFte = d.fteTotal ?? fteTotalOf(row);
     const deptGross = typeof d.gross === "number" ? d.gross : sumEarnings([row]);
     const actualDep = round(deptGross + employerCosts);
@@ -1164,6 +1263,12 @@ export function computeSummary(opts: AnnualSummaryOptions): AnnualSummary {
       absencesAmount: round(row.byCategory.absence_deduction ?? 0),
       // Hours are counts too, and absent means absent rather than zero
       // (review PR 11.2).
+      joiners: deptFlows?.joinerTotal ?? 0,
+      leavers: deptFlows?.leaverTotal ?? 0,
+      turnoverRate: deptFlows?.turnoverRate ?? null,
+      avgHeadcountEmployed:
+        deptFlows === undefined ? null : roundMoney(deptFlows.avgHeadcount),
+      smallGroup: deptFlows !== undefined && deptFlows.avgHeadcount < SMALL_GROUP_HEADCOUNT,
       leaveTotal: round(leaveTotalsOf(row.byKey).total),
       personalLeaveTotal: round(leaveTotalsOf(row.byKey).byTag.personal ?? 0),
       overtimeHours:
@@ -1346,6 +1451,7 @@ export function computeSummary(opts: AnnualSummaryOptions): AnnualSummary {
       ambiguousKeys: ambiguousEntries,
     },
     leave,
+    attrition,
     categoryForecast: categoryForecast,
     categoryFullYear: categoryFullYear,
     oneOffsExcluded: forecast.oneOffs,
