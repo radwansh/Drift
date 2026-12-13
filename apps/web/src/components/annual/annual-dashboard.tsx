@@ -25,6 +25,7 @@ import { AnnualExceptions } from "@/components/annual/annual-exceptions";
 import { AnnualHeadcountChart } from "@/components/annual/annual-headcount-chart";
 import { AnnualCategories } from "@/components/annual/annual-categories";
 import { AnnualAbsences } from "@/components/annual/annual-absences";
+import { AnnualHours } from "@/components/annual/annual-hours";
 import { AnnualDepartments } from "@/components/annual/annual-departments";
 import { AnnualYoY } from "@/components/annual/annual-yoy";
 import { AnnualYoYDrivers } from "@/components/annual/annual-yoy-drivers";
@@ -332,6 +333,10 @@ export function AnnualDashboard({
             <AnnualCategories summary={summary} onCategorise={openCategoriser} />
             <div className="grid grid-cols-1 items-start gap-6">
               <AnnualAbsences summary={summary} onCategorise={openCategoriser} />
+              {/* Review PR 11.2. Beside the absence panel, because the two
+                  answer the same kind of question — what the register counted
+                  rather than what it paid. */}
+              <AnnualHours summary={summary} onCategorise={openCategoriser} />
               <AnnualMix summary={summary} />
             </div>
           </div>

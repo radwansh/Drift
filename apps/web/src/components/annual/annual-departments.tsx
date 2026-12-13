@@ -14,7 +14,13 @@ import {
   TableCell,
 } from "@/components/ui/table";
 import { cn } from "@/lib/utils";
-import { formatCount, formatMoney, formatPct } from "@/components/annual/annual-utils";
+import {
+  formatCount,
+  formatHours,
+  formatMoney,
+  formatPct,
+  formatRatio,
+} from "@/components/annual/annual-utils";
 import { ScrollShadow } from "@/components/annual/scroll-shadow";
 import { AnnualDrilldown } from "@/components/annual/annual-drilldown";
 
@@ -28,7 +34,9 @@ type SortKey =
   | "actual"
   | "fullYear"
   | "shareOfTotal"
-  | "costPerHeadFullYear";
+  | "costPerHeadFullYear"
+  | "overtimeHours"
+  | "avgFte";
 
 const COLUMNS: { key: SortKey; label: string; numeric: boolean }[] = [
   { key: "department", label: "Department", numeric: false },
@@ -37,6 +45,10 @@ const COLUMNS: { key: SortKey; label: string; numeric: boolean }[] = [
   { key: "fullYear", label: "Full year", numeric: true },
   { key: "shareOfTotal", label: "Share", numeric: true },
   { key: "costPerHeadFullYear", label: "Cost per head", numeric: true },
+  // Review PR 11.2. Counts, not money — the cells go through `formatHours` and
+  // `formatRatio`, never `formatMoney`.
+  { key: "overtimeHours", label: "Overtime", numeric: true },
+  { key: "avgFte", label: "Avg FTE", numeric: true },
 ];
 
 /**
@@ -180,6 +192,16 @@ export function AnnualDepartments({ summary }: AnnualDepartmentsProps) {
                     "—"
                   )}
                 </TableCell>
+                {/* Review PR 11.2: counts, so `formatHours` and `formatRatio`.
+                    `null` is "no such column is mapped" and prints as an em
+                    dash; a department that worked none, on a register that does
+                    map the column, prints 0 hours. */}
+                <TableCell className="cv-num">
+                  {d.overtimeHours === null ? "—" : formatHours(d.overtimeHours)}
+                </TableCell>
+                <TableCell className="cv-num">
+                  {d.avgFte === null ? "—" : formatRatio(d.avgFte)}
+                </TableCell>
               </TableRow>
             ))}
             {totals && (
@@ -192,6 +214,14 @@ export function AnnualDepartments({ summary }: AnnualDepartmentsProps) {
                 <TableCell className="cv-num">{formatMoney(totals.fullYear, currency)}</TableCell>
                 <TableCell className="cv-num">100.0%</TableCell>
                 <TableCell className="cv-num">—</TableCell>
+                {/* The company figures, not a sum of the rows: `summary.hours`
+                    is where they are defined once. */}
+                <TableCell className="cv-num">
+                  {summary.hours.overtime === null ? "—" : formatHours(summary.hours.overtime)}
+                </TableCell>
+                <TableCell className="cv-num">
+                  {summary.hours.avgFte === null ? "—" : formatRatio(summary.hours.avgFte)}
+                </TableCell>
               </TableRow>
             )}
           </TableBody>

@@ -8,6 +8,7 @@ import {
   formatHeadcountAverage,
   formatMoney,
   formatPct,
+  formatRatio,
   periodNameFor,
   type Scope,
 } from "@/components/annual/annual-utils";
@@ -159,7 +160,23 @@ export function AnnualKpiCards({ summary }: AnnualKpiCardsProps) {
       scope: "to_date",
       subtext:
         costPerEmployeeAnnualised !== null
-          ? `Annualised ${formatCompact(costPerEmployeeAnnualised, currency)} on average headcount ${formatHeadcountAverage(summary.avgHeadcountFullYear)}.`
+          ? [
+              `Annualised ${formatCompact(costPerEmployeeAnnualised, currency)} on average headcount ${formatHeadcountAverage(summary.avgHeadcountFullYear)}.`,
+              /**
+               * **Per FTE, where the register states one** (review PR 11.2).
+               *
+               * Cost per head counts a half-time employee as a whole one, so a
+               * company with much part-time work reads cheaper per person than
+               * it is per unit of work. Both figures are shown rather than one
+               * replacing the other: heads is what a headcount budget is set
+               * in, FTE is what the work actually costs.
+               */
+              summary.hours.costPerFte !== null
+                ? `${formatCompact(summary.hours.costPerFte, currency)} per FTE on ${formatRatio(summary.hours.avgFte)} average FTE.`
+                : null,
+            ]
+              .filter(Boolean)
+              .join(" ")
           : undefined,
     },
     {
