@@ -30,6 +30,17 @@ import { TRPCError } from "@trpc/server";
  */
 export const Numeric = z.union([z.string(), z.number()]).transform(Number);
 
+/**
+ * A `numeric` that is genuinely absent rather than zero.
+ *
+ * `SUM()` over a column no row has set returns NULL, and wrapping it in
+ * `COALESCE(..., 0)` would turn "nobody mapped an FTE column" into "every
+ * employee is 0.0 FTE". Review PR 11.2 needs the difference.
+ */
+export const NumericOrNull = z
+  .union([z.string(), z.number(), z.null()])
+  .transform((v) => (v === null ? null : Number(v)));
+
 export const IntLike = z
   .union([z.string(), z.number()])
   .transform((v) => Math.trunc(Number(v)));

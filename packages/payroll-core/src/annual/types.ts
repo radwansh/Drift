@@ -196,6 +196,15 @@ export interface AnnualPeriodInput {
    * that pays in arrears.
    */
   payDate?: string | null;
+  /**
+   * The period's total FTE, summed from `employee_snapshots.fte`
+   * (review PR 11.2).
+   *
+   * `null`/absent means no FTE column is mapped, which is not the same as 0.0
+   * FTE — see `NumericOrNull` in `parse-rows.ts` for why the SQL does not
+   * COALESCE it.
+   */
+  fteTotal?: number | null;
   createdAt: string; // ISO timestamp
   headcount: number;
   gross: number;

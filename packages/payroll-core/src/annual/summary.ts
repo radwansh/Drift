@@ -15,8 +15,9 @@ import {
   EMPLOYER_COST_CATEGORIES,
   QUANTITY_CATEGORIES,
   STATUTORY_EMPLOYER_CATEGORIES,
+  isQuantityCategory,
 } from "./types";
-import { classifyComponent, ambiguityFor } from "./classify";
+import { classifyComponent, classifyComponentWithReason, ambiguityFor } from "./classify";
 import { buildCategoryTotals, sumCategories } from "./categoryTotals";
 import {
   buildForecast,
@@ -57,6 +58,11 @@ export interface DepartmentTotalsInput {
   }[];
   headcounts: readonly number[];
   /**
+   * The department's FTE across the range, summed from `employee_snapshots.fte`
+   * (review PR 11.2). `null` or absent means no FTE column is mapped.
+   */
+  fteTotal?: number | null;
+  /**
    * Department gross and net straight from SQL (step 15). Without these the
    * department cost has to be reconstructed from components, which is what led
    * to employee deductions being added on top of earnings (finding C6).
@@ -88,6 +94,18 @@ export interface DepartmentView {
   costPerHeadFullYear: Money;
   /** Cost to date over average heads. Shown as the secondary figure. */
   costPerHeadYtd: Money;
+  /**
+   * **Overtime hours, by the department that worked them** (review PR 11.2).
+   *
+   * `null` when no overtime-hours column is mapped — not zero, which would say
+   * the department worked none. Where a department genuinely worked none and
+   * the column *is* mapped, the figure is 0.
+   */
+  overtimeHours: number | null;
+  /** Regular hours worked. `null` on the same rule. */
+  hoursWorked: number | null;
+  /** Average FTE: the department's FTE total over the periods it appears in. */
+  avgFte: number | null;
   absencesDays: number;
   absencesAmount: Money;
 }
@@ -112,6 +130,30 @@ export interface Coverage {
   missing: ExpectedSlot[];
   /** Past slots whose figures were estimated rather than uploaded (step 14). */
   estimatedLabels: string[];
+}
+
+/**
+ * The period's FTE total, or `null` when no FTE column is mapped.
+ *
+ * **Found by the classifier rule, not by a category**, because there is no FTE
+ * category: `quantity-fte` places the column in `other_quantity` alongside PTO
+ * hours and anything else a register counts, so the category alone cannot tell
+ * them apart. The category is still checked — an admin who recategorises the
+ * column to money has said it is not a count, and it drops out of the figure
+ * rather than being summed into it.
+ *
+ * Summing an FTE column across a period's rows gives that period's total FTE;
+ * averaging those totals over the uploaded periods gives the year's average,
+ * the same shape as average headcount.
+ */
+function fteTotalOf(totals: CategoryTotals): number | null {
+  let total: number | null = null;
+  for (const [key, entry] of Object.entries(totals.byKey)) {
+    if (!isQuantityCategory(entry.category)) continue;
+    if (classifyComponentWithReason(key).rule !== "quantity-fte") continue;
+    total = (total ?? 0) + entry.total;
+  }
+  return total;
 }
 
 export interface AnnualSummaryOptions {
@@ -217,6 +259,30 @@ export interface AnnualPeriodRow {
   leavers: number | null;
 }
 
+/** Review PR 11.2. Every member is `null` when its column is not mapped. */
+export interface HoursView {
+  /** Regular hours worked: `hours_worked` across the uploaded periods. */
+  worked: number | null;
+  overtime: number | null;
+  /** Overtime over regular plus overtime, as a percentage. */
+  overtimeShare: number | null;
+  /** Overtime hours per average head. */
+  overtimePerHead: number | null;
+  /** Overtime hours per average FTE, where an FTE column is mapped. */
+  overtimePerFte: number | null;
+  /**
+   * The mean of each uploaded period's FTE total.
+   *
+   * There is no FTE *category* — `quantity-fte` is a classifier **rule**, and
+   * the column sits in `other_quantity` beside anything else counted — so this
+   * is found by the rule, which is why an admin recategorising the column to
+   * money takes it out of the figure rather than corrupting it.
+   */
+  avgFte: number | null;
+  /** Full-year total employment cost over average FTE. */
+  costPerFte: Money | null;
+}
+
 export interface AnnualSummary {
   year: number;
   periodType: PeriodType;
@@ -300,6 +366,19 @@ export interface AnnualSummary {
   headcount: HeadcountFlows;
   avgHeadcountYtd: number;
   avgHeadcountFullYear: number;
+  /**
+   * **Hours and overtime** (review PR 11.2).
+   *
+   * Every figure is `null` when the column it needs is not mapped, and
+   * `null` means "not known" — never zero. A company with no hours column has
+   * not worked no overtime, and a panel that printed 0.0 would say it had.
+   *
+   * The share is a percentage of hours **attended**, so its denominator is
+   * regular plus overtime. Dividing by regular alone would read above 100% for
+   * a week of mostly overtime, and dividing by a bucket holding both was the
+   * bug this PR exists to fix.
+   */
+  hours: HoursView;
   statutory: {
     effectiveTaxRate: number | null;
     employeeSocialSecurityRate: number | null;
@@ -856,6 +935,56 @@ export function computeSummary(opts: AnnualSummaryOptions): AnnualSummary {
     overtimePctOfBase: pct(variableMoneyValue("overtime"), variableMoneyValue("base_salary")),
   };
 
+  /**
+   * Hours and overtime (review PR 11.2).
+   *
+   * `?? null` rather than `?? 0` throughout: a company with no hours column
+   * has not worked no overtime, and the panel must be able to say "not mapped"
+   * rather than print a confident zero.
+   */
+  /**
+   * **FTE is a snapshot field, not a component** — `employee_snapshots.fte`,
+   * which `suggestColumnRole` maps an `FTE` column onto. So the figure comes
+   * from the period input, and `fteTotalOf` is only the fallback for a register
+   * that happens to carry FTE as a counted column instead.
+   */
+  const fteByPeriod = actual
+    .map((p, i) => {
+      const row = periodRows[i];
+      return p.fteTotal ?? (row ? fteTotalOf(row) : null);
+    })
+    .filter((v): v is number => v !== null);
+  /**
+   * Rounded for display only. Every figure derived from it divides by the
+   * **unrounded** mean: dividing the year's cost by a 47.48 that is really
+   * 47.4832 moved cost per FTE by AUD 7.90, and compounding a display rounding
+   * into an arithmetic one is how two figures on a screen come to disagree.
+   */
+  const avgFteRaw = fteByPeriod.length > 0 ? average(fteByPeriod) : null;
+  const avgFte = avgFteRaw === null ? null : roundMoney(avgFteRaw);
+  const hoursWorked = quantityTotals.hours_worked ?? null;
+  const overtimeHours = quantityTotals.overtime_hours ?? null;
+  const hoursAttended =
+    hoursWorked !== null && overtimeHours !== null ? hoursWorked + overtimeHours : null;
+  const fullYearEmploymentCost = round(fullYearGross + fullYearEmployerCosts);
+  const hours: HoursView = {
+    worked: hoursWorked,
+    overtime: overtimeHours,
+    overtimeShare:
+      overtimeHours !== null && hoursAttended !== null ? pct(overtimeHours, hoursAttended) : null,
+    overtimePerHead:
+      overtimeHours !== null && avgHeadcountYtd > 0
+        ? roundMoney(overtimeHours / avgHeadcountYtd)
+        : null,
+    overtimePerFte:
+      overtimeHours !== null && avgFteRaw !== null && avgFteRaw > 0
+        ? roundMoney(overtimeHours / avgFteRaw)
+        : null,
+    avgFte,
+    costPerFte:
+      avgFteRaw !== null && avgFteRaw > 0 ? round(fullYearEmploymentCost / avgFteRaw) : null,
+  };
+
   const employerCostForPeriod = (p: AnnualPeriodInput): number => {
     const row = buildCategoryTotals(p.components, resolve).byCategory;
     return EMPLOYER_COST_CATEGORIES.reduce((total, c) => total + (row[c] ?? 0), 0);
@@ -897,6 +1026,7 @@ export function computeSummary(opts: AnnualSummaryOptions): AnnualSummary {
     // Cost = gross + employer costs. Employee deductions are already *inside*
     // gross, so adding them (as v1 did) inflated every department by its own
     // withholdings and pushed cost per head above the company average.
+    const deptFte = d.fteTotal ?? fteTotalOf(row);
     const deptGross = typeof d.gross === "number" ? d.gross : sumEarnings([row]);
     const actualDep = round(deptGross + employerCosts);
     const avgHeadcount = average(d.headcounts);
@@ -912,6 +1042,15 @@ export function computeSummary(opts: AnnualSummaryOptions): AnnualSummary {
       // Days, not money: likewise kept at the two-decimal default.
       absencesDays: roundMoney(row.quantities.absence_days ?? 0),
       absencesAmount: round(row.byCategory.absence_deduction ?? 0),
+      // Hours are counts too, and absent means absent rather than zero
+      // (review PR 11.2).
+      overtimeHours:
+        row.quantities.overtime_hours === undefined
+          ? null
+          : roundMoney(row.quantities.overtime_hours),
+      hoursWorked:
+        row.quantities.hours_worked === undefined ? null : roundMoney(row.quantities.hours_worked),
+      avgFte: deptFte === null ? null : roundMoney(deptFte / Math.max(d.headcounts.length, 1)),
     };
   });
   const totalDeptActual = departments.reduce((a, d) => a + d.actual, 0);
@@ -1138,6 +1277,7 @@ export function computeSummary(opts: AnnualSummaryOptions): AnnualSummary {
     headcount,
     avgHeadcountYtd,
     avgHeadcountFullYear: headcountFullYearCounts.length > 0 ? average(headcountFullYearCounts) : 0,
+    hours,
     statutory,
     mix,
     yoy,

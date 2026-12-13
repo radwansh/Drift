@@ -46,6 +46,7 @@ import { mergeCompanySettings } from "../company-settings";
 import {
   parseRows,
   Numeric,
+  NumericOrNull,
   IntLike,
   toIsoDate,
   toIsoDateOrNull,
@@ -117,6 +118,8 @@ const HeadcountRowSchema = z.object({
   headcount: IntLike,
   gross: Numeric,
   net: Numeric,
+  /** Review PR 11.2. Null when no FTE column is mapped — never 0. */
+  fteTotal: NumericOrNull,
 });
 
 const ComponentRowSchema = z.object({
@@ -200,6 +203,8 @@ const DepartmentHeadcountRowSchema = z.object({
   department: z.string(),
   periodEnd: z.union([z.string(), z.date()]).transform(toIsoDate),
   headcount: IntLike,
+  /** Review PR 11.2, on the same rule as the company figure. */
+  fteTotal: NumericOrNull,
   // Department gross/net straight from SQL (step 15): the engine needs real gross
   // to cost a department, rather than reconstructing it from components.
   gross: Numeric,
@@ -263,7 +268,12 @@ function validPeriodsCte(
              -- (PR 6.1). Named explicitly rather than reinstating SELECT *,
              -- which dragged the whole components JSON through both CTEs on
              -- every query that did not need it (finding B6).
-             hire_date, termination_date
+             hire_date, termination_date,
+             -- Review PR 11.2: the FTE the register stated for this row, for
+             -- average FTE and cost per FTE. Named here for the same reason as
+             -- the dates above — this CTE lists its columns rather than
+             -- dragging the components JSON through on every query.
+             fte
       FROM employee_snapshots
       WHERE payroll_period_id IN (SELECT id FROM valid_periods)
       ORDER BY payroll_period_id, employee_external_id, created_at DESC
@@ -310,7 +320,11 @@ function yearQueries(
       SELECT p.id,
              COUNT(r.id)::int AS headcount,
              COALESCE(SUM(r.gross_salary), 0)::numeric AS gross,
-             COALESCE(SUM(r.net_salary), 0)::numeric AS net
+             COALESCE(SUM(r.net_salary), 0)::numeric AS net,
+             -- Review PR 11.2: deliberately not COALESCEd. FTE is a snapshot
+             -- field, not a component, so SUM is NULL exactly when no FTE
+             -- column was mapped, and 0 would claim every head is 0.0 FTE.
+             SUM(r.fte)::numeric AS "fteTotal"
       FROM valid_periods p
       LEFT JOIN snaps r ON r.payroll_period_id = p.id
       GROUP BY p.id
@@ -417,7 +431,8 @@ function departmentQueries(
              p.period_end AS "periodEnd",
              COUNT(DISTINCT r.employee_external_id)::int AS headcount,
              COALESCE(SUM(r.gross_salary), 0)::numeric AS gross,
-             COALESCE(SUM(r.net_salary), 0)::numeric   AS net
+             COALESCE(SUM(r.net_salary), 0)::numeric   AS net,
+             SUM(r.fte)::numeric                       AS "fteTotal"
       FROM valid_periods p
       JOIN snaps r ON r.payroll_period_id = p.id
       GROUP BY 1, 2
@@ -471,6 +486,9 @@ function assemblePeriods(
       headcount: hc ? hc.headcount : 0,
       gross: hc ? hc.gross : 0,
       net: hc ? hc.net : 0,
+      // Review PR 11.2. `null` all the way through means "no FTE column was
+      // mapped"; a period with no row at all is the same answer.
+      fteTotal: hc ? hc.fteTotal : null,
       components: componentsByPeriod.get(p.id) ?? [],
       employeeIds: employeeIdsByPeriod.get(p.id) ?? [],
       employmentRows: employmentRowsByPeriod.get(p.id) ?? [],
@@ -485,12 +503,17 @@ function assembleDepartments(
   const periodEnds = [...new Set(headcounts.map((h) => h.periodEnd))].sort();
 
   const headcountsByDepartment = new Map<string, Map<string, number>>();
+  /** Only departments with a mapped FTE column appear, so absent stays absent. */
+  const fteByDepartment = new Map<string, number>();
   const grossByDepartment = new Map<string, number>();
   const netByDepartment = new Map<string, number>();
   for (const h of headcounts) {
     const dept = headcountsByDepartment.get(h.department) ?? new Map<string, number>();
     dept.set(h.periodEnd, h.headcount);
     headcountsByDepartment.set(h.department, dept);
+    if (h.fteTotal !== null) {
+      fteByDepartment.set(h.department, (fteByDepartment.get(h.department) ?? 0) + h.fteTotal);
+    }
     grossByDepartment.set(h.department, (grossByDepartment.get(h.department) ?? 0) + h.gross);
     netByDepartment.set(h.department, (netByDepartment.get(h.department) ?? 0) + h.net);
   }
@@ -512,6 +535,7 @@ function assembleDepartments(
         headcounts: periodEnds.map((end) => deptHeadcounts.get(end) ?? 0),
         gross: grossByDepartment.get(department) ?? 0,
         net: netByDepartment.get(department) ?? 0,
+        fteTotal: fteByDepartment.get(department) ?? null,
       };
     },
   );
@@ -771,7 +795,8 @@ async function buildSummaryContext(
       SELECT p.id,
              COUNT(r.id)::int AS headcount,
              COALESCE(SUM(r.gross_salary), 0)::numeric AS gross,
-             COALESCE(SUM(r.net_salary), 0)::numeric AS net
+             COALESCE(SUM(r.net_salary), 0)::numeric AS net,
+             SUM(r.fte)::numeric AS "fteTotal"
       FROM valid_periods p
       LEFT JOIN snaps r ON r.payroll_period_id = p.id
       GROUP BY p.id

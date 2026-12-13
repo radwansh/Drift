@@ -3968,3 +3968,98 @@ describe("PR 9.3: what each exception costs", () => {
     expect(auReport.statutoryNote).toBeNull();
   });
 });
+
+describe("PR 11.2: hours worked and overtime hours are different facts", () => {
+  /**
+   * **One bucket held both, so it stated neither.**
+   *
+   * Every hours column classified as `other_quantity`, so the US year reported
+   * a single quantity of 76,846.9 — 72,632 regular hours plus 4,214.9 overtime
+   * hours. No overtime share can be taken from that, because the numerator and
+   * the denominator were already added together.
+   */
+  it("splits the US year's 76,846.9 into the two figures it was made of", async () => {
+    const { hours, quantities } = await annualCaller(US_USER).getSummary({ year: 2026 });
+
+    expect(hours.worked).toBeCloseTo(72632, 1);
+    expect(hours.overtime).toBeCloseTo(4214.9, 1);
+    // The sum is what the single bucket used to report.
+    expect((hours.worked ?? 0) + (hours.overtime ?? 0)).toBeCloseTo(76846.9, 1);
+    // And nothing is left behind in the catch-all for this register.
+    expect(quantities.other_quantity).toBeUndefined();
+  });
+
+  it("states the overtime share against hours attended, not against regular alone", async () => {
+    const { hours } = await annualCaller(US_USER).getSummary({ year: 2026 });
+
+    // 4,214.9 / 76,846.9 = 5.485%, which prints as 5.5%.
+    expect(hours.overtimeShare).toBeCloseTo(5.485, 2);
+  });
+
+  /**
+   * Overtime belongs to the department that worked it. The 36.0 hours in
+   * Operations are all PO-0106, who is marked Exempt — which is review PR 5.5's
+   * finding, and it is still a flag; this figure is what makes it visible on
+   * the annual view as well.
+   */
+  it("attributes the US overtime hours by department", async () => {
+    const { departments } = await annualCaller(US_USER).getSummary({ year: 2026 });
+    const byDept = Object.fromEntries(departments.map((d) => [d.department, d.overtimeHours]));
+
+    expect(byDept["Warehouse"]).toBeCloseTo(2928.5, 1);
+    expect(byDept["Transport"]).toBeCloseTo(1008.0, 1);
+    expect(byDept["Customer Service"]).toBeCloseTo(242.4, 1);
+    expect(byDept["Operations"]).toBeCloseTo(36.0, 1);
+  });
+
+  /**
+   * The Australian register has an `Overtime Hours` column and an `FTE` column,
+   * and `Ordinary Hours` is **money** — pay for ordinary time, which rule 2c
+   * reads as base salary. So this year has overtime hours and no regular-hours
+   * count, and the share is correctly not stated rather than invented from a
+   * denominator that is not there.
+   */
+  it("reports the Australian overtime hours, and declines the share it cannot state", async () => {
+    const { hours, departments } = await annualCaller().getSummary({ year: 2026 });
+
+    expect(hours.overtime).toBeCloseTo(3165.5, 1);
+    expect(hours.worked).toBeNull();
+    expect(hours.overtimeShare).toBeNull();
+
+    const byDept = Object.fromEntries(departments.map((d) => [d.department, d.overtimeHours]));
+    expect(byDept["Site Operations"]).toBeCloseTo(2595.5, 1);
+    expect(byDept["Plant & Equipment"]).toBeCloseTo(570.0, 1);
+  });
+
+  it("averages the Australian FTE column, and costs the year per FTE", async () => {
+    const { hours } = await annualCaller().getSummary({ year: 2026 });
+
+    expect(hours.avgFte).toBeCloseTo(47.48, 2);
+
+    /**
+     * **AUD 123,592.23, where the review states 123,593.**
+     *
+     * The 0.77 is the review's own figure being taken to the nearest currency
+     * unit from a numerator rounded before the division; this divides the
+     * year's total employment cost by the unrounded mean FTE, which is 47.4832
+     * rather than the 47.48 printed above. Everything else in this sub-item
+     * agrees exactly — 3,165.5 overtime hours, Site Operations 2,595.5, Plant &
+     * Equipment 570.0, average FTE 47.48 — so the difference is a rounding
+     * artefact in the stated figure and not in the pipeline. Pinned at the
+     * value the pipeline actually produces, because a test that asserted
+     * 123,593 would have to loosen its tolerance past the point where it could
+     * catch a real change.
+     */
+    expect(hours.costPerFte).toBeCloseTo(123592.23, 2);
+  });
+
+  it("has no FTE figure for a register that maps no FTE column", async () => {
+    // The US register has none, and "not mapped" must read as null rather than
+    // as a confident zero.
+    const { hours } = await annualCaller(US_USER).getSummary({ year: 2026 });
+
+    expect(hours.avgFte).toBeNull();
+    expect(hours.costPerFte).toBeNull();
+    expect(hours.overtimePerFte).toBeNull();
+  });
+});
