@@ -14,6 +14,7 @@ import {
   minorUnits,
   roundToMinorUnits,
   EARNING_CATEGORIES,
+  EMPLOYER_COST_CATEGORIES,
   EMPLOYEE_DEDUCTION_CATEGORIES,
   isUsCompany,
   usStatutoryKeysOf,
@@ -668,6 +669,19 @@ export interface PeriodCheck {
   earningsBalance: number;
   /** Gross minus net minus the mapped employee deductions. */
   balance: number;
+  /**
+   * **What the period cost the employer on top of gross** (review PR 12.5) —
+   * every category in `EMPLOYER_COST_CATEGORIES`, so a 401(k) match and
+   * workers' compensation count and nothing is named by hand.
+   *
+   * `null` when the period has no aggregates to add up, which is not 0: a
+   * period written by an older build before the backfill ran has no employer
+   * cost to report, and printing 0 would say the employer paid nothing.
+   *
+   * It costs no query: `periodChecks` already reads every component total for
+   * these periods and already resolves the company's own categories.
+   */
+  employerCost: number | null;
 }
 
 /**
@@ -739,9 +753,16 @@ async function periodChecks(
 
   const rows = parseRows(ComponentTotalRowSchema, res.rows, "period check");
 
-  const byPeriod = new Map<string, { earnings: number; deductions: number }>();
+  const byPeriod = new Map<
+    string,
+    { earnings: number; deductions: number; employerCost: number }
+  >();
   for (const row of rows) {
-    const sides = byPeriod.get(row.payrollPeriodId) ?? { earnings: 0, deductions: 0 };
+    const sides = byPeriod.get(row.payrollPeriodId) ?? {
+      earnings: 0,
+      deductions: 0,
+      employerCost: 0,
+    };
     const category = categoryOf(row.componentKey);
     if (isTotalColumn(row.componentKey)) {
       // A total column mapped as a component is on neither side.
@@ -753,6 +774,11 @@ async function periodChecks(
       sides.earnings += Number(row.total);
     } else if ((EMPLOYEE_DEDUCTION_CATEGORIES as readonly string[]).includes(category)) {
       sides.deductions += Math.abs(Number(row.total));
+    } else if ((EMPLOYER_COST_CATEGORIES as readonly string[]).includes(category)) {
+      // Review PR 12.5. Every employer category, from the constant — the three
+      // places that named `social_security_employer` and `other_employer_cost`
+      // by hand each silently dropped the five categories migration 0013 added.
+      sides.employerCost += Number(row.total);
     }
     byPeriod.set(row.payrollPeriodId, sides);
   }
@@ -761,7 +787,12 @@ async function periodChecks(
     const sides = byPeriod.get(period.id);
     const decimals = minorUnits(period.currencyCode);
     if (!sides) {
-      checks[period.id] = { balanced: null, earningsBalance: 0, balance: 0 };
+      checks[period.id] = {
+        balanced: null,
+        earningsBalance: 0,
+        balance: 0,
+        employerCost: null,
+      };
       continue;
     }
     const gross = Number(period.totalGross);
@@ -772,6 +803,7 @@ async function periodChecks(
       balanced: earningsBalance === 0 && balance === 0,
       earningsBalance,
       balance,
+      employerCost: roundToMinorUnits(sides.employerCost, decimals),
     };
   }
 

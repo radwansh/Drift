@@ -399,10 +399,14 @@ describe("the Summary sheet", () => {
     expect(labelled(rows, "Currency")[1]).toBe("USD");
 
     const current = labelled(rows, "Current period");
-    expect(current[1]).toBe("July 2026");
+    // **"Jul 2026", not "July 2026"** (review PR 12.5). The period label is now
+    // the slot label `assignSlot` gives, so the workbook, the periods list and
+    // the annual view name a register with the same words as well as the same
+    // month — the old long form was a fourth spelling of the same thing.
+    expect(current[1]).toBe("Jul 2026");
     expect(current[2]).toBe("2026-07-01");
     expect(current[3]).toBe("2026-07-31");
-    expect(labelled(rows, "Previous period")[1]).toBe("June 2026");
+    expect(labelled(rows, "Previous period")[1]).toBe("Jun 2026");
 
     // Previous 5,000 + 3,000 + 2,000; current 5,500 + 3,000 + 2,500.
     const gross = labelled(rows, "Gross");

@@ -1,6 +1,6 @@
 import type { ExpectedSlot, PeriodType } from "./types";
 import { formatDateRange } from "../date-text";
-import { addDays, endOfMonth } from "./dates";
+import { addDays, endOfMonth, parseISO } from "./dates";
 import {
   DEFAULT_FISCAL_START_MONTH,
   fiscalMonths,
@@ -182,4 +182,43 @@ export function futureExpectedPeriods(
   if (covered.size === 0) return [...expected];
   const lastCovered = Math.max(...covered);
   return expected.filter((s) => s.index > lastCovered);
+}
+
+/**
+ * **The label a period carries on the slot calendar** (review PR 12.5).
+ *
+ * The periods list wrote its own label from the period's **start** month, so a
+ * 26 Dec 2026 – 25 Jan 2027 monthly payroll read "December 2026" there and
+ * "Jan 2027" on the annual view — the same register named after two different
+ * months on two screens. `assignSlot` places a period on the slot its **end**
+ * date falls in, and this names it by the same rule, so the two cannot
+ * disagree.
+ *
+ * It takes no calendar, which is the point: naming a period does not require
+ * generating a year of slots, and a label function that needed the fiscal
+ * start month to render a row would be a worse trade than this. Where a
+ * calendar does exist, prefer `assignSlot(...).label` and `.code` directly.
+ */
+export function periodSlotLabel(
+  cadence: string,
+  start: string,
+  end: string,
+): { label: string; code: string } {
+  const endDate = parseISO(end);
+  const year = endDate.getUTCFullYear();
+  const month = MONTH_NAMES[endDate.getUTCMonth()] ?? "";
+
+  switch (cadence) {
+    case "monthly":
+      return { label: `${month} ${year}`, code: month };
+    case "bi_monthly": {
+      // The half is the half the period *ends* in, for the same reason.
+      const half = endDate.getUTCDate() <= 15 ? "B1" : "B2";
+      return { label: `${half} ${month} ${year}`, code: `${half} ${month}` };
+    }
+    default:
+      // Weekly and bi-weekly are dated, and the year is part of the date — a
+      // weekly label read "Week of Mar 02" with no year anywhere on the row.
+      return { label: formatDateRange(start, end), code: formatDateRange(start, end) };
+  }
 }

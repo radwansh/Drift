@@ -311,6 +311,8 @@ export default function PayrollPeriodsPage() {
                 <TableHead>Status</TableHead>
                 <TableHead className="text-right">Employees</TableHead>
                 <TableHead className="text-right">Gross pay</TableHead>
+                <TableHead className="text-right">Net pay</TableHead>
+                <TableHead className="text-right">Employer cost</TableHead>
                 <TableHead>Uploaded</TableHead>
                 <TableHead>File</TableHead>
                 <TableHead className="text-right">Actions</TableHead>
