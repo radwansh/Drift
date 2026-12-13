@@ -149,7 +149,12 @@ export default function DashboardPage() {
   });
 
   const setReview = useCallback(
-    (input: { employeeExternalId: string; flagType: string; status: "open" | "reviewed" | "accepted" }) => {
+    (input: {
+      employeeExternalId: string;
+      flagType: string;
+      status: "open" | "reviewed" | "accepted";
+      note?: string;
+    }) => {
       if (!pairReady) return;
       setReviewMutation.mutate({ ...input, currentPeriodId, previousPeriodId });
     },

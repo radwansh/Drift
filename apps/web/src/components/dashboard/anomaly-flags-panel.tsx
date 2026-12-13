@@ -47,6 +47,7 @@ interface AnomalyFlagsPanelProps {
     employeeExternalId: string;
     flagType: string;
     status: ReviewStatus;
+    note?: string;
   }) => void;
   /**
    * **Review PR 12.3: the Employee File link, for pay-detail roles only.**
@@ -58,6 +59,15 @@ interface AnomalyFlagsPanelProps {
   canReadPayDetail?: boolean;
   /** The department of an employee, for the department filter. */
   departmentOf?: (employeeId: string) => string | null;
+}
+
+/**
+ * The key a note draft is held under (review PR 12.3) — the review's own
+ * natural key minus the pair, which the panel has already narrowed to.
+ * `JSON.stringify` so no separator can collide with an employee id.
+ */
+function noteKey(flag: { employeeId: string; type: string }): string {
+  return JSON.stringify([flag.employeeId, flag.type]);
 }
 
 /** "net_change_beyond_tolerance" -> "Net change beyond tolerance". Sentence case, no caps. */
@@ -92,6 +102,16 @@ export function AnomalyFlagsPanel({
   const [severityFilter, setSeverityFilter] = useState<string[]>([]);
   const [departmentFilter, setDepartmentFilter] = useState<string[]>([]);
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+  /**
+   * **The note being typed, per flag** (review PR 12.3).
+   *
+   * Keyed on (employee, type) like the review itself, so two flags on one
+   * person do not share a box. Held here rather than in each row so the text
+   * survives the group collapsing and reopening — losing a half-written "we
+   * checked with the agency and" because somebody clicked the wrong chevron is
+   * the kind of thing that stops people writing notes at all.
+   */
+  const [noteDrafts, setNoteDrafts] = useState<Record<string, string>>({});
 
   const reviewed = useMemo(
     () => (anomalies ? withReviews(anomalies, reviews ?? []) : null),
@@ -310,9 +330,29 @@ export function AnomalyFlagsPanel({
                               </p>
                             )}
                             {onSetReview && (
-                              <div className="mt-1 flex flex-wrap gap-1.5">
+                              <div className="mt-1 flex flex-col gap-1.5">
                                 {flag.review === "open" ? (
                                   <>
+                                    {/*
+                                      Optional, and that is deliberate: making a
+                                      note compulsory turns "checked, it is the
+                                      commission cycle" into 339 pieces of
+                                      typing and nobody marks anything.
+                                    */}
+                                    <textarea
+                                      aria-label={`Note on ${flag.employeeName}, ${typeLabel(flag.type)}`}
+                                      placeholder="Why is this fine? (optional)"
+                                      rows={2}
+                                      value={noteDrafts[noteKey(flag)] ?? ""}
+                                      onChange={(e) =>
+                                        setNoteDrafts((held) => ({
+                                          ...held,
+                                          [noteKey(flag)]: e.target.value,
+                                        }))
+                                      }
+                                      className="w-full resize-y rounded-cv-sm border border-cv-line bg-cv-surface px-2 py-1.5 text-[13px] leading-5 text-cv-ink placeholder:text-cv-ink-subtle"
+                                    />
+                                    <div className="flex flex-wrap gap-1.5">
                                     <Button
                                       size="sm"
                                       variant="secondary"
@@ -321,6 +361,7 @@ export function AnomalyFlagsPanel({
                                           employeeExternalId: flag.employeeId,
                                           flagType: flag.type,
                                           status: "reviewed",
+                                          note: noteDrafts[noteKey(flag)],
                                         })
                                       }
                                     >
@@ -334,11 +375,13 @@ export function AnomalyFlagsPanel({
                                           employeeExternalId: flag.employeeId,
                                           flagType: flag.type,
                                           status: "accepted",
+                                          note: noteDrafts[noteKey(flag)],
                                         })
                                       }
                                     >
                                       Real, being handled
                                     </Button>
+                                    </div>
                                   </>
                                 ) : (
                                   <Button
