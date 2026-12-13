@@ -66,8 +66,28 @@ function buildNarrative(summary: AggregatedSummary, currency: string): AiNarrati
 
 export default function DashboardPage() {
   const searchParams = useSearchParams();
-  const [periodType, setPeriodType] = useState<string>("monthly");
-  const { periods, isLoading: periodsLoading, error: periodsError } = usePeriodOptions();
+  /**
+   * **The cadence, defaulted from the company's own data** (review PR 12.2).
+   *
+   * `""` until the periods arrive, then the cadence of the most recent ready
+   * period. It used to be a hard-coded `"monthly"`, so a bi-weekly company
+   * read "Monthly" on the control while both pickers listed its fortnights —
+   * and the pickers were never filtered by the control at all, so a month
+   * could be compared against a fortnight, a 2x variance that is nothing but
+   * the calendar.
+   */
+  const [periodType, setPeriodType] = useState<string>("");
+  const {
+    periods,
+    cadences,
+    isLoading: periodsLoading,
+    error: periodsError,
+  } = usePeriodOptions(periodType || undefined);
+
+  useEffect(() => {
+    if (periodType || cadences.length === 0) return;
+    setPeriodType(cadences[0]!);
+  }, [cadences, periodType]);
   const [currentPeriodId, setCurrentPeriodId] = useState("");
   const [previousPeriodId, setPreviousPeriodId] = useState("");
   const [summary, setSummary] = useState<AggregatedSummary | null>(null);
@@ -169,6 +189,9 @@ export default function DashboardPage() {
     <PeriodSelector
       periodType={periodType}
       onPeriodTypeChange={setPeriodType}
+      /* Review PR 12.2: nothing to choose on a single-cadence company, which
+         is every company in the product today. */
+      cadences={cadences}
       periods={periods}
       currentPeriodId={currentPeriodId}
       previousPeriodId={previousPeriodId}

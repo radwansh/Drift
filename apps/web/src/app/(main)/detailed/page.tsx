@@ -100,8 +100,18 @@ function buildColumnConfig(
  */
 export default function DetailedViewPage() {
   const { componentVisibility } = usePayrollStore();
-  const [periodType, setPeriodType] = useState<string>("monthly");
-  const { periods } = usePeriodOptions();
+  const [periodType, setPeriodType] = useState<string>("");
+  /**
+   * Review PR 12.2. The Detailed View's pickers are filtered by the same
+   * cadence rule as the Dashboard's, and defaulted from the same evidence —
+   * the cadence of the company's most recent ready period.
+   */
+  const { periods, cadences } = usePeriodOptions(periodType || undefined);
+
+  useEffect(() => {
+    if (periodType || cadences.length === 0) return;
+    setPeriodType(cadences[0]!);
+  }, [cadences, periodType]);
   const [currentPeriodId, setCurrentPeriodId] = useState("");
   const [previousPeriodId, setPreviousPeriodId] = useState("");
   const [results, setResults] = useState<ComparisonOutput[]>([]);
@@ -262,6 +272,8 @@ export default function DetailedViewPage() {
 
       <PeriodSelector
         periodType={periodType}
+        /* Review PR 12.2: the company's own cadences only. */
+        cadences={cadences}
         onPeriodTypeChange={setPeriodType}
         periods={periods}
         currentPeriodId={currentPeriodId}

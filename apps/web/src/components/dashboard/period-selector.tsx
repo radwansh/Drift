@@ -14,6 +14,16 @@ import type { PeriodOption } from "@/hooks/use-period-options";
 interface PeriodSelectorProps {
   periodType: string;
   onPeriodTypeChange: (value: string) => void;
+  /**
+   * **The cadences this company actually has** (review PR 12.2), from
+   * `usePeriodOptions`. The control listed every cadence in
+   * `PERIOD_TYPE_LABELS`, so a monthly-only company could pick "Weekly" and
+   * empty both pickers with no way to tell why.
+   *
+   * One entry or none means there is nothing to choose, and the control is not
+   * rendered — which is every company in the product today.
+   */
+  cadences?: string[];
   /** Supplied by the page from `usePeriodOptions`, not read from a store. */
   periods: PeriodOption[];
   currentPeriodId: string;
@@ -40,6 +50,7 @@ interface PeriodSelectorProps {
  */
 export function PeriodSelector({
   periodType,
+  cadences,
   onPeriodTypeChange,
   periods,
   currentPeriodId,
@@ -53,7 +64,15 @@ export function PeriodSelector({
   const periodOptions = periods.map((p) => ({ value: p.id, label: p.label }));
   const canCompare =
     currentPeriodId !== "" && previousPeriodId !== "" && currentPeriodId !== previousPeriodId;
-  const cadences = Object.entries(PERIOD_TYPE_LABELS).map(([value, label]) => ({ value, label }));
+  /**
+   * Review PR 12.2. Only the company's own cadences, in `PERIOD_TYPE_LABELS`
+   * order so the control reads the same way on every company. Falling back to
+   * all of them keeps a caller that passes none working as before.
+   */
+  const cadenceOptions = Object.entries(PERIOD_TYPE_LABELS)
+    .filter(([value]) => cadences === undefined || cadences.includes(value))
+    .map(([value, label]) => ({ value, label }));
+  const showCadences = cadenceOptions.length > 1;
 
   return (
     <div
@@ -62,14 +81,16 @@ export function PeriodSelector({
       className="flex flex-wrap items-center gap-3 rounded-cv-lg border border-cv-line bg-cv-surface px-4 py-3"
     >
       {/* Scrolls sideways rather than overflowing the toolbar on a 360px phone. */}
-      <div className="-mx-1 max-w-full overflow-x-auto px-1">
-        <SegmentedControl
-          label="Payroll cadence"
-          options={cadences}
-          value={periodType}
-          onChange={onPeriodTypeChange}
-        />
-      </div>
+      {showCadences && (
+        <div className="-mx-1 max-w-full overflow-x-auto px-1">
+          <SegmentedControl
+            label="Payroll cadence"
+            options={cadenceOptions}
+            value={periodType}
+            onChange={onPeriodTypeChange}
+          />
+        </div>
+      )}
 
       <div className="flex flex-wrap items-center gap-2 sm:ml-2">
         <span className="text-[13px] font-medium text-cv-ink-muted">Compare</span>
