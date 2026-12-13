@@ -1,5 +1,6 @@
 "use client";
 
+import { SMALL_TEAMS_LABEL } from "@saas/payroll-core";
 import { Button, Panel, Variance } from "@/components/cv";
 import { Skeleton } from "@/components/ui/skeleton";
 import {
@@ -126,6 +127,27 @@ export function DepartmentBreakdown({
             </TableFooter>
           </Table>
         </div>
+      )}
+
+      {/*
+        **Review PR 13: say that the table was changed.**
+
+        Detected from the row itself rather than threaded through as a prop,
+        because the server has nothing else to tell this panel — the merge is
+        applied to `departmentBreakdown` on the way out and the label is the
+        whole of the signal. `SMALL_TEAMS_LABEL` is imported rather than typed
+        out, so a reworded label cannot leave this note looking for a row that
+        no longer exists.
+
+        A merged row with no explanation reads as a department the company
+        actually has, and somebody comparing this against last quarter's pack
+        would conclude a reorganisation happened.
+      */}
+      {departments?.some((d) => d.department === SMALL_TEAMS_LABEL) && (
+        <p className="m-0 mt-3 text-[13px] leading-[18px] text-cv-ink-subtle">
+          Departments too small to report on their own are shown together as{" "}
+          {SMALL_TEAMS_LABEL}.
+        </p>
       )}
     </Panel>
   );
