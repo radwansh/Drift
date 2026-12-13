@@ -1,5 +1,6 @@
 "use client";
 
+import { MIN_GROUP_SIZE_CEILING, MIN_GROUP_SIZE_FLOOR } from "@saas/payroll-core";
 import { useState } from "react";
 import {
   Badge,
@@ -80,6 +81,13 @@ function CompanyProfileForm({ company }: { company: RouterOutputs["settings"]["g
   const utils = trpc.useUtils();
   const [name, setName] = useState(company.name);
   const [currency, setCurrency] = useState(company.currencyCode);
+  /**
+   * **Review PR 13: the privacy floor.** Held as the string the input gives, so
+   * an empty box stays empty while it is being retyped rather than snapping to
+   * 0 — and Save is disabled until it is a whole number in range, which is the
+   * router's own bound stated on screen instead of returned as an error.
+   */
+  const [minGroup, setMinGroup] = useState(String(company.minGroupSize));
 
   const save = trpc.settings.updateCompany.useMutation({
     onSuccess: () => {
@@ -90,7 +98,18 @@ function CompanyProfileForm({ company }: { company: RouterOutputs["settings"]["g
   const trimmed = name.trim();
   // The router's own bounds, so the refusal is readable instead of a ZodError.
   const invalidName = trimmed.length === 0 || trimmed.length > 200;
-  const unchanged = trimmed === company.name && currency === company.currencyCode;
+
+  const minGroupNumber = Number(minGroup);
+  const invalidMinGroup =
+    minGroup.trim() === "" ||
+    !Number.isInteger(minGroupNumber) ||
+    minGroupNumber < MIN_GROUP_SIZE_FLOOR ||
+    minGroupNumber > MIN_GROUP_SIZE_CEILING;
+
+  const unchanged =
+    trimmed === company.name &&
+    currency === company.currencyCode &&
+    minGroupNumber === company.minGroupSize;
 
   /**
    * A currency the select cannot offer is still the company's currency.
@@ -160,6 +179,38 @@ function CompanyProfileForm({ company }: { company: RouterOutputs["settings"]["g
           </div>
         </div>
 
+        {/*
+          **Review PR 13: the smallest group that may be reported on its own.**
+
+          A department of one reports that person's pay to everybody who can see
+          a total. Below this figure, departments are shown together for readers
+          without pay-detail access; an admin or manager always sees them apart,
+          which is why the help text says who it applies to — a setting whose
+          effect is invisible to the person setting it is a setting nobody
+          trusts.
+        */}
+        <TextField
+          id="company-min-group"
+          className="sm:max-w-[50%] sm:pr-2.5"
+          label="Smallest group reported on its own"
+          type="number"
+          min={MIN_GROUP_SIZE_FLOOR}
+          max={MIN_GROUP_SIZE_CEILING}
+          step={1}
+          value={minGroup}
+          onChange={(e) => setMinGroup(e.target.value)}
+          error={
+            invalidMinGroup
+              ? `A whole number between ${MIN_GROUP_SIZE_FLOOR} and ${MIN_GROUP_SIZE_CEILING}.`
+              : undefined
+          }
+          hint={
+            minGroupNumber === MIN_GROUP_SIZE_FLOOR && !invalidMinGroup
+              ? "Every department is reported on its own, however few people are in it."
+              : `Departments with fewer than ${invalidMinGroup ? "this many" : minGroupNumber} people are shown together as "Other (small teams)" to anyone who cannot see individual pay. Set it to ${MIN_GROUP_SIZE_FLOOR} to report every department separately.`
+          }
+        />
+
         {save.error && (
           <Notice tone="danger" title="That change did not save">
             {/* The procedure's own sentence names the annual feature, which is
@@ -188,8 +239,14 @@ function CompanyProfileForm({ company }: { company: RouterOutputs["settings"]["g
           )}
           <Button
             loading={save.isPending}
-            disabled={save.isPending || invalidName || unchanged}
-            onClick={() => save.mutate({ name: trimmed, currencyCode: currency })}
+            disabled={save.isPending || invalidName || invalidMinGroup || unchanged}
+            onClick={() =>
+              save.mutate({
+                name: trimmed,
+                currencyCode: currency,
+                settings: { minGroupSize: minGroupNumber },
+              })
+            }
           >
             {save.isPending ? "Saving" : "Save changes"}
           </Button>
