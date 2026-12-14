@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { findPeriodGaps, withGapRows } from "@/components/payroll-periods/gap-rows";
+import { findPeriodGaps, withGapRows } from "@/lib/period-gaps";
 
 /**
  * **Review PR 12.5: the list says what is missing, not only what is there.**

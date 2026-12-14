@@ -27,6 +27,18 @@ export const comparisonRuns = pgTable("comparison_runs", {
   aiNarrativeSource: varchar("ai_narrative_source", { length: 10 }),
   /** Which model answered. NULL whenever the source is not `ai`. */
   aiNarrativeModel: varchar("ai_narrative_model", { length: 100 }),
+  /**
+   * **What the two periods are to each other** (review PR 7.5):
+   * `{ sameCadence, skipped: [...] }`, as measured when the run was made.
+   *
+   * Stored rather than recomputed on read, because the answer depends on which
+   * periods existed at the time: a register uploaded for the gap afterwards
+   * must not silently rewrite the history of a comparison that was run across
+   * it. NULL for a row written before migration 0019 — not "adjacent", which
+   * would be a guess, for the same reason `ai_narrative_source` NULL is
+   * "unattributed" rather than "rules".
+   */
+  pairSpan: jsonb("pair_span"),
   createdById: uuid("created_by_id").notNull().references(() => users.id),
   createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),

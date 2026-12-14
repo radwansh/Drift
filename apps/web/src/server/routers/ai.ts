@@ -5,6 +5,7 @@ import { comparisonRuns, comparisonResults, payrollPeriods, companies } from "@s
 import { AiNarrative } from "@saas/types";
 import {
   generateNarrativeWithSource,
+  ruleBasedNarrative,
   refineAnomalies,
   answerQuestion,
   generateAuditSummary,
@@ -348,8 +349,52 @@ export const aiRouter = router({
    */
   getNarrative: memberProcedure.input(RunInput).query(async ({ ctx, input }) => {
     const run = await findRun(ctx, input.comparisonRunId);
+    const stored = readStoredNarrative(run);
+
+    /**
+     * **Deterministic prose when nothing is stored** (review PR 7.3).
+     *
+     * The Dashboard wrote its own text in the page component and labelled it
+     * nothing at all. It now reads this, so there is one narrative in the
+     * product and `source` always says what wrote it — the whole point of
+     * migration 0012's two columns, which until now nothing read.
+     *
+     * **`source: "rules"`, never null and never "ai".** A viewer, or any member
+     * of a company with AI switched off, sees this text; mislabelling it would
+     * put a model's name on arithmetic.
+     *
+     * It spends nothing: `ruleBasedNarrative` calls no model. That is what makes
+     * it safe to compute on a `memberProcedure`, where generating would not be
+     * — and it is why this stays a query while every generating procedure is a
+     * mutation.
+     *
+     * Costs one extra read (the company and the two periods, for the labels and
+     * the currency) and only when nothing is stored, which is the first view of
+     * a comparison and no other.
+     */
+    if (stored.narrative) {
+      return { ...stored, canGenerate: isAiAvailable && aiEnabled(ctx) };
+    }
+
+    const summary = run.resultSummary;
+    if (!summary || typeof summary !== "object") {
+      return { ...stored, canGenerate: isAiAvailable && aiEnabled(ctx) };
+    }
+
+    const { companyName, currency, currentLabel, previousLabel } = await narrativeContext(
+      ctx,
+      run,
+    );
     return {
-      ...readStoredNarrative(run),
+      narrative: ruleBasedNarrative(
+        summary as Parameters<typeof ruleBasedNarrative>[0],
+        companyName,
+        currentLabel,
+        previousLabel,
+        currency,
+      ),
+      source: "rules" as const,
+      model: null,
       canGenerate: isAiAvailable && aiEnabled(ctx),
     };
   }),

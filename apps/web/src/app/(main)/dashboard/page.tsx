@@ -1,11 +1,10 @@
 "use client";
 
+import { spanNoteOf } from "@/lib/pair-span-note";
 import { useState, useCallback, useEffect, useMemo } from "react";
 import { useSearchParams } from "next/navigation";
 import type { AggregatedSummary } from "@saas/payroll-core";
-import type { AiNarrative } from "@saas/types";
 import { trpc } from "@/lib/trpc";
-import { formatCurrency } from "@/lib/utils";
 import { PERIOD_TYPE_LABELS } from "@/lib/constants";
 import { usePeriodOptions } from "@/hooks/use-period-options";
 import { Button, EmptyState, Notice, PageHeader } from "@/components/cv";
@@ -40,35 +39,6 @@ import { TopMovers } from "@/components/dashboard/top-movers";
  *   model name, per CLAUDE.md. The Regenerate button is gone: it only logged to the
  *   console. Bring it back when there is an AI narrative to regenerate.
  */
-function buildNarrative(summary: AggregatedSummary, currency: string): AiNarrative {
-  const variance = summary.totalPayrollVariance;
-  const money = (amount: number) => formatCurrency(amount, currency);
-  return {
-    summary: `Payroll variance is ${variance.absolute >= 0 ? "+" : ""}${money(Math.abs(variance.absolute))} (${variance.percentage?.toFixed(1) ?? "N/A"}%) across ${summary.employeesAffected.total} employees. ${summary.employeesAffected.increased} employees saw increases, ${summary.employeesAffected.decreased} saw decreases.`,
-    highlights: [
-      `${summary.employeesAffected.increased} employees received salary increases totaling ${money(Math.abs(variance.absolute))}`,
-      summary.largestIncrease
-        ? `${summary.largestIncrease.employeeName} (${summary.largestIncrease.department}) had the largest increase of ${money(summary.largestIncrease.amount)}`
-        : null,
-      `${summary.newEmployees} new employees were added this period`,
-    ].filter(Boolean) as string[],
-    concerns: [
-      summary.largestDecrease
-        ? `${summary.largestDecrease.employeeName} (${summary.largestDecrease.department}) had the largest decrease of ${money(Math.abs(summary.largestDecrease.amount))}`
-        : null,
-      `${summary.employeesAffected.decreased} employees experienced salary decreases`,
-      summary.anomalies.length > 0
-        ? `${summary.anomalies.length} anomaly flag(s) detected requiring attention`
-        : null,
-    ].filter(Boolean) as string[],
-    severity: summary.anomalies.some((a) => a.severity === "critical")
-      ? "critical"
-      : summary.anomalies.length > 0
-        ? "review"
-        : "routine",
-  };
-}
-
 export default function DashboardPage() {
   const searchParams = useSearchParams();
   /**
@@ -96,14 +66,35 @@ export default function DashboardPage() {
   const [currentPeriodId, setCurrentPeriodId] = useState("");
   const [previousPeriodId, setPreviousPeriodId] = useState("");
   const [summary, setSummary] = useState<AggregatedSummary | null>(null);
-  const [narrative, setNarrative] = useState<AiNarrative | null>(null);
   const [currency, setCurrency] = useState("USD");
+  /**
+   * **The run the narrative belongs to** (review PR 7.3).
+   *
+   * The page held no run id at all, because it wrote its own prose from the
+   * summary and never asked the server for any. `ai.getNarrative` keys on the
+   * run, so the id has to be kept — set from `run`'s result and from the stored
+   * comparison the page opens on, which are the only two ways a summary gets
+   * onto this screen.
+   */
+  const [comparisonRunId, setComparisonRunId] = useState("");
+  /**
+   * **What the two periods are to each other** (review PR 7.5) as one sentence,
+   * or `""` for an adjacent same-cadence pair — every pair in the Australian
+   * year and 46 of the 47 in the US one. The wording lives in
+   * `lib/pair-span-note.ts` because the Detailed View shows the same fact, and
+   * two wordings of one fact invite the reader to think they are two facts.
+   *
+   * It goes in the lede rather than the title: the title is the pair, and this
+   * is about the space between them.
+   */
+  const [spanNote, setSpanNote] = useState("");
 
   const comparison = trpc.comparisons.run.useMutation({
     onSuccess: (result) => {
       setSummary(result.summary);
       setCurrency(result.currency);
-      setNarrative(buildNarrative(result.summary, result.currency));
+      setComparisonRunId(result.comparisonRun.id);
+      setSpanNote(spanNoteOf(result.pairSpan));
     },
   });
 
@@ -132,6 +123,25 @@ export default function DashboardPage() {
    * see `server/routers/anomaly-reviews.ts` for why that is the design.
    */
   const pairReady = currentPeriodId !== "" && previousPeriodId !== "";
+  /**
+   * **The narrative, from the server** (review PR 7.3).
+   *
+   * Never generates and spends nothing: `ai.getNarrative` returns the stored
+   * text when there is one and deterministic prose when there is not, which is
+   * why it is safe on the first view of every comparison and why a viewer may
+   * read it.
+   */
+  const narrative = trpc.ai.getNarrative.useQuery(
+    { comparisonRunId },
+    { enabled: comparisonRunId !== "" },
+  );
+
+  const writeNarrative = trpc.ai.generateNarrative.useMutation({
+    onSuccess: () => {
+      void narrative.refetch();
+    },
+  });
+
   const anomalyReviews = trpc.anomalyReviews.listForPair.useQuery(
     { currentPeriodId, previousPeriodId },
     { enabled: pairReady },
@@ -192,7 +202,8 @@ export default function DashboardPage() {
     if (!stored || summary) return;
     setSummary(stored.summary as AggregatedSummary);
     setCurrency(stored.currency);
-    setNarrative(buildNarrative(stored.summary as AggregatedSummary, stored.currency));
+    setComparisonRunId(stored.comparisonRunId);
+    setSpanNote(spanNoteOf(stored.pairSpan));
   }, [latest.data, summary]);
 
   // Preselect: the period named in the URL (from the Payroll Periods page's Compare
@@ -242,6 +253,7 @@ export default function DashboardPage() {
   const previousLabel = periods.find((p) => p.id === previousPeriodId)?.label ?? "";
   const comparisonLabel =
     currentLabel && previousLabel ? `${currentLabel} vs ${previousLabel}` : "";
+
   const cadenceLabel = PERIOD_TYPE_LABELS[periodType] ?? periodType;
 
   const errorMessage = periodsError?.message ?? comparison.error?.message ?? null;
@@ -303,7 +315,7 @@ export default function DashboardPage() {
       <PageHeader
         eyebrow="Dashboard"
         title={comparisonLabel || "Comparison"}
-        lede={`${cadenceLabel} payroll. Every change since ${previousLabel || "the previous period"}, in one place.`}
+        lede={`${cadenceLabel} payroll. Every change since ${previousLabel || "the previous period"}, in one place.${spanNote ? ` ${spanNote}` : ""}`}
       />
 
       {selector}
@@ -336,7 +348,36 @@ export default function DashboardPage() {
       </div>
 
       <div className="grid grid-cols-1 items-stretch gap-6 xl:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
-        {narrative && <AiSummaryBanner narrative={narrative} source="rules" />}
+        {/*
+          **Review PR 7.3: one narrative, labelled by whoever wrote it.**
+
+          The page used to build its own text and pass a hard-coded "rules".
+          That text printed a negative variance without its minus sign, called
+          the net variance "the total of the increases" (it is neither a total
+          nor of the increases), described a change in *net pay* as a salary
+          increase, and always said "N new employees were added this period",
+          including "0". Meanwhile `ai.getNarrative` was never called from
+          anywhere, and migration 0012's two attribution columns were written
+          and never read.
+
+          `source` is now the server's answer: "ai" for stored model output,
+          "rules" for the deterministic text the procedure computes when
+          nothing is stored. Generating is offered only to a caller who may
+          spend the call — `ai.generateNarrative` is an `editorProcedure`, so a
+          viewer offered the button would be offered a refusal.
+        */}
+        {narrative.data?.narrative && (
+          <AiSummaryBanner
+            narrative={narrative.data.narrative}
+            source={narrative.data.source === "ai" ? "ai" : "rules"}
+            onRegenerate={
+              narrative.data.canGenerate && canSetReview
+                ? () => writeNarrative.mutate({ comparisonRunId })
+                : undefined
+            }
+            generating={writeNarrative.isPending}
+          />
+        )}
         <AnomalyFlagsPanel
           anomalies={summary.anomalies}
           currency={currency}

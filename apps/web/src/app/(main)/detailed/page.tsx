@@ -12,6 +12,7 @@ import {
   ExportButton,
   type DetailedExportFormat,
 } from "@/components/detailed-view/export-button";
+import { spanNoteOf } from "@/lib/pair-span-note";
 import { Icon, Notice, PageHeader } from "@/components/cv";
 import { Input } from "@/components/ui/input";
 import {
@@ -132,6 +133,13 @@ export default function DetailedViewPage() {
    * `comparisons.run`). A viewer reads the table and is offered no file.
    */
   const [canExport, setCanExport] = useState(false);
+  /**
+   * **What the two periods are to each other** (review PR 7.5) as one sentence,
+   * or `""` for an adjacent same-cadence pair. The wording is shared with the
+   * Dashboard through `lib/pair-span-note.ts`: two wordings of one fact invite
+   * the reader to think they are two facts.
+   */
+  const [spanNote, setSpanNote] = useState("");
 
   const [columnConfig, setColumnConfig] = useState<ColumnConfig[]>([]);
 
@@ -141,6 +149,8 @@ export default function DetailedViewPage() {
       setCurrency(result.currency);
       setRunId(result.comparisonRun?.id ?? null);
       setCanExport(result.canExport);
+      // Review PR 7.5: what the two periods are to each other.
+      setSpanNote(spanNoteOf(result.pairSpan));
       setColumnConfig(buildColumnConfig(result.results, componentVisibility));
     },
     onError: () => {
@@ -148,6 +158,7 @@ export default function DetailedViewPage() {
       setColumnConfig([]);
       setRunId(null);
       setCanExport(false);
+      setSpanNote("");
     },
   });
   const loading = comparison.isPending;
@@ -265,7 +276,7 @@ export default function DetailedViewPage() {
         title={hasResults && comparisonLabel ? comparisonLabel : "Every employee, side by side"}
         lede={
           hasResults
-            ? `Every pay component for every employee, with the change since ${previousLabel || "the previous period"}. Open a row for its components and anomaly flags.`
+            ? `Every pay component for every employee, with the change since ${previousLabel || "the previous period"}. Open a row for its components and anomaly flags.${spanNote ? ` ${spanNote}` : ""}`
             : "Pick a current and a previous period, then compare. Every employee and every pay component lands here, with the change between them."
         }
       />

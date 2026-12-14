@@ -11,13 +11,27 @@ interface AiSummaryBannerProps {
     severity: "routine" | "review" | "critical";
   };
   /**
-   * Who wrote the text. The Dashboard's narrative is built from the comparison's figures
-   * by `buildNarrative` on the page — no model is involved — so it says "Summary" with a
-   * "Rule-based" badge. CLAUDE.md: the UI must not label rule-based text with a model
-   * name. Pass "ai" only for text that came from Claude.
+   * **Who wrote the text**, which the server answers rather than the page.
+   *
+   * The Dashboard used to build its own prose in the page component and pass a
+   * hard-coded "rules"; it now shows whatever `ai.getNarrative` returns, and
+   * that procedure reports `"ai"` for stored model output and `"rules"` for the
+   * deterministic text it computes when nothing is stored (review PR 7.3).
+   * CLAUDE.md: the UI must not label rule-based text with a model name.
    */
   source?: "ai" | "rules";
-  /** Offered only for AI text; a rule-based summary has nothing to regenerate. */
+  /** True while the call is in flight, so the button says so. */
+  generating?: boolean;
+  /**
+   * **Write or rewrite the summary** (review PR 7.3).
+   *
+   * Offered for rule-based text too, labelled "Write a summary" rather than
+   * "Regenerate": there is something to generate — the model has not been asked
+   * yet — where before this the only rule-based text was the page's own and
+   * there genuinely was not. Pass it only when AI is enabled *and* the caller
+   * may spend a call; `ai.generateNarrative` is an `editorProcedure`, so a
+   * viewer seeing the button would be offered a refusal.
+   */
   onRegenerate?: () => void;
 }
 
@@ -32,6 +46,7 @@ export function AiSummaryBanner({
   narrative,
   source = "rules",
   onRegenerate,
+  generating = false,
 }: AiSummaryBannerProps) {
   const isAi = source === "ai";
   const hasLists = narrative.highlights.length > 0 || narrative.concerns.length > 0;
@@ -49,9 +64,9 @@ export function AiSummaryBanner({
         </span>
       }
       actions={
-        isAi && onRegenerate ? (
-          <Button variant="ghost" size="sm" onClick={onRegenerate}>
-            Regenerate
+        onRegenerate ? (
+          <Button variant="ghost" size="sm" onClick={onRegenerate} loading={generating}>
+            {isAi ? "Regenerate" : "Write a summary"}
           </Button>
         ) : undefined
       }

@@ -9,6 +9,8 @@ import { payrollPeriodsRouter } from "@/server/routers/payroll-periods";
 import { settingsRouter } from "@/server/routers/settings";
 import { annualRouter, buildInsightPayload } from "@/server/routers/annual";
 import { comparisonsRouter } from "@/server/routers/comparisons";
+import { aiRouter } from "@/server/routers/ai";
+import { spanNoteOf } from "@/lib/pair-span-note";
 import { employeeFileRouter } from "@/server/routers/employee-file";
 import {
   applyScenario,
@@ -140,6 +142,10 @@ function periodsCaller(clerkUserId: string = AU_USER) {
 }
 function annualCaller(clerkUserId: string = AU_USER) {
   return annualRouter.createCaller({ userId: clerkUserId, db: ctx.db } as never);
+}
+/** Review PR 7.3: the narrative the Dashboard reads. */
+function aiCaller(clerkUserId: string = AU_USER) {
+  return aiRouter.createCaller({ userId: clerkUserId, db: ctx.db } as never);
 }
 function comparisonsCaller(clerkUserId: string = AU_USER) {
   return comparisonsRouter.createCaller({ userId: clerkUserId, db: ctx.db } as never);
@@ -4454,5 +4460,138 @@ describe("PR 13: small-group suppression", () => {
     } finally {
       await settings.updateCompany({ unsetSettings: ["minGroupSize"] });
     }
+  });
+});
+
+/* ======================================================================== */
+/* PR 7.5 — say when a comparison spans a gap, and refuse a reversed pair.   */
+/*                                                                          */
+/* The US year holds 22 of the 23 elapsed fortnights: 9-22 Aug 2026 was      */
+/* never uploaded. The pair from 26 Jul-8 Aug to 23 Aug-5 Sep 2026 spans it  */
+/* and read like any other — a variance covering four weeks, presented as a  */
+/* fortnight's movement.                                                     */
+/* ======================================================================== */
+
+describe("PR 7.5: the space between the two periods", () => {
+  it("labels the one US pair that spans the missing fortnight", async () => {
+    const spanning = usSummaries.filter((run) => (run.pairSpan?.skipped.length ?? 0) > 0);
+
+    expect(spanning).toHaveLength(1);
+    const skipped = spanning[0]!.pairSpan!.skipped;
+    expect(skipped).toHaveLength(1);
+    expect(skipped[0]!.start).toBe("2026-08-09");
+    expect(skipped[0]!.end).toBe("2026-08-22");
+
+    // The dated label, not the code: "BW17" does not tell a reader which two
+    // weeks are missing, which is the finding behind review PR 11's
+    // `ExpectedSlot.label`.
+    expect(spanNoteOf(spanning[0]!.pairSpan)).toMatch(/Aug 2026/);
+  });
+
+  it("labels no other US pair, and no AU pair at all", async () => {
+    const quietUs = usSummaries.filter((run) => (run.pairSpan?.skipped.length ?? 0) === 0);
+    expect(quietUs.length).toBe(usSummaries.length - 1);
+    for (const run of quietUs) {
+      expect(spanNoteOf(run.pairSpan)).toBe("");
+      expect(run.pairSpan?.sameCadence).toBe(true);
+    }
+
+    // The Australian year is twelve of twelve, so every pair is adjacent.
+    expect(auRuns).toHaveLength(11);
+    for (const run of auRuns) {
+      expect(run.pairSpan?.skipped).toEqual([]);
+      expect(spanNoteOf(run.pairSpan)).toBe("");
+    }
+  });
+
+  it("refuses a reversed pair, naming which period is earlier", async () => {
+    // Every figure in a comparison is signed, so swapping the periods does not
+    // mislabel the variance — it inverts it. A fall is reported as a rise,
+    // correctly computed from the arguments and wrong about the payroll.
+    await expect(
+      comparisonsCaller().run({
+        previousPeriodId: periodIds[3]!,
+        currentPeriodId: periodIds[1]!,
+      }),
+    ).rejects.toThrow(/is earlier than the one picked as "previous"/);
+  });
+
+  it("refuses two registers for the same dates", async () => {
+    // A re-upload or a supplementary run (review PR 12.7), not a
+    // period-on-period comparison.
+    await expect(
+      comparisonsCaller().run({
+        previousPeriodId: periodIds[2]!,
+        currentPeriodId: periodIds[2]!,
+      }),
+    ).rejects.toThrow(/Both periods end on/);
+  });
+});
+
+/* ======================================================================== */
+/* PR 7.3 — one narrative on the Dashboard, labelled honestly.              */
+/*                                                                          */
+/* The page wrote its own prose: a negative variance without its minus      */
+/* sign, the net variance described as "the total of the increases", and    */
+/* "0 new employees were added this period". `ai.getNarrative` was never     */
+/* called from the UI at all.                                               */
+/* ======================================================================== */
+
+describe("PR 7.3: the narrative the Dashboard shows", () => {
+  it("returns deterministic prose, labelled rules, without spending a call", async () => {
+    const run = auRuns[0]!;
+    const narrative = await aiCaller().getNarrative({
+      comparisonRunId: run.comparisonRun.id,
+    });
+
+    expect(narrative.source).toBe("rules");
+    // CLAUDE.md: the UI must not label rule-based text with a model name.
+    expect(narrative.model).toBeNull();
+    expect(narrative.narrative?.summary).toBeTruthy();
+
+    // Money through the formatter, so the currency is named and a negative
+    // keeps its sign. The page's own text printed `money(Math.abs(...))` with
+    // a "+" in front whenever the variance was not negative.
+    expect(narrative.narrative?.summary).toContain("AUD");
+    expect(narrative.narrative?.summary).not.toContain("$");
+  });
+
+  it("says nothing about new employees when there were none", async () => {
+    // The old text always said "N new employees were added this period",
+    // including "0 new employees were added this period".
+    for (const run of auRuns) {
+      const narrative = await aiCaller().getNarrative({
+        comparisonRunId: run.comparisonRun.id,
+      });
+      const text = [
+        narrative.narrative?.summary ?? "",
+        ...(narrative.narrative?.highlights ?? []),
+        ...(narrative.narrative?.concerns ?? []),
+      ].join(" ");
+      expect(text).not.toMatch(/\b0 new employees\b/);
+    }
+  });
+
+  it("is readable by a viewer, who cannot generate one", async () => {
+    const au = await ensureUser(ctx.db, AU_USER, { email: "review-au@example.test" });
+    await ctx.db.execute(sql`
+      INSERT INTO users (company_id, email, name, role, clerk_user_id)
+      VALUES (${au.companyId}, 'viewer@review-au.test', 'viewer', 'viewer', 'clerk_review_au_viewer')
+      ON CONFLICT (email) DO NOTHING
+    `);
+
+    const asViewer = await aiCaller("clerk_review_au_viewer").getNarrative({
+      comparisonRunId: auRuns[0]!.comparisonRun.id,
+    });
+    // Reading costs nothing, so a viewer gets the text.
+    expect(asViewer.narrative?.summary).toBeTruthy();
+    expect(asViewer.source).toBe("rules");
+
+    // Generating spends a Claude call, so it is an `editorProcedure`.
+    await expect(
+      aiCaller("clerk_review_au_viewer").generateNarrative({
+        comparisonRunId: auRuns[0]!.comparisonRun.id,
+      }),
+    ).rejects.toThrow();
   });
 });
