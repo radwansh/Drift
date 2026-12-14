@@ -256,12 +256,101 @@ describe("aggregateResults", () => {
     ];
 
     const result = aggregateResults(results);
-    const inc10 = result.distribution.find((d) => d.label === "increased >10%");
-    const dec10 = result.distribution.find((d) => d.label === "decreased >10%");
-    const unc = result.distribution.find((d) => d.label === "unchanged");
-    expect(inc10?.count).toBe(1);
-    expect(dec10?.count).toBe(1);
-    expect(unc?.count).toBe(1);
+    const count = (label: string) =>
+      result.distribution.find((d) => d.label === label)?.count;
+
+    // Review PR 7.4 renamed the bands to say what they hold: the old
+    // "1-10%" bucket started at 0.01%.
+    expect(count("increased more than 10%")).toBe(1);
+    expect(count("decreased more than 10%")).toBe(1);
+    expect(count("unchanged")).toBe(1);
+
+    // The engine no longer writes a colour: it had red on decreases and green
+    // on increases, the opposite of Ink & Signal, and the chart ignored it.
+    expect(result.distribution.every((d) => d.color === undefined)).toBe(true);
+  });
+
+  /**
+   * **Review PR 7.4: one definition of "unchanged".**
+   *
+   * The function used to check `r.status === "unchanged"` and then *also* sweep
+   * anyone within ±0.01% into the same bucket, so the chart and the status
+   * counts disagreed about the same person.
+   */
+  it("agrees with employeesAffected, including a movement under 0.01%", () => {
+    const results: ComparisonOutput[] = [
+      // 1 cent on 500,000: the classifier calls this increased, and it is
+      // 0.0002% — which the old rule swept into "unchanged".
+      makeComparison({
+        status: "increased",
+        netDelta: 0.01,
+        previousNet: 500000,
+        currentNet: 500000.01,
+        previousComponents: { salary: 500000 },
+        currentComponents: { salary: 500000.01 },
+      }),
+      makeComparison({
+        status: "unchanged",
+        netDelta: 0,
+        previousNet: 5000,
+        currentNet: 5000,
+        previousComponents: { salary: 5000 },
+        currentComponents: { salary: 5000 },
+      }),
+    ];
+
+    const result = aggregateResults(results);
+    const count = (label: string) =>
+      result.distribution.find((d) => d.label === label)?.count ?? 0;
+
+    expect(count("unchanged")).toBe(result.employeesAffected.unchanged);
+    expect(count("unchanged")).toBe(1);
+    expect(count("increased up to 10%")).toBe(1);
+  });
+
+  it("puts an unbounded rise in the outer band, not in unchanged", () => {
+    // A previous net of zero has no percentage. It used to be filed as
+    // "unchanged" to keep the buckets summing; they still sum, because a
+    // status of increased now always lands in an increased band.
+    const results: ComparisonOutput[] = [
+      makeComparison({
+        status: "increased",
+        netDelta: 500,
+        previousNet: 0,
+        currentNet: 500,
+        previousComponents: { salary: 0 },
+        currentComponents: { salary: 500 },
+      }),
+    ];
+
+    const result = aggregateResults(results);
+    const count = (label: string) =>
+      result.distribution.find((d) => d.label === label)?.count ?? 0;
+
+    expect(count("increased more than 10%")).toBe(1);
+    expect(count("unchanged")).toBe(0);
+  });
+
+  it("sums the buckets to the compared population", () => {
+    const results: ComparisonOutput[] = [
+      makeComparison({ status: "increased", netDelta: 1500, previousNet: 5000, currentNet: 6500 }),
+      makeComparison({ status: "decreased", netDelta: -50, previousNet: 5000, currentNet: 4950 }),
+      makeComparison({ status: "unchanged", netDelta: 0, previousNet: 5000, currentNet: 5000 }),
+      // Present in one register only: counted by `employeesAffected.total`,
+      // not banded, because there is no movement to band.
+      makeComparison({ status: "new", netDelta: null, previousNet: null, currentNet: 4000 }),
+      makeComparison({ status: "departed", netDelta: null, previousNet: 4000, currentNet: null }),
+    ];
+
+    const result = aggregateResults(results);
+    const banded = result.distribution.reduce((t, d) => t + d.count, 0);
+    const compared =
+      result.employeesAffected.increased +
+      result.employeesAffected.decreased +
+      result.employeesAffected.unchanged;
+
+    expect(banded).toBe(compared);
+    expect(banded).toBe(3);
   });
 
   it("computes top movers", () => {

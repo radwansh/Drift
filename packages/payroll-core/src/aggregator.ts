@@ -14,14 +14,6 @@ import { bridgeComparison } from "./driver-bridge";
 /** Rounds to the currency's minor units; see ./money. */
 type Round = (value: number) => number;
 
-const DISTRIBUTION_COLORS: Record<string, string> = {
-  "decreased >10%": "#ef4444",
-  "decreased 1-10%": "#f97316",
-  unchanged: "#6b7280",
-  "increased 1-10%": "#22c55e",
-  "increased >10%": "#16a34a",
-};
-
 /**
  * Builds a period total from two sums.
  *
@@ -260,53 +252,79 @@ function pctOfPreviousNet(r: ComparisonOutput): number | null {
   return (r.netDelta / r.previousNet) * 100;
 }
 
+/**
+ * **The bands say what they hold** (review PR 7.4).
+ *
+ * They were "1-10%" and ">10%", and the first one started at 0.01% — so a
+ * movement of 0.4% sat in a bucket labelled "1-10%". "Up to 10%" is what that
+ * bucket actually contains, and it needs no footnote.
+ *
+ * The strings are stored inside `comparison_runs.result_summary`, so a summary
+ * written before this change still carries the old five. Nothing keys on them —
+ * the chart reads `label` and `count` off the array and draws whatever is
+ * there — which is what makes renaming them safe and is why the type stays
+ * `string` on `AggregatedSummary` rather than being narrowed to this union.
+ */
 type DistributionLabel =
-  | "decreased >10%"
-  | "decreased 1-10%"
+  | "decreased more than 10%"
+  | "decreased up to 10%"
   | "unchanged"
-  | "increased 1-10%"
-  | "increased >10%";
+  | "increased up to 10%"
+  | "increased more than 10%";
 
+/**
+ * **The distribution and the status counts are one answer** (review PR 7.4).
+ *
+ * They disagreed, and the cause was a second definition of "unchanged" three
+ * lines below the first: the function checked `r.status === "unchanged"` and then
+ * *also* swept anyone within ±0.01% of last period's net into the same bucket.
+ * The classifier had already called those people increased or decreased, so the
+ * US 22 Mar → 5 Apr 2025 comparison drew 1 in "unchanged" while
+ * `employeesAffected.unchanged` said 0 — two figures from one summary, on one
+ * screen, disagreeing about the same person.
+ *
+ * **`status` decides the bucket's sign, and the percentage only decides its
+ * band.** That is the whole fix: there is one rule for "did this change", it
+ * lives in the classifier, and this function no longer has an opinion.
+ *
+ * A movement with **no percentage** — a previous net of zero, so any rise is
+ * unbounded — lands in "more than 10%", not in "unchanged". It used to go to
+ * "unchanged" to keep the buckets summing to the population; they still sum,
+ * because a status of increased or decreased now always lands in an increased or
+ * decreased band. Calling an unbounded rise "unchanged" was the cost of that,
+ * and it was the wrong one.
+ */
 function computeDistribution(results: ComparisonOutput[]) {
   const buckets: Record<DistributionLabel, number> = {
-    "decreased >10%": 0,
-    "decreased 1-10%": 0,
+    "decreased more than 10%": 0,
+    "decreased up to 10%": 0,
     unchanged: 0,
-    "increased 1-10%": 0,
-    "increased >10%": 0,
+    "increased up to 10%": 0,
+    "increased more than 10%": 0,
   };
 
   for (const r of results) {
-    if (r.status === "new" || r.status === "departed") {
-      continue;
-    }
+    // Somebody present in only one of the two registers has no movement to
+    // band. They are counted by `employeesAffected.total`, not here.
+    if (r.status === "new" || r.status === "departed") continue;
 
-    if (r.status === "unchanged" || r.netDelta === null) {
+    if (r.status === "unchanged") {
       buckets["unchanged"]++;
       continue;
     }
 
-    // Unmeasurable (no previous net) counts as unchanged rather than being
-    // dropped, so the buckets still sum to the compared population.
     const pct = pctOfPreviousNet(r);
-    if (pct === null || Math.abs(pct) <= 0.01) {
-      buckets["unchanged"]++;
-    } else if (pct > 10) {
-      buckets["increased >10%"]++;
-    } else if (pct > 0) {
-      buckets["increased 1-10%"]++;
-    } else if (pct < -10) {
-      buckets["decreased >10%"]++;
+    // `null` is a previous net of zero: unbounded, so the outer band.
+    const big = pct === null || Math.abs(pct) > 10;
+
+    if (r.status === "increased") {
+      buckets[big ? "increased more than 10%" : "increased up to 10%"]++;
     } else {
-      buckets["decreased 1-10%"]++;
+      buckets[big ? "decreased more than 10%" : "decreased up to 10%"]++;
     }
   }
 
-  return Object.entries(buckets).map(([label, count]) => ({
-    label,
-    count,
-    color: DISTRIBUTION_COLORS[label] ?? "#6b7280",
-  }));
+  return Object.entries(buckets).map(([label, count]) => ({ label, count }));
 }
 
 /**
