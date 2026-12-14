@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { TRPCError } from "@trpc/server";
+import { FORECAST_METHOD_LABELS } from "@/lib/constants";
 import { sql, eq, and, desc } from "drizzle-orm";
 import { createHash } from "node:crypto";
 import {
@@ -1001,11 +1002,17 @@ async function buildSummaryContext(
   };
 }
 
-const METHOD_LABELS: Record<ForecastMethod, string> = {
-  run_rate: "run rate",
-  average: "average of the last 3 periods",
-  prior_year: "prior-year trend",
-};
+/**
+ * The words, from `lib/constants.ts` (review PR 14.5).
+ *
+ * They used to be defined here and nowhere else, unexported, which is why the
+ * annual workbook wrote the raw `run_rate` into a cell a finance manager quotes
+ * from. One definition, read by the commentary and the workbook both.
+ */
+const METHOD_LABELS: Record<ForecastMethod, string> = FORECAST_METHOD_LABELS as Record<
+  ForecastMethod,
+  string
+>;
 
 /**
  * Build the model payload from an already-computed summary (step 23).
@@ -1792,7 +1799,13 @@ export const annualRouter = router({
       const base64 = buildAnnualWorkbook(exported, {
         companyName: companyName ?? "Company",
         generatedAt: new Date(),
-        generatedBy: ctx.currentUser.id,
+        /**
+         * Review PR 14.5: the person, not their UUID. `users.name` can be a
+         * placeholder on an invited account that has not signed in, so the
+         * email is the fallback and "Unknown" the last resort — an honest
+         * blank beats an identifier that means nothing to the reader.
+         */
+        generatedBy: ctx.currentUser.name?.trim() || ctx.currentUser.email || "Unknown",
       });
       const safeName = (companyName ?? "company").replace(/[^a-zA-Z0-9]+/g, "-").toLowerCase();
       return {

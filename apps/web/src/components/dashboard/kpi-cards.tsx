@@ -78,10 +78,29 @@ export function KpiCards({ summary, currency, previousLabel }: KpiCardsProps) {
           currency,
         )} · gross ${signedMoney(gross.absolute, currency)}`}
       />
+      {/*
+        **"Affected" is the people whose pay moved** (review PR 14.4).
+
+        The card led with `affected.total`, which is everybody compared — the
+        Australian Dec → Jan comparison has 48 people in it and 18 of them
+        unchanged, so a card headed "Employees affected" read 48. Nothing was
+        wrong with the arithmetic and the word was wrong, which is worse: a
+        reader takes 48 as the number of people to look at.
+
+        The headline is increased + decreased, and the compared population is
+        the caption. Both facts stay on the card, in the order a reader needs
+        them — the figure that prompts work first, the denominator second.
+
+        Computed here rather than added to `AggregatedSummary`: it is the sum of
+        two fields already on it, and a third stored field that must always
+        equal their sum is a field that can disagree with them.
+      */}
       <KpiCard
         label="Employees affected"
-        value={affected.total.toLocaleString("en-US")}
-        caption={`${affected.increased} increased · ${affected.decreased} decreased · ${affected.unchanged} unchanged`}
+        value={(affected.increased + affected.decreased).toLocaleString("en-US")}
+        caption={`${affected.increased} increased · ${affected.decreased} decreased · of ${affected.total.toLocaleString(
+          "en-US",
+        )} compared, ${affected.unchanged} unchanged`}
       />
       {/**
        * **Joined and Left count by date, with presence as the caption** (PR

@@ -3,6 +3,7 @@ import { TRPCError } from "@trpc/server";
 import { eq, and, desc, inArray, lt, sql } from "drizzle-orm";
 import { comparisonAdjacency } from "@/lib/period-gaps";
 import { resolveFiscalStartMonth } from "@saas/payroll-core";
+import { parseTolerances } from "../employee-file/scope";
 import {
   minGroupSizeOfSettings,
   suppressComparisonDepartments,
@@ -492,6 +493,27 @@ export const comparisonsRouter = router({
             categoryOf,
             variablePayHistory,
             basePayHistory,
+            /**
+             * **The company's own thresholds** (review PR 14.3).
+             *
+             * This procedure passed only the currency, so the comparison used
+             * `DEFAULT_TOLERANCES` while the Employee File passed
+             * `scope.tolerances` for the same company — two screens reading the
+             * same pair and disagreeing about which movements are flagged. A
+             * company that set `netChangePct` to 40 saw it obeyed on one page
+             * and ignored on the other, with nothing saying which was right.
+             *
+             * `parseTolerances` rather than a cast, and it is the Employee
+             * File's own parser: `settings` is jsonb with no validation on the
+             * way in, and a hand-written `{"netChangePct": null}` spread into
+             * the defaults overwrites 20 with `null`, after which every
+             * `Math.abs(delta) > tol.netChangePct` is false and the flags go
+             * silently quiet. One parser, so the two screens cannot differ in
+             * how they survive a bad value either.
+             */
+            tolerances: parseTolerances(
+              (company?.settings as { tolerances?: unknown } | null)?.tolerances,
+            ),
             // Review PR 5.2: a flag's amounts print the way every card
             // prints them — `USD 2,358.98`, never `2358.98`.
             formatMoney: (amount) => formatMoney(amount, currency),
