@@ -2,6 +2,16 @@
 
 import { useState, useCallback, useEffect, useRef, useMemo } from "react";
 import { trpc, type RouterOutputs } from "@/lib/trpc";
+import {
+  planBatch,
+  importableEntries,
+  describeBatch,
+  formatPeriodRange,
+  type BatchPlan,
+  type BatchFileInput,
+  type BatchRowResult,
+  type BatchRowStatus,
+} from "./upload-batch";
 import type { EmployeeRecord } from "@saas/payroll-core";
 import * as XLSX from "xlsx";
 import {
@@ -13,7 +23,15 @@ import {
   DialogDescription,
   DialogFooter,
 } from "@/components/ui/dialog";
-import { Button, DriftStrip, Icon, Notice, TextField, type IconName } from "@/components/cv";
+import {
+  Badge,
+  Button,
+  DriftStrip,
+  Icon,
+  Notice,
+  TextField,
+  type IconName,
+} from "@/components/cv";
 import {
   Select,
   SelectTrigger,
@@ -352,6 +370,133 @@ function parseEmployeesFromData(
   });
 }
 
+/**
+ * **One file's state, in a word and a colour** (review PR 12.4 item 4).
+ *
+ * Ink & Signal: a status colour never travels alone, so each carries an icon
+ * and a word. Danger is crimson and kept away from rust — a file that did not
+ * pass its check is an error, not a change.
+ *
+ * A blocked row prints the gate's own sentences. Nothing here decides what is
+ * wrong with a register; it reports what the check said, which is the same
+ * text the single-file panel shows.
+ */
+function BatchStatusCell({
+  status,
+  message,
+  blocking,
+  busy,
+}: {
+  status: BatchRowStatus;
+  message?: string;
+  blocking?: string[];
+  busy: boolean;
+}) {
+  if (busy || status === "checking" || status === "importing") {
+    return (
+      <span className="text-cv-ink-subtle">
+        {status === "importing" ? "Importing…" : "Checking…"}
+      </span>
+    );
+  }
+
+  if (status === "pending") return <span className="text-cv-ink-subtle">Not checked</span>;
+
+  if (status === "ready") {
+    return (
+      <Badge tone="success" icon="check">
+        Passed
+      </Badge>
+    );
+  }
+
+  if (status === "imported") {
+    return (
+      <Badge tone="success" icon="check">
+        Imported
+      </Badge>
+    );
+  }
+
+  if (status === "skipped") return <span className="text-cv-ink-subtle">Skipped</span>;
+
+  return (
+    <div className="flex flex-col gap-1">
+      <Badge tone="danger" icon="alert">
+        {status === "failed" ? "Failed" : "Did not pass"}
+      </Badge>
+      {message && <span className="text-xs text-cv-ink-subtle">{message}</span>}
+      {blocking && blocking.length > 0 && (
+        <ul className="m-0 flex list-none flex-col gap-0.5 p-0">
+          {blocking.slice(0, 3).map((b) => (
+            <li key={b} className="text-xs text-cv-ink-subtle">
+              {b}
+            </li>
+          ))}
+          {blocking.length > 3 && (
+            <li className="text-xs text-cv-ink-subtle">
+              and {blocking.length - 3} more
+            </li>
+          )}
+        </ul>
+      )}
+    </div>
+  );
+}
+/**
+ * **One file to a grid of strings** (review PR 12.4 item 4).
+ *
+ * Lifted out of `handleFile` unchanged so a batch parses each of its files
+ * exactly as a single upload parses one. A second copy of this is how two
+ * upload paths come to disagree about what a file contains.
+ *
+ * Resolves to `[]` for anything it cannot read — an unsupported extension, an
+ * empty sheet, a read error — so a batch can drop one file and carry on
+ * rather than rejecting and losing the other twenty-one.
+ */
+function readSpreadsheet(file: File): Promise<string[][]> {
+  const ext = file.name.split(".").pop()?.toLowerCase();
+  if (ext === undefined || !["csv", "xlsx", "xls"].includes(ext)) return Promise.resolve([]);
+
+  return new Promise((resolve) => {
+    const reader = new FileReader();
+    reader.onerror = () => resolve([]);
+    reader.onload = (e) => {
+      let data: string[][] = [];
+      try {
+        if (ext === "csv") {
+          const text = e.target?.result as string;
+          const rawLines = text
+            .replace(/\r\n/g, "\n")
+            .replace(/\r/g, "\n")
+            .split("\n");
+          const kept = rawLines.filter((l) => l.trim());
+          data = kept.map((l) => parseCsvLine(l));
+        } else {
+          const arrayBuf = e.target?.result as ArrayBuffer;
+          const workbook = XLSX.read(arrayBuf, { type: "array" });
+          const sheetName = workbook.SheetNames[0];
+          if (sheetName) {
+            const sheet = workbook.Sheets[sheetName];
+            const raw = XLSX.utils.sheet_to_json<unknown[]>(sheet, {
+              header: 1,
+              defval: "",
+            }) as unknown[][];
+            data = raw
+              .filter((row) => row.some((cell) => cell !== ""))
+              .map((row) => row.map((cell) => String(cell ?? "").trim()));
+          }
+        }
+      } catch {
+        data = [];
+      }
+      resolve(data);
+    };
+    if (ext === "csv") reader.readAsText(file);
+    else reader.readAsArrayBuffer(file);
+  });
+}
+
 export function UploadModal({ open, onOpenChange, defaults }: UploadModalProps) {
   const utils = trpc.useUtils();
   const ingest = trpc.payrollPeriods.ingest.useMutation();
@@ -463,6 +608,21 @@ export function UploadModal({ open, onOpenChange, defaults }: UploadModalProps) 
   const [controlGross, setControlGross] = useState("");
   const [controlNet, setControlNet] = useState("");
   const [dropActive, setDropActive] = useState(false);
+  /**
+   * **The batch, or `null` for an ordinary single-file upload** (review PR 12.4).
+   *
+   * `null` is the whole of the switch: every step below reads it to decide
+   * whether it is looking at one file or many, and the single-file path is
+   * untouched when it is null.
+   */
+  const [batch, setBatch] = useState<BatchPlan | null>(null);
+  /**
+   * Per file, keyed on `BatchEntry.id` rather than on an index, so a result
+   * cannot land on another row when the table re-sorts.
+   */
+  const [batchResults, setBatchResults] = useState<Record<string, BatchRowResult>>({});
+  /** The row being checked or imported, for the progress line. */
+  const [batchBusy, setBatchBusy] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
   const [createComponentColumn, setCreateComponentColumn] = useState<string | null>(null);
   const [newComponentName, setNewComponentName] = useState("");
@@ -514,66 +674,118 @@ export function UploadModal({ open, onOpenChange, defaults }: UploadModalProps) 
     return result;
   }, []);
 
+  /**
+   * The company's own periods and settings, read above the callbacks that need
+   * them: a `const` declared further down is in the temporal dead zone when a
+   * `useCallback` dependency array evaluates, which throws on first render
+   * rather than when the callback runs.
+   */
+  const existingPeriods = trpc.payrollPeriods.list.useQuery(
+    { page: 1, pageSize: 100, status: "ready" },
+    { enabled: open },
+  );
+
+  const settings = trpc.settings.getCompany.useQuery(undefined, { enabled: open });
+
   const handleFile = useCallback(
     (file: File) => {
-      const ext = file.name.split(".").pop()?.toLowerCase();
-      if (!ext || !["csv", "xlsx", "xls"].includes(ext)) return;
-
-      setFileName(file.name);
-
-      const reader = new FileReader();
-      reader.onload = (e) => {
-        let data: string[][] = [];
-
-        if (ext === "csv") {
-          const text = e.target?.result as string;
-          const rawLines = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
-          const lines = rawLines.filter((l) => l.trim());
-          data = lines.map((l) => parseCsvLine(l));
-        } else {
-          const arrayBuf = e.target?.result as ArrayBuffer;
-          const workbook = XLSX.read(arrayBuf, { type: "array" });
-          const sheetName = workbook.SheetNames[0];
-          if (sheetName) {
-            const sheet = workbook.Sheets[sheetName];
-            const raw = XLSX.utils.sheet_to_json<unknown[]>(sheet, {
-              header: 1,
-              defval: "",
-            }) as unknown[][];
-            data = raw
-              .filter((row) => row.some((cell) => cell !== ""))
-              .map((row) => row.map((cell) => String(cell ?? "").trim()));
-          }
-        }
-
-        if (data.length > 0) {
-          const headers = data[0];
-          setFileData(data);
-          setMappings(simulateAiSuggestions(headers, australian));
-          setValidationResult(null);
-          setControlGross("");
-          setControlNet("");
-          setStep(2);
-        }
-      };
-
-      if (ext === "csv") {
-        reader.readAsText(file);
-      } else {
-        reader.readAsArrayBuffer(file);
-      }
+      void readSpreadsheet(file).then((data) => {
+        if (data.length === 0) return;
+        setFileName(file.name);
+        setBatch(null);
+        setBatchResults({});
+        setFileData(data);
+        setMappings(simulateAiSuggestions(data[0], australian));
+        setValidationResult(null);
+        setControlGross("");
+        setControlNet("");
+        setStep(2);
+      });
     },
     [simulateAiSuggestions, australian],
+  );
+
+  /**
+   * **Several files in one go** (review PR 12.4 item 4).
+   *
+   * The US history is 48 files and this wizard took one at a time, repeating
+   * five steps for each: pick the file, type two dates, map twenty columns,
+   * check, import. The headers are identical across all 48, so nineteen of
+   * those twenty mappings were the same answer typed again.
+   *
+   * **One file still takes the single-file path, untouched.** A batch is N
+   * ordinary uploads sharing one mapping — each checked by
+   * `payrollPeriods.checkData` and landed by `payrollPeriods.ingest`, one at a time,
+   * with the same gate, the same reconciliation and the same refusals.
+   * Nothing on the server changed for this, which is the point: the upload
+   * gate is the last thing that should grow a second path.
+   *
+   * The mapping comes from the **first** file and the rest are checked
+   * against its header row. A file whose columns differ is excluded and
+   * named, because a mapping applied to the wrong columns imports plausible
+   * nonsense rather than failing.
+   */
+  const handleFiles = useCallback(
+    async (files: File[]) => {
+      const usable = files.filter((f) => {
+        const ext = f.name.split(".").pop()?.toLowerCase();
+        return ext !== undefined && ["csv", "xlsx", "xls"].includes(ext);
+      });
+      if (usable.length === 0) return;
+      if (usable.length === 1) {
+        handleFile(usable[0]!);
+        return;
+      }
+
+      const parsed: BatchFileInput[] = [];
+      for (const f of usable) {
+        const data = await readSpreadsheet(f);
+        if (data.length > 0) parsed.push({ name: f.name, data });
+      }
+      if (parsed.length === 0) return;
+      if (parsed.length === 1) {
+        // Everything but one file failed to parse. The single-file path says
+        // more about one file than a batch table of one row can.
+        const only = usable.find((f) => f.name === parsed[0]!.name);
+        if (only) handleFile(only);
+        return;
+      }
+
+      const plan = planBatch(parsed, {
+        uploadedPeriods: (existingPeriods.data?.data ?? []).map((row) => ({
+          periodType: row.periodType,
+          periodStart: row.periodStart,
+          periodEnd: row.periodEnd,
+        })),
+        payFrequency: settings.data?.payFrequency ?? null,
+      });
+      const first = plan.entries[0];
+      if (!first) return;
+
+      setBatch(plan);
+      setBatchResults({});
+      setFileName(plan.entries.length + " files");
+      // Steps 2 and 3 read `fileData` for the header row, and the first
+      // file's is the one every mapping is built from.
+      setFileData(first.data);
+      setMappings(simulateAiSuggestions(first.data[0], australian));
+      setValidationResult(null);
+      setControlGross("");
+      setControlNet("");
+      // Step 2 is the period's dates, which a batch answers per file, so it
+      // is skipped rather than shown with nothing to fill in.
+      setStep(3);
+    },
+    [handleFile, simulateAiSuggestions, australian, existingPeriods.data, settings.data],
   );
 
   const handleDrop = useCallback(
     (e: React.DragEvent) => {
       e.preventDefault();
       setDropActive(false);
-      const file = e.dataTransfer.files[0];
-      if (file) handleFile(file);
+      void handleFiles(Array.from(e.dataTransfer.files));
     },
-    [handleFile],
+    [handleFiles],
   );
 
   const handleDragOver = (e: React.DragEvent) => {
@@ -603,6 +815,13 @@ export function UploadModal({ open, onOpenChange, defaults }: UploadModalProps) 
     }
 
     if (step === 3) {
+      // Review PR 12.4: a batch checks every file through the same procedure,
+      // one at a time, and shows one row each.
+      if (batch) {
+        setStep(4);
+        await runBatchChecks(batch);
+        return;
+      }
       // Step 4: the real check, on the server. The browser has the rows, but
       // the gate is server-side and the panel has to show what the gate will
       // decide — anything computed here could disagree with it.
@@ -635,7 +854,13 @@ export function UploadModal({ open, onOpenChange, defaults }: UploadModalProps) 
       return;
     }
 
-    if (step === 4) await runImport();
+    if (step === 4) {
+      if (batch) {
+        await runBatchImport(batch);
+        return;
+      }
+      await runImport();
+    }
   };
 
   /**
@@ -659,10 +884,6 @@ export function UploadModal({ open, onOpenChange, defaults }: UploadModalProps) 
    * `ready` only. A period still processing, or one that failed, is not a
    * register this could be a second run of.
    */
-  const existingPeriods = trpc.payrollPeriods.list.useQuery(
-    { page: 1, pageSize: 100, status: "ready" },
-    { enabled: open },
-  );
 
   const periodRange = () => {
     const monthly = periodType === "monthly" && selectedYear && selectedMonth;
@@ -700,7 +921,6 @@ export function UploadModal({ open, onOpenChange, defaults }: UploadModalProps) 
    * `null` for both means four empty boxes, which is right: an invented date
    * is worse than none.
    */
-  const settings = trpc.settings.getCompany.useQuery(undefined, { enabled: open });
   const proposedPeriod = useMemo(() => {
     const fromName = fileName ? datesFromFilename(fileName) : null;
     if (fromName) {
@@ -796,6 +1016,153 @@ export function UploadModal({ open, onOpenChange, defaults }: UploadModalProps) 
     setPayDate(proposedPayDate);
   }, [payDateEdited, proposedPayDate]);
 
+  /**
+   * **Check every file, one at a time** (review PR 12.4 item 4).
+   *
+   * Sequential rather than parallel, for two reasons. Twenty-two concurrent
+   * `checkData` calls is a burst a Neon branch answers slowly and a rate
+   * limiter answers with a refusal; and a reader watching rows resolve in
+   * order can tell which file a problem belongs to, where twenty-two
+   * spinners finishing at once tell them nothing.
+   *
+   * **A file that fails its check does not stop the run.** April of the
+   * Australian year fails by design — a negative net — and the other eleven
+   * months must still be checked and offered.
+   */
+  const runBatchChecks = async (plan: BatchPlan) => {
+    setImportError(null);
+    setValidating(true);
+    try {
+      for (const entry of plan.entries) {
+        if (!entry.periodStart || !entry.periodEnd) {
+          // No period means nothing to check against: the row says so and is
+          // never silently given one.
+          setBatchResults((prev) => ({
+            ...prev,
+            [entry.id]: {
+              status: "blocked",
+              message: "No period for this file. Upload it on its own and enter the dates.",
+            },
+          }));
+          continue;
+        }
+
+        setBatchBusy(entry.id);
+        setBatchResults((prev) => ({ ...prev, [entry.id]: { status: "checking" } }));
+        try {
+          const result = await checkData.mutateAsync({
+            rows: rowsFromData(entry.data),
+            mappings,
+            currencyCode: "USD",
+            // Control totals are per file and a batch has none typed, so
+            // they are sent as null rather than as the single-file boxes'
+            // values, which belong to a different register.
+            controlTotalGross: null,
+            controlTotalNet: null,
+            periodStart: entry.periodStart,
+            periodEnd: entry.periodEnd,
+            payDate: null,
+          });
+
+          setBatchResults((prev) => ({
+            ...prev,
+            [entry.id]: {
+              status: result.valid ? "ready" : "blocked",
+              employeeCount: result.employeeCount,
+              totalGross: result.totalGross,
+              totalNet: result.totalNet,
+              // The gate's own words. Nothing here decides what is wrong with
+              // a register; it only reports what the gate said.
+              blocking: result.errors?.map((e) => e.message) ?? [],
+            },
+          }));
+        } catch (error) {
+          setBatchResults((prev) => ({
+            ...prev,
+            [entry.id]: {
+              status: "failed",
+              message:
+                error instanceof Error
+                  ? error.message
+                  : "The data check could not be run for this file.",
+            },
+          }));
+        }
+      }
+    } finally {
+      setBatchBusy(null);
+      setValidating(false);
+    }
+  };
+
+  /**
+   * **Import the files that passed**, in period order, one at a time.
+   *
+   * Period order matters: `suggestNextPeriod` and the reconciliation gate
+   * both read the company's latest period, so landing August before July
+   * would have each file judged against a history that is not yet true.
+   *
+   * A failure is recorded against its own row and the loop continues. Twenty
+   * files landing and two failing is a better outcome than twenty-two
+   * refused, and the two can be retried without re-doing the twenty.
+   */
+  const runBatchImport = async (plan: BatchPlan) => {
+    setImportError(null);
+    setProcessing(true);
+    setStep(5);
+    try {
+      for (const entry of importableEntries(plan.entries, batchResults)) {
+        setBatchBusy(entry.id);
+        setBatchResults((prev) => ({
+          ...prev,
+          [entry.id]: { ...prev[entry.id], status: "importing" },
+        }));
+        try {
+          const result = await ingest.mutateAsync({
+            rows: rowsFromData(entry.data),
+            mappings,
+            periodType: entry.periodType,
+            periodStart: entry.periodStart,
+            periodEnd: entry.periodEnd,
+            // Review PR 5.8: empty is null, never the period end.
+            payDate: null,
+            // Review PR 12.7: a batch never answers the overlap question on
+            // the admin's behalf. An overlapping file is refused by the
+            // server and reported on its row, where the admin can land it on
+            // its own and say what kind of run it is.
+            runKind: undefined,
+            currencyCode: "USD",
+            filename: entry.name,
+            controlTotalGross: null,
+            controlTotalNet: null,
+          });
+          setBatchResults((prev) => ({
+            ...prev,
+            [entry.id]: {
+              status: "imported",
+              employeeCount: result.employeeCount,
+              totalGross: result.totalGross,
+              totalNet: result.totalNet,
+            },
+          }));
+        } catch (error) {
+          setBatchResults((prev) => ({
+            ...prev,
+            [entry.id]: {
+              status: "failed",
+              message:
+                error instanceof Error ? error.message : "This file could not be imported.",
+            },
+          }));
+        }
+      }
+      await utils.payrollPeriods.list.invalidate();
+      setSaved(true);
+    } finally {
+      setBatchBusy(null);
+      setProcessing(false);
+    }
+  };
   /**
    * The real import. Separate from `handleNextStep` because "Try again" on a
    * failure runs it while `step` is already 5.
@@ -933,6 +1300,15 @@ export function UploadModal({ open, onOpenChange, defaults }: UploadModalProps) 
   };
 
   const handlePrevStep = () => {
+    /**
+     * A batch skips step 2 — the period's dates, which it answers per file —
+     * so Back from the mapping step returns to the file picker rather than
+     * stranding the admin on a form with nothing to fill in.
+     */
+    if (batch && step === 3) {
+      setStep(1);
+      return;
+    }
     if (step > 1) setStep(step - 1);
   };
 
@@ -940,6 +1316,10 @@ export function UploadModal({ open, onOpenChange, defaults }: UploadModalProps) 
     setStep(1);
     setFileName(null);
     setFileData(null);
+    // Review PR 12.4: or the next upload, of one file, is still in batch mode.
+    setBatch(null);
+    setBatchResults({});
+    setBatchBusy(null);
     setPeriodType("monthly");
     setSelectedMonth("");
     setSelectedYear("");
@@ -991,7 +1371,19 @@ export function UploadModal({ open, onOpenChange, defaults }: UploadModalProps) 
   const needsRunKind = step === 2 && overlappingPeriod !== null && runKind === null;
   const needsIdentifier = step === 3 && !mappings.some((m) => m.isEmployeeId || m.isEmployeeName);
   const needsAnswers = step === 3 && unansweredQuestions.length > 0;
-  const blockedByChecks = step === 4 && validationResult !== null && !validationResult.valid;
+  const blockedByChecks =
+    step === 4 && !batch && validationResult !== null && !validationResult.valid;
+
+  /**
+   * **A batch's step 4 blocks only when nothing passed** (review PR 12.4).
+   *
+   * A blocked file is left out, not a reason to refuse the run — April of the
+   * Australian year fails by design and the other eleven must still land. With
+   * nothing passing there is no import to confirm, so the button is disabled
+   * rather than offering an action that would do nothing.
+   */
+  const batchNothingToImport =
+    step === 4 && batch !== null && importableEntries(batch.entries, batchResults).length === 0;
 
   const nextDisabled =
     needsPeriodDates ||
@@ -999,6 +1391,7 @@ export function UploadModal({ open, onOpenChange, defaults }: UploadModalProps) 
     needsIdentifier ||
     needsAnswers ||
     blockedByChecks ||
+    batchNothingToImport ||
     validating ||
     processing;
 
@@ -1020,6 +1413,14 @@ export function UploadModal({ open, onOpenChange, defaults }: UploadModalProps) 
     }
     if (blockedByChecks) return "Nothing is saved until the register is corrected and re-uploaded.";
     if (step === 3) return "Nothing is saved yet. The next step checks the register.";
+    if (step === 4 && batch) {
+      const counts = describeBatch(batch.entries, batchResults);
+      if (validating) return "Checking each file against the same gate, one at a time.";
+      if (counts.ready === 0) return "No file passed its check. Nothing will be written.";
+      return `Confirming writes ${counts.ready} ${
+        counts.ready === 1 ? "period" : "periods"
+      } to your company.`;
+    }
     if (step === 4) return "Confirming writes this period to your company.";
     if (step === 5 && importError) return "Nothing was saved.";
     return "";
@@ -1027,6 +1428,17 @@ export function UploadModal({ open, onOpenChange, defaults }: UploadModalProps) 
 
   /** The currency the check read off the register, for every figure in step 4. */
   const checkCurrency = validationResult?.detectedCurrency ?? "USD";
+
+  /**
+   * The currency the batch table prints in (review PR 12.4).
+   *
+   * The company's own, not a per-file detection: every row of one batch is the
+   * same payroll, and a table whose rows disagree about the currency would be
+   * reporting a difference that is not there. `formatCurrency` is always
+   * `USD 1,234.56` and never `$1,234.56`, which is the point of using it here
+   * rather than `toFixed`.
+   */
+  const batchCurrency = companyQuery.data?.currencyCode ?? "USD";
 
   /**
    * Review 3.2, point 4: with a money column unplaced, neither identity was
@@ -1065,9 +1477,18 @@ export function UploadModal({ open, onOpenChange, defaults }: UploadModalProps) 
         }}
       >
         <DialogHeader>
-          <DialogTitle>Upload payroll file</DialogTitle>
+          <DialogTitle>{batch ? "Upload payroll files" : "Upload payroll file"}</DialogTitle>
           <DialogDescription>
-            Step {step} of {STEP_COUNT} · {STEP_TITLES[step]}
+            {/*
+              A batch skips step 2 — the period's dates, which it answers per
+              file — so the count says "of 4" rather than leaving a reader to
+              wonder what they missed between 1 and 3.
+            */}
+            {batch
+              ? `Step ${step > 2 ? step - 1 : step} of ${STEP_COUNT - 1} · ${
+                  STEP_TITLES[step] ?? ""
+                }`
+              : `Step ${step} of ${STEP_COUNT} · ${STEP_TITLES[step] ?? ""}`}
           </DialogDescription>
           {/* Five ticks: ink for the steps behind you, hairline for the rest.
               Decorative — the sentence above already says where you are. */}
@@ -1109,10 +1530,11 @@ export function UploadModal({ open, onOpenChange, defaults }: UploadModalProps) 
                   ref={fileInputRef}
                   type="file"
                   accept=".csv,.xlsx,.xls"
+                  /* Review PR 12.4: the US history is 48 files. */
+                  multiple
                   className="hidden"
                   onChange={(e) => {
-                    const file = e.target.files?.[0];
-                    if (file) handleFile(file);
+                    void handleFiles(Array.from(e.target.files ?? []));
                   }}
                 />
                 {fileName ? (
@@ -1122,23 +1544,24 @@ export function UploadModal({ open, onOpenChange, defaults }: UploadModalProps) 
                       {fileName}
                     </span>
                     <p className="m-0 text-[13px] leading-[18px] text-cv-ink-subtle">
-                      Click to choose a different file
+                      {batch ? "Click to choose different files" : "Click to choose a different file"}
                     </p>
                   </>
                 ) : (
                   <>
                     <Icon name="upload" size={24} className="text-cv-ink-muted" />
                     <p className="m-0 text-sm font-medium leading-5 text-cv-ink">
-                      Drag your payroll file here
+                      Drag your payroll files here
                     </p>
                     <p className="m-0 text-[13px] leading-[18px] text-cv-ink-subtle">
-                      or click to browse
+                      or click to browse — one file, or a whole year
                     </p>
                   </>
                 )}
               </div>
               <p className="m-0 text-[13px] leading-[18px] text-cv-ink-subtle">
-                Supported formats: CSV, XLSX and XLS. One file per payroll period.
+                Supported formats: CSV, XLSX and XLS. One file per payroll period — choose
+                several and the columns are mapped once for all of them.
               </p>
             </div>
           )}
@@ -1359,11 +1782,29 @@ export function UploadModal({ open, onOpenChange, defaults }: UploadModalProps) 
 
           {step === 3 && (
             <div className="flex flex-col gap-3">
+              {/*
+                **Why there were no date boxes** (review PR 12.4). A reader who
+                went from the file picker straight to here is owed an account of
+                the step they did not see, and the next screen is where the
+                periods it worked out are shown and can be read.
+              */}
+              {batch && (
+                <Notice tone="info" title={`${batch.entries.length} files, mapped once`}>
+                  <p className="m-0 text-[13px] leading-[18px]">
+                    The columns below come from{" "}
+                    <span className="font-cv-mono">{batch.entries[0]?.name}</span> and are used for
+                    every file. Each file&apos;s period is read from its own name, or counted on
+                    from your last upload — the next step lists them and checks each file before
+                    anything is written.
+                  </p>
+                </Notice>
+              )}
               <p className="m-0 text-[13px] leading-[18px] text-cv-ink-muted">
-                Every column of your file is listed below with a suggested mapping. Review and
-                adjust: map a column to a pay component, or tick an identifier field (Employee ID
-                and the rest) so employees can be matched between periods. A column marked as both a
-                salary component <em>and</em> an identifier is treated as an identifier only.
+                Every column of your {batch ? "files is" : "file is"} listed below with a suggested
+                mapping. Review and adjust: map a column to a pay component, or tick an identifier
+                field (Employee ID and the rest) so employees can be matched between periods. A
+                column marked as both a salary component <em>and</em> an identifier is treated as an
+                identifier only.
               </p>
 
               <div className="flex flex-col gap-2">
@@ -1446,7 +1887,129 @@ export function UploadModal({ open, onOpenChange, defaults }: UploadModalProps) 
             </div>
           )}
 
-          {step === 4 && validationResult && (
+          {/*
+            **One row per file** (review PR 12.4 item 4): period, employees,
+            gross, net, check result. Shown at steps 4 and 5 both, because the
+            import writes its outcome into the same rows the check filled —
+            a second screen listing the same twenty-two files would make the
+            reader match them up by eye.
+          */}
+          {batch && (step === 4 || step === 5) && (
+            <div className="flex flex-col gap-3">
+              {batch.mismatched.length > 0 && (
+                <Notice tone="warning" title="Left out: the columns do not match">
+                  <ul className="m-0 flex list-none flex-col gap-1 p-0">
+                    {batch.mismatched.map((m) => (
+                      <li key={m.name} className="text-[13px] leading-[18px]">
+                        <span className="font-cv-mono">{m.name}</span> — {m.detail}
+                      </li>
+                    ))}
+                  </ul>
+                  <p className="m-0 mt-2 text-[13px] leading-[18px]">
+                    One mapping cannot be right for two different header rows. Upload these
+                    separately.
+                  </p>
+                </Notice>
+              )}
+
+              {batch.gaps.length > 0 && (
+                <Notice tone="warning" title={batch.gaps.length === 1 ? "One period is missing" : batch.gaps.length + " periods are missing"}>
+                  <p className="m-0 text-[13px] leading-[18px]">
+                    No file here covers{" "}
+                    {batch.gaps.map((g) => g.label).join(", ")}. The files on either side will
+                    still import; the comparison across the gap will say it spans one.
+                  </p>
+                </Notice>
+              )}
+
+              <div className="overflow-hidden rounded-cv-md border border-cv-line">
+                <table className="w-full border-collapse text-[13px] leading-[18px]">
+                  <thead>
+                    <tr className="border-b border-cv-line bg-cv-surface-sunken text-left">
+                      <th scope="col" className="px-3 py-2 font-medium text-cv-ink-muted">File</th>
+                      <th scope="col" className="px-3 py-2 font-medium text-cv-ink-muted">Period</th>
+                      <th scope="col" className="px-3 py-2 text-right font-medium text-cv-ink-muted">
+                        Employees
+                      </th>
+                      <th scope="col" className="px-3 py-2 text-right font-medium text-cv-ink-muted">
+                        Gross
+                      </th>
+                      <th scope="col" className="px-3 py-2 text-right font-medium text-cv-ink-muted">
+                        Net
+                      </th>
+                      <th scope="col" className="px-3 py-2 font-medium text-cv-ink-muted">Check</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {batch.entries.map((entry) => {
+                      const row = batchResults[entry.id];
+                      const status = row?.status ?? "pending";
+                      return (
+                        <tr
+                          key={entry.id}
+                          className="border-b border-cv-line last:border-b-0 align-top"
+                        >
+                          <td className="px-3 py-2">
+                            <span className="font-cv-mono text-xs text-cv-ink">{entry.name}</span>
+                          </td>
+                          <td className="px-3 py-2">
+                            <div className="text-cv-ink">{formatPeriodRange(entry)}</div>
+                            {/* A guess says it is one. */}
+                            <div className="text-xs text-cv-ink-subtle">{entry.basisLabel}</div>
+                          </td>
+                          <td className="px-3 py-2 text-right font-cv-mono text-cv-ink">
+                            {row?.employeeCount ?? "—"}
+                          </td>
+                          <td className="px-3 py-2 text-right font-cv-mono text-cv-ink">
+                            {row?.totalGross === undefined
+                              ? "—"
+                              : formatCurrency(row.totalGross, batchCurrency)}
+                          </td>
+                          <td className="px-3 py-2 text-right font-cv-mono text-cv-ink">
+                            {row?.totalNet === undefined
+                              ? "—"
+                              : formatCurrency(row.totalNet, batchCurrency)}
+                          </td>
+                          <td className="px-3 py-2">
+                            <BatchStatusCell
+                              status={status}
+                              message={row?.message}
+                              blocking={row?.blocking}
+                              busy={batchBusy === entry.id}
+                            />
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+
+              <p className="m-0 text-[13px] leading-[18px] text-cv-ink-subtle">
+                {(() => {
+                  const counts = describeBatch(batch.entries, batchResults);
+                  if (step === 5) {
+                    return counts.failed === 0
+                      ? counts.imported + " of " + batch.entries.length + " files imported."
+                      : counts.imported +
+                          " imported, " +
+                          counts.failed +
+                          " failed. A failure does not undo the others — fix those files and upload them again.";
+                  }
+                  if (counts.blocked === 0) {
+                    return counts.ready + " of " + batch.entries.length + " files pass their check.";
+                  }
+                  return (
+                    counts.ready +
+                    " will import. " +
+                    counts.blocked +
+                    " did not pass and will be left out — a blocked file does not block the others."
+                  );
+                })()}
+              </p>
+            </div>
+          )}
+          {step === 4 && !batch && validationResult && (
             <div className="flex flex-col gap-4">
               {/* What the check read, before what it decided. Through the money
                   formatter, so a EUR register is not labelled in dollars. */}
@@ -1632,7 +2195,7 @@ export function UploadModal({ open, onOpenChange, defaults }: UploadModalProps) 
             </div>
           )}
 
-          {step === 5 && (
+          {step === 5 && !batch && (
             <div className="flex flex-col gap-3">
               {processing ? (
                 <div className="flex flex-col items-center justify-center gap-3 py-8">
@@ -1824,7 +2387,13 @@ export function UploadModal({ open, onOpenChange, defaults }: UploadModalProps) 
                   : processing
                     ? "Saving…"
                     : step === 4
-                      ? "Confirm import"
+                      ? batch
+                        ? `Import ${describeBatch(batch.entries, batchResults).ready} ${
+                            describeBatch(batch.entries, batchResults).ready === 1
+                              ? "file"
+                              : "files"
+                          }`
+                        : "Confirm import"
                       : "Next"}
               </Button>
             )}
