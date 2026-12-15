@@ -26,6 +26,23 @@ export const PERIOD_TYPE_LABELS: Record<string, string> = {
   weekly: "Weekly",
 };
 
+/**
+ * **The forecast methods in words** (review PR 14.5).
+ *
+ * The annual workbook wrote the raw `run_rate` into a cell a finance manager
+ * quotes from. The words existed already, in `routers/annual.ts`'s unexported
+ * `METHOD_LABELS`, which is why the workbook had none — so they live here
+ * beside the cadence labels and that router reads them from here.
+ *
+ * Sentence case, because they appear mid-sentence in the annual commentary
+ * ("projected at the run rate") as well as in a cell of their own.
+ */
+export const FORECAST_METHOD_LABELS: Record<string, string> = {
+  run_rate: "run rate",
+  average: "average of the last 3 periods",
+  prior_year: "prior-year trend",
+};
+
 export const PERIOD_TYPE_HINTS: Record<string, string> = {
   monthly: "Once a month",
   bi_monthly: "Twice a month",
