@@ -1,4 +1,10 @@
-import type { Category, ComponentAggregate, ExpectedSlot, PeriodType } from "../annual/types";
+import type {
+  Category,
+  ComponentAggregate,
+  ExpectedSlot,
+  PeriodType,
+  QuantityCategory,
+} from "../annual/types";
 import type { EmploymentSpell } from "./employment";
 import type { FlagExposure } from "../types";
 
@@ -105,7 +111,7 @@ export interface EmployeeSlotRow {
   gross: number | null;
   net: number | null;
   byCategory: Partial<Record<Category, number>>;
-  quantities: Partial<Record<"absence_days" | "other_quantity", number>>;
+  quantities: Partial<Record<QuantityCategory, number>>;
   byKey: Record<string, { category: Category; total: number }>;
   /** Per-key totals as the register names them, for the component matrix. */
   components: ComponentAggregate[];
@@ -226,6 +232,15 @@ export interface PresenceResult {
 
 export type ChangeLogKind =
   | "base_rate"
+  /**
+   * **A movement between components inside base pay** (review PR 11.1).
+   *
+   * A month of annual leave moves pay out of ordinary time and into a leave
+   * column without changing what the employee is paid. Logged as `base_rate`,
+   * that produced two entries a month saying the rate had changed: QH-1015 had
+   * **29** of them in a year with one real rate change.
+   */
+  | "leave"
   | "allowance"
   | "component_added"
   | "component_removed"

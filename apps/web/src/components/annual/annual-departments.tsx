@@ -14,7 +14,13 @@ import {
   TableCell,
 } from "@/components/ui/table";
 import { cn } from "@/lib/utils";
-import { formatCount, formatMoney, formatPct } from "@/components/annual/annual-utils";
+import {
+  formatCount,
+  formatHours,
+  formatMoney,
+  formatPct,
+  formatRatio,
+} from "@/components/annual/annual-utils";
 import { ScrollShadow } from "@/components/annual/scroll-shadow";
 import { AnnualDrilldown } from "@/components/annual/annual-drilldown";
 
@@ -28,7 +34,12 @@ type SortKey =
   | "actual"
   | "fullYear"
   | "shareOfTotal"
-  | "costPerHeadFullYear";
+  | "costPerHeadFullYear"
+  | "overtimeHours"
+  | "avgFte"
+  | "joiners"
+  | "leavers"
+  | "turnoverRate";
 
 const COLUMNS: { key: SortKey; label: string; numeric: boolean }[] = [
   { key: "department", label: "Department", numeric: false },
@@ -37,6 +48,14 @@ const COLUMNS: { key: SortKey; label: string; numeric: boolean }[] = [
   { key: "fullYear", label: "Full year", numeric: true },
   { key: "shareOfTotal", label: "Share", numeric: true },
   { key: "costPerHeadFullYear", label: "Cost per head", numeric: true },
+  // Review PR 11.2. Counts, not money — the cells go through `formatHours` and
+  // `formatRatio`, never `formatMoney`.
+  { key: "overtimeHours", label: "Overtime", numeric: true },
+  { key: "avgFte", label: "Avg FTE", numeric: true },
+  // Review PR 11.3, on 6.2's definitions applied per department.
+  { key: "joiners", label: "Joiners", numeric: true },
+  { key: "leavers", label: "Leavers", numeric: true },
+  { key: "turnoverRate", label: "Turnover", numeric: true },
 ];
 
 /**
@@ -180,6 +199,36 @@ export function AnnualDepartments({ summary }: AnnualDepartmentsProps) {
                     "—"
                   )}
                 </TableCell>
+                {/* Review PR 11.2: counts, so `formatHours` and `formatRatio`.
+                    `null` is "no such column is mapped" and prints as an em
+                    dash; a department that worked none, on a register that does
+                    map the column, prints 0 hours. */}
+                <TableCell className="cv-num">
+                  {d.overtimeHours === null ? "—" : formatHours(d.overtimeHours)}
+                </TableCell>
+                <TableCell className="cv-num">
+                  {d.avgFte === null ? "—" : formatRatio(d.avgFte)}
+                </TableCell>
+                <TableCell className="cv-num">{formatCount(d.joiners)}</TableCell>
+                <TableCell className="cv-num">{formatCount(d.leavers)}</TableCell>
+                <TableCell className="cv-num">
+                  {/* A rate over a handful of people is arithmetically right
+                      and says almost nothing — Safety & Quality is 1 leaver
+                      over an average of 1.92 people, which is 52%. The figure
+                      is shown with the reason beside it rather than hidden. */}
+                  {d.turnoverRate === null ? (
+                    "—"
+                  ) : d.smallGroup ? (
+                    <span
+                      className="text-cv-ink-muted"
+                      title={`Over an average of ${formatRatio(d.avgHeadcountEmployed)} people — too few for a rate to mean much`}
+                    >
+                      {formatPct(d.turnoverRate)}*
+                    </span>
+                  ) : (
+                    formatPct(d.turnoverRate)
+                  )}
+                </TableCell>
               </TableRow>
             ))}
             {totals && (
@@ -192,6 +241,17 @@ export function AnnualDepartments({ summary }: AnnualDepartmentsProps) {
                 <TableCell className="cv-num">{formatMoney(totals.fullYear, currency)}</TableCell>
                 <TableCell className="cv-num">100.0%</TableCell>
                 <TableCell className="cv-num">—</TableCell>
+                {/* The company figures, not a sum of the rows: `summary.hours`
+                    is where they are defined once. */}
+                <TableCell className="cv-num">
+                  {summary.hours.overtime === null ? "—" : formatHours(summary.hours.overtime)}
+                </TableCell>
+                <TableCell className="cv-num">
+                  {summary.hours.avgFte === null ? "—" : formatRatio(summary.hours.avgFte)}
+                </TableCell>
+                <TableCell className="cv-num">{formatCount(summary.headcount.joinerTotal)}</TableCell>
+                <TableCell className="cv-num">{formatCount(summary.headcount.leaverTotal)}</TableCell>
+                <TableCell className="cv-num">{formatPct(summary.headcount.turnoverRate)}</TableCell>
               </TableRow>
             )}
           </TableBody>

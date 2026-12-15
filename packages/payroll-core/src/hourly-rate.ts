@@ -102,7 +102,14 @@ export function findHourlyPairing(
   }
 
   for (const key of keys) {
-    if (categoryOf(key) !== "other_quantity") continue;
+    // `hours_worked` is the category this rule has always wanted (review PR
+    // 11.2). `other_quantity` stays accepted because every register uploaded
+    // before migration 0016 put its hours there, and `NOT_WORKED` below is
+    // what sorted them then — so a pre-0016 period still pairs. `overtime_hours`
+    // is never accepted: pay over overtime hours is an overtime rate, and this
+    // rule is about the base one.
+    const quantity = categoryOf(key);
+    if (quantity !== "hours_worked" && quantity !== "other_quantity") continue;
     if (NOT_WORKED.test(key.toLowerCase())) continue;
     const stem = stemOf(key, HOURS_WORDS);
     if (stem === null) continue;

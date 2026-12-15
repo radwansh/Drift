@@ -21,6 +21,9 @@ import { describeChangeLogValue } from "@/components/employee-file/employee-file
 
 const KIND_LABELS: Record<ChangeLogKind, string> = {
   base_rate: "Base rate",
+  // Review PR 11.1: money moving between base components without the total
+  // changing — a month of paid leave, not a pay rise.
+  leave: "Leave",
   allowance: "Allowance",
   component_added: "Component added",
   component_removed: "Component removed",

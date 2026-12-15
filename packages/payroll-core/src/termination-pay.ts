@@ -1,5 +1,5 @@
 import { classifyComponent, classifyComponentWithReason } from "./annual/classify";
-import { EMPLOYER_COST_CATEGORIES, type Category } from "./annual/types";
+import { EMPLOYER_COST_CATEGORIES, isQuantityCategory, type Category } from "./annual/types";
 import { formatDateRange, formatDayMonthYear } from "./date-text";
 
 /**
@@ -171,8 +171,11 @@ export function detectPaidAfterTermination(
 
     // A quantity is not money and never joins either money list: an hours
     // column counted as a payout would read as an amount in the sentence.
-    if (category === "other_quantity" || category === "absence_days") {
-      if (category === "other_quantity" && isWorkedHoursKey(key)) {
+    if (isQuantityCategory(category)) {
+      // `hours_worked` says so by construction (review PR 11.2); a pre-0016
+      // register has the same hours under `other_quantity`, where the key is
+      // all there is to go on.
+      if (category === "hours_worked" || (category === "other_quantity" && isWorkedHoursKey(key))) {
         regularHours = (regularHours ?? 0) + value;
       }
       continue;

@@ -1,5 +1,5 @@
 import type { Category, ExpectedSlot } from "../annual/types";
-import { EMPLOYER_COST_CATEGORIES, QUANTITY_CATEGORIES } from "../annual/types";
+import { EMPLOYER_COST_CATEGORIES, isQuantityCategory } from "../annual/types";
 import { roundToMinorUnits, smallestUnit } from "../money";
 import { cleanPaidSlots, coveredSlots, paidSlots } from "./slots";
 import { sumSlots } from "./totals";
@@ -330,7 +330,7 @@ export function buildEmployeeKpis(opts: BuildEmployeeKpisOptions): EmployeeKpis 
   const quantities: AbsenceKpi["quantities"] = [];
   for (const slot of paid) {
     for (const [key, entry] of Object.entries(slot.byKey)) {
-      if (!QUANTITY_CATEGORIES.includes(entry.category as "absence_days" | "other_quantity")) {
+      if (!isQuantityCategory(entry.category)) {
         continue;
       }
       const existing = quantities.find((q) => q.key === key);

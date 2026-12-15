@@ -140,6 +140,7 @@ export const KPI_SUPPRESSION_LABELS: Record<KpiSuppression, string> = {
  */
 export const CHANGE_LOG_VALUE_SHAPE: Record<ChangeLogKind, "money" | "ratio" | "text"> = {
   base_rate: "money",
+  leave: "money",
   allowance: "money",
   component_added: "money",
   component_removed: "money",

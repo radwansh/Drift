@@ -560,6 +560,8 @@ describe("money on screen (CLAUDE.md's formatter rule)", () => {
       "base_rate",
       "component_added",
       "component_removed",
+      // Review PR 11.1: a movement between base components, which is money.
+      "leave",
     ]);
     expect(CHANGE_LOG_VALUE_SHAPE.fte).toBe("ratio");
   });

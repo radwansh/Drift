@@ -113,6 +113,13 @@
       "when": 1796509937444,
       "tag": "0015_payday_super_results_and_pay_date",
       "breakpoints": true
+    },
+    {
+      "idx": 16,
+      "version": "7",
+      "when": 1796596337444,
+      "tag": "0016_quantity_categories",
+      "breakpoints": true
     }
   ]
 }

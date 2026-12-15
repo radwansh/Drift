@@ -67,6 +67,21 @@ export function formatDays(value: number | null | undefined): string {
 }
 
 /**
+ * Hours, which are **not money** (review PR 11.2).
+ *
+ * The same shape as `formatDays`: one decimal, a thousands separator, and the
+ * unit named so a reader cannot take 4,214.9 for an amount. Overtime hours are
+ * summed from per-row figures and print as "4214.900000000001" raw, which is
+ * the same fault `formatDays` exists to fix for absence days.
+ */
+export function formatHours(value: number | null | undefined): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) return "—";
+  const rounded = Math.round(value * 10) / 10;
+  const text = new Intl.NumberFormat("en-US", { maximumFractionDigits: 1 }).format(rounded);
+  return `${text} ${rounded === 1 ? "hour" : "hours"}`;
+}
+
+/**
  * An **average** headcount, which is a count that is not whole: the mean of
  * each period's employed figure, so a year of 44 to 50 people averages 47.67.
  *

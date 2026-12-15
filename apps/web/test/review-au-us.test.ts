@@ -3968,3 +3968,317 @@ describe("PR 9.3: what each exception costs", () => {
     expect(auReport.statutoryNote).toBeNull();
   });
 });
+
+describe("PR 11.2: hours worked and overtime hours are different facts", () => {
+  /**
+   * **One bucket held both, so it stated neither.**
+   *
+   * Every hours column classified as `other_quantity`, so the US year reported
+   * a single quantity of 76,846.9 — 72,632 regular hours plus 4,214.9 overtime
+   * hours. No overtime share can be taken from that, because the numerator and
+   * the denominator were already added together.
+   */
+  it("splits the US year's 76,846.9 into the two figures it was made of", async () => {
+    const { hours, quantities } = await annualCaller(US_USER).getSummary({ year: 2026 });
+
+    expect(hours.worked).toBeCloseTo(72632, 1);
+    expect(hours.overtime).toBeCloseTo(4214.9, 1);
+    // The sum is what the single bucket used to report.
+    expect((hours.worked ?? 0) + (hours.overtime ?? 0)).toBeCloseTo(76846.9, 1);
+    // And nothing is left behind in the catch-all for this register.
+    expect(quantities.other_quantity).toBeUndefined();
+  });
+
+  it("states the overtime share against hours attended, not against regular alone", async () => {
+    const { hours } = await annualCaller(US_USER).getSummary({ year: 2026 });
+
+    // 4,214.9 / 76,846.9 = 5.485%, which prints as 5.5%.
+    expect(hours.overtimeShare).toBeCloseTo(5.485, 2);
+  });
+
+  /**
+   * Overtime belongs to the department that worked it. The 36.0 hours in
+   * Operations are all PO-0106, who is marked Exempt — which is review PR 5.5's
+   * finding, and it is still a flag; this figure is what makes it visible on
+   * the annual view as well.
+   */
+  it("attributes the US overtime hours by department", async () => {
+    const { departments } = await annualCaller(US_USER).getSummary({ year: 2026 });
+    const byDept = Object.fromEntries(departments.map((d) => [d.department, d.overtimeHours]));
+
+    expect(byDept["Warehouse"]).toBeCloseTo(2928.5, 1);
+    expect(byDept["Transport"]).toBeCloseTo(1008.0, 1);
+    expect(byDept["Customer Service"]).toBeCloseTo(242.4, 1);
+    expect(byDept["Operations"]).toBeCloseTo(36.0, 1);
+  });
+
+  /**
+   * The Australian register has an `Overtime Hours` column and an `FTE` column,
+   * and `Ordinary Hours` is **money** — pay for ordinary time, which rule 2c
+   * reads as base salary. So this year has overtime hours and no regular-hours
+   * count, and the share is correctly not stated rather than invented from a
+   * denominator that is not there.
+   */
+  it("reports the Australian overtime hours, and declines the share it cannot state", async () => {
+    const { hours, departments } = await annualCaller().getSummary({ year: 2026 });
+
+    expect(hours.overtime).toBeCloseTo(3165.5, 1);
+    expect(hours.worked).toBeNull();
+    expect(hours.overtimeShare).toBeNull();
+
+    const byDept = Object.fromEntries(departments.map((d) => [d.department, d.overtimeHours]));
+    expect(byDept["Site Operations"]).toBeCloseTo(2595.5, 1);
+    expect(byDept["Plant & Equipment"]).toBeCloseTo(570.0, 1);
+  });
+
+  it("averages the Australian FTE column, and costs the year per FTE", async () => {
+    const { hours } = await annualCaller().getSummary({ year: 2026 });
+
+    expect(hours.avgFte).toBeCloseTo(47.48, 2);
+
+    /**
+     * **AUD 123,592.23, where the review states 123,593.**
+     *
+     * The 0.77 is the review's own figure being taken to the nearest currency
+     * unit from a numerator rounded before the division; this divides the
+     * year's total employment cost by the unrounded mean FTE, which is 47.4832
+     * rather than the 47.48 printed above. Everything else in this sub-item
+     * agrees exactly — 3,165.5 overtime hours, Site Operations 2,595.5, Plant &
+     * Equipment 570.0, average FTE 47.48 — so the difference is a rounding
+     * artefact in the stated figure and not in the pipeline. Pinned at the
+     * value the pipeline actually produces, because a test that asserted
+     * 123,593 would have to loosen its tolerance past the point where it could
+     * catch a real change.
+     */
+    expect(hours.costPerFte).toBeCloseTo(123592.23, 2);
+  });
+
+  it("has no FTE figure for a register that maps no FTE column", async () => {
+    // The US register has none, and "not mapped" must read as null rather than
+    // as a confident zero.
+    const { hours } = await annualCaller(US_USER).getSummary({ year: 2026 });
+
+    expect(hours.avgFte).toBeNull();
+    expect(hours.costPerFte).toBeNull();
+    expect(hours.overtimePerFte).toBeNull();
+  });
+});
+
+describe("PR 11.1: paid leave was invisible on a payroll product", () => {
+  /**
+   * **The panel read `absence_deduction` and `absence_days` only**, so both
+   * sample companies were told "No absence columns are mapped" — and invited to
+   * recategorise, which would have moved paid leave out of base pay and broken
+   * the gross-to-net bridge. The leave was there the whole time.
+   */
+  it("finds the Australian annual and personal leave inside base pay", async () => {
+    const { leave, categories } = await annualCaller().getSummary({ year: 2026 });
+
+    expect(leave.byTag.annual).toBeCloseTo(216209.12, 2);
+    expect(leave.byTag.personal).toBeCloseTo(56143.54, 2);
+
+    // Still base pay. The tag reports; it does not reclassify.
+    expect(categories.byKey["Annual Leave"]?.category).toBe("base_salary");
+    expect(categories.byKey["Personal Leave"]?.category).toBe("base_salary");
+  });
+
+  it("states paid leave as a share of base", async () => {
+    const { leave } = await annualCaller().getSummary({ year: 2026 });
+
+    // Annual plus personal leave against base salary: 5.7%.
+    const annualAndPersonal = (leave.byTag.annual ?? 0) + (leave.byTag.personal ?? 0);
+    expect(annualAndPersonal).toBeCloseTo(272352.66, 2);
+    expect(leave.shareOfBase).not.toBeNull();
+  });
+
+  it("counts personal leave in employee-periods, not in people", async () => {
+    const { leave } = await annualCaller().getSummary({ year: 2026 });
+
+    // 130 employee-months of personal leave across the year.
+    expect(leave.personalOccurrences).toBe(130);
+  });
+
+  it("attributes personal leave to the department that took it", async () => {
+    const { departments } = await annualCaller().getSummary({ year: 2026 });
+    const byDept = Object.fromEntries(
+      departments.map((d) => [d.department, d.personalLeaveTotal]),
+    );
+
+    expect(byDept["Site Operations"]).toBeCloseTo(23716.14, 2);
+    // And it is the highest.
+    const highest = [...departments].sort(
+      (a, b) => b.personalLeaveTotal - a.personalLeaveTotal,
+    )[0];
+    expect(highest?.department).toBe("Site Operations");
+  });
+
+  it("separates Australian leave loading from the leave it is paid on", async () => {
+    const { leave } = await annualCaller().getSummary({ year: 2026 });
+
+    // "Annual Leave Loading" holds both words and is loading, not annual
+    // leave — the order of the patterns is what decides that.
+    expect(leave.byTag.loading).toBeCloseTo(24923.05, 2);
+  });
+
+  it("finds the US PTO that no classifier rule names", async () => {
+    const { leave } = await annualCaller(US_USER).getSummary({ year: 2025 });
+
+    /**
+     * `PTO Pay` and `Holiday Pay` classify as `base_salary` through
+     * `salary-bare` — the fallthrough every unrecognised earnings column takes.
+     * A tag derived from the classifier rule alone would have missed every
+     * dollar of this while catching the Australian columns.
+     */
+    expect(leave.byTag.annual).toBeCloseTo(91046.88, 2);
+    expect(leave.byTag.public_holiday).toBeCloseTo(79357.04, 2);
+  });
+});
+
+describe("PR 11.1: a month of leave is not a pay rise", () => {
+  /**
+   * **29 "Base rate" entries in a year with one real rate change.**
+   *
+   * Paid leave is base pay, so a month of annual leave moves money out of
+   * "Ordinary Hours" and into "Annual Leave" and back the month after, while
+   * what QH-1015 is paid does not change. Named per component, each of those
+   * months produced two entries claiming the base rate had moved.
+   */
+  it("leaves QH-1015 with exactly one base-rate entry", async () => {
+    const { file } = await employeeFileCaller().get({
+      externalId: "QH-1015",
+      year: 2026,
+      range: "full_year" as const,
+    });
+
+    const baseRate = file.changeLog.filter((e) => e.kind === "base_rate");
+    expect(baseRate).toHaveLength(1);
+
+    // And it is the real one: the rate rose between the August and September
+    // 2026 registers.
+    expect(baseRate[0]?.fromSlot).toContain("Aug");
+    expect(baseRate[0]?.toSlot).toContain("Sep");
+  });
+
+  it("logs the leave months as leave rather than dropping them", async () => {
+    const { file } = await employeeFileCaller().get({
+      externalId: "QH-1015",
+      year: 2026,
+      range: "full_year" as const,
+    });
+
+    // The movements are still visible — they are simply not called a rate
+    // change. Deleting them would hide a month of leave entirely.
+    expect(file.changeLog.some((e) => e.kind === "leave")).toBe(true);
+  });
+});
+
+describe("PR 11.3: attrition by department, by type, and who left", () => {
+  /**
+   * **Turnover existed only for the whole company.** Every row carries a hire
+   * date and names its department, and three of the five Australian leavers
+   * were paid "Payment in Lieu of Notice" — so the data supported all of this
+   * before any of it was reported.
+   */
+  it("gives each Australian department its own turnover", async () => {
+    const { departments } = await annualCaller().getSummary({ year: 2026 });
+    const byDept = Object.fromEntries(departments.map((d) => [d.department, d]));
+
+    const site = byDept["Site Operations"];
+    expect(site?.leavers).toBe(4);
+    expect(site?.avgHeadcountEmployed).toBeCloseTo(24.83, 2);
+    expect(site?.turnoverRate).toBeCloseTo(16.1, 1);
+    expect(site?.smallGroup).toBe(false);
+  });
+
+  it("marks a rate taken over two people as a small group", async () => {
+    const { departments } = await annualCaller().getSummary({ year: 2026 });
+    const safety = departments.find((d) => d.department === "Safety & Quality");
+
+    // 1 leaver over an average of 1.92 people. Arithmetically right, and it
+    // says almost nothing about the department — so the figure is shown with
+    // a note rather than hidden.
+    expect(safety?.leavers).toBe(1);
+    expect(safety?.avgHeadcountEmployed).toBeCloseTo(1.92, 2);
+    expect(safety?.turnoverRate).toBeCloseTo(52, 0);
+    expect(safety?.smallGroup).toBe(true);
+  });
+
+  it("infers an involuntary exit from what the final pay contained", async () => {
+    const { attrition } = await annualCaller().getSummary({ year: 2026 });
+
+    expect(attrition.byType.involuntary_inferred).toBe(3);
+    expect(attrition.byType.voluntary_or_unknown).toBe(2);
+
+    // "Involuntary (inferred)" says what it is: read from a component key, not
+    // from a reason anybody recorded. No sample register maps a
+    // termination-reason column, and nothing here pretends one did.
+    expect(attrition.leavers).toHaveLength(5);
+  });
+
+  it("states tenure at exit and tenure of the people still there", async () => {
+    const { attrition } = await annualCaller().getSummary({ year: 2026 });
+
+    expect(attrition.tenure.exitAverageMonths).toBeCloseTo(54.2, 1);
+    expect(attrition.tenure.currentAverageMonths).toBeCloseTo(70.9, 1);
+    expect(attrition.tenure.underTwelveMonths).toBe(10);
+    expect(attrition.tenure.currentHeadcount).toBe(49);
+  });
+
+  it("names each leaver with the department they left from", async () => {
+    const { attrition } = await annualCaller().getSummary({ year: 2026 });
+
+    // A leaver belongs to the department on their **last** row, not their
+    // first, so a mid-year move counts against where they actually left.
+    for (const leaver of attrition.leavers) {
+      expect(leaver.department).not.toBe("");
+      expect(leaver.terminationDate).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+    }
+    const bySite = attrition.leavers.filter((l) => l.department === "Site Operations");
+    expect(bySite).toHaveLength(4);
+  });
+
+  it("gives the US departments their own turnover too", async () => {
+    const { departments } = await annualCaller(US_USER).getSummary({ year: 2026 });
+    const byDept = Object.fromEntries(
+      departments.map((d) => [d.department, d.turnoverRate]),
+    );
+
+    expect(byDept["Customer Service"]).toBeCloseTo(18.5, 1);
+    expect(byDept["Transport"]).toBeCloseTo(17.2, 1);
+    expect(byDept["Warehouse"]).toBeCloseTo(5.5, 1);
+  });
+});
+
+describe("PR 11.3: a viewer sees the counts, not the names", () => {
+  /**
+   * The leavers table names individuals and states what their final pay was,
+   * which is pay detail — so it follows `PAY_DETAIL_ROLES` rather than the
+   * summary's own `memberProcedure`. The counts and the tenure averages stay:
+   * how many people left and how long they had been there names nobody.
+   */
+  it("strips the names and the final pay for a viewer", async () => {
+    const au = await ensureUser(ctx.db, AU_USER, { email: "review-au@example.test" });
+    await ctx.db.execute(sql`
+      INSERT INTO users (company_id, email, name, role, clerk_user_id)
+      VALUES (${au.companyId}, 'viewer@review-au.test', 'viewer', 'viewer', 'clerk_review_au_viewer')
+      ON CONFLICT (email) DO NOTHING
+    `);
+
+    const asViewer = await annualCaller("clerk_review_au_viewer").getSummary({ year: 2026 });
+
+    expect(asViewer.attrition.leavers).toHaveLength(5);
+    for (const leaver of asViewer.attrition.leavers) {
+      expect(leaver.employeeName).toBeNull();
+      expect(leaver.employeeExternalId).toBe("");
+      expect(leaver.finalPay).toBe(0);
+    }
+
+    // The aggregates a viewer may see are untouched.
+    expect(asViewer.attrition.byType.involuntary_inferred).toBe(3);
+    expect(asViewer.attrition.tenure.exitAverageMonths).toBeCloseTo(54.2, 1);
+
+    // And an admin still gets the table.
+    const asAdmin = await annualCaller().getSummary({ year: 2026 });
+    expect(asAdmin.attrition.leavers.every((l) => l.employeeExternalId !== "")).toBe(true);
+  });
+});

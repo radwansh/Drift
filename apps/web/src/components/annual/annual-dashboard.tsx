@@ -24,7 +24,9 @@ import { AnnualSuper } from "@/components/annual/annual-super";
 import { AnnualExceptions } from "@/components/annual/annual-exceptions";
 import { AnnualHeadcountChart } from "@/components/annual/annual-headcount-chart";
 import { AnnualCategories } from "@/components/annual/annual-categories";
-import { AnnualAbsences } from "@/components/annual/annual-absences";
+import { AnnualLeave } from "@/components/annual/annual-leave";
+import { AnnualAttrition } from "@/components/annual/annual-attrition";
+import { AnnualHours } from "@/components/annual/annual-hours";
 import { AnnualDepartments } from "@/components/annual/annual-departments";
 import { AnnualYoY } from "@/components/annual/annual-yoy";
 import { AnnualYoYDrivers } from "@/components/annual/annual-yoy-drivers";
@@ -328,10 +330,18 @@ export function AnnualDashboard({
 
           <AnnualHeadcountChart summary={summary} />
 
+          {/* Review PR 11.3: under the headcount chart, because it answers the
+              question that chart raises — who left, and from where. */}
+          <AnnualAttrition summary={summary} />
+
           <div className="grid grid-cols-1 items-start gap-6 xl:grid-cols-2">
             <AnnualCategories summary={summary} onCategorise={openCategoriser} />
             <div className="grid grid-cols-1 items-start gap-6">
-              <AnnualAbsences summary={summary} onCategorise={openCategoriser} />
+              <AnnualLeave summary={summary} onCategorise={openCategoriser} />
+              {/* Review PR 11.2. Beside the absence panel, because the two
+                  answer the same kind of question — what the register counted
+                  rather than what it paid. */}
+              <AnnualHours summary={summary} onCategorise={openCategoriser} />
               <AnnualMix summary={summary} />
             </div>
           </div>

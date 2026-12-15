@@ -105,6 +105,48 @@ export function buildChangeLog(opts: BuildChangeLogOptions): ChangeLogEntry[] {
     const previousKeys = keyTotals(previous);
     const currentKeys = keyTotals(current);
 
+    /**
+     * **A base-rate entry is a movement in TOTAL base** (review PR 11.1).
+     *
+     * Paid leave is base pay, so a month of annual leave moves money from
+     * "Ordinary Hours" into "Annual Leave" and back again the month after,
+     * while what the employee is paid does not change at all. Named per
+     * component, that was two "Base rate" entries every month — 29 across
+     * QH-1015's year, against one real rate change in September 2026.
+     *
+     * So the rate is judged on the total, and a movement *within* base that
+     * leaves the total unchanged is logged as leave instead: it is still worth
+     * seeing, it is simply not a pay rise.
+     */
+    const baseTotalOf = (rows: Map<string, { category: string; total: number }>) =>
+      [...rows.values()]
+        .filter((e) => e.category === "base_salary")
+        .reduce((acc, e) => acc + e.total, 0);
+    const baseBefore = baseTotalOf(previousKeys);
+    const baseAfter = baseTotalOf(currentKeys);
+    const baseDelta = roundToMinorUnits(baseAfter - baseBefore, decimals);
+    const baseMoved = Math.abs(baseDelta) > q;
+
+    /**
+     * **One entry, about the total.** The rate change QH-1015 actually had in
+     * September 2026 moved three base components at once — ordinary hours up
+     * 904.17, personal leave and public holiday pay back to zero — and naming
+     * each of them produced three "Base rate" entries for one rise. What
+     * changed is what the employee is paid: 5,066.67 to 5,269.33. The
+     * per-component detail is in the component matrix, which is where the log
+     * has always sent everything that is a movement rather than a change.
+     */
+    if (baseMoved) {
+      entries.push({
+        ...at("base_rate"),
+        key: null,
+        previous: baseBefore,
+        current: baseAfter,
+        absolute: baseDelta,
+        percentage: pct(baseAfter, baseBefore, decimals),
+      });
+    }
+
     for (const [key, entry] of currentKeys) {
       const before = previousKeys.get(key);
 
@@ -126,13 +168,19 @@ export function buildChangeLog(opts: BuildChangeLogOptions): ChangeLogEntry[] {
       const delta = roundToMinorUnits(entry.total - before.total, decimals);
       if (Math.abs(delta) <= q) continue;
 
-      // A rate change is named **per component**, never inferred from gross.
+      /**
+       * A base component is logged only when total base did **not** move: the
+       * money has been shifted between base components — a month of paid leave
+       * — which is worth seeing and is not a pay rise. Where the total did
+       * move, the single entry above already says so.
+       */
       const kind: ChangeLogKind =
         entry.category === "base_salary"
-          ? "base_rate"
+          ? "leave"
           : entry.category === "allowance"
             ? "allowance"
             : "component_added";
+      if (kind === "leave" && baseMoved) continue;
 
       // A movement on something that is neither base nor an allowance is still
       // a movement, not an addition, so it is only logged under the two rate

@@ -43,9 +43,11 @@ import {
   type MemberContext,
 } from "../trpc";
 import { mergeCompanySettings } from "../company-settings";
+import { canReadPayDetail } from "@/lib/roles";
 import {
   parseRows,
   Numeric,
+  NumericOrNull,
   IntLike,
   toIsoDate,
   toIsoDateOrNull,
@@ -117,6 +119,8 @@ const HeadcountRowSchema = z.object({
   headcount: IntLike,
   gross: Numeric,
   net: Numeric,
+  /** Review PR 11.2. Null when no FTE column is mapped — never 0. */
+  fteTotal: NumericOrNull,
 });
 
 const ComponentRowSchema = z.object({
@@ -142,6 +146,9 @@ const EmployeeRowSchema = z.object({
   hireDate: z.union([z.string(), z.date()]).nullable().transform(toIsoDateOrNull),
   terminationDate: z.union([z.string(), z.date()]).nullable().transform(toIsoDateOrNull),
   gross: Numeric,
+  /** Review PR 11.3: the department on this row, and the leaver's final pay. */
+  department: z.string(),
+  finalPayKeys: z.array(z.string()).nullable(),
 });
 
 /**
@@ -200,6 +207,8 @@ const DepartmentHeadcountRowSchema = z.object({
   department: z.string(),
   periodEnd: z.union([z.string(), z.date()]).transform(toIsoDate),
   headcount: IntLike,
+  /** Review PR 11.2, on the same rule as the company figure. */
+  fteTotal: NumericOrNull,
   // Department gross/net straight from SQL (step 15): the engine needs real gross
   // to cost a department, rather than reconstructing it from components.
   gross: Numeric,
@@ -263,7 +272,12 @@ function validPeriodsCte(
              -- (PR 6.1). Named explicitly rather than reinstating SELECT *,
              -- which dragged the whole components JSON through both CTEs on
              -- every query that did not need it (finding B6).
-             hire_date, termination_date
+             hire_date, termination_date,
+             -- Review PR 11.2: the FTE the register stated for this row, for
+             -- average FTE and cost per FTE. Named here for the same reason as
+             -- the dates above — this CTE lists its columns rather than
+             -- dragging the components JSON through on every query.
+             fte
       FROM employee_snapshots
       WHERE payroll_period_id IN (SELECT id FROM valid_periods)
       ORDER BY payroll_period_id, employee_external_id, created_at DESC
@@ -310,7 +324,11 @@ function yearQueries(
       SELECT p.id,
              COUNT(r.id)::int AS headcount,
              COALESCE(SUM(r.gross_salary), 0)::numeric AS gross,
-             COALESCE(SUM(r.net_salary), 0)::numeric AS net
+             COALESCE(SUM(r.net_salary), 0)::numeric AS net,
+             -- Review PR 11.2: deliberately not COALESCEd. FTE is a snapshot
+             -- field, not a component, so SUM is NULL exactly when no FTE
+             -- column was mapped, and 0 would claim every head is 0.0 FTE.
+             SUM(r.fte)::numeric AS "fteTotal"
       FROM valid_periods p
       LEFT JOIN snaps r ON r.payroll_period_id = p.id
       GROUP BY p.id
@@ -366,7 +384,31 @@ function yearQueries(
              r.employee_name        AS "employeeName",
              r.hire_date            AS "hireDate",
              r.termination_date     AS "terminationDate",
-             COALESCE(r.gross_salary, 0)::numeric AS gross
+             COALESCE(r.gross_salary, 0)::numeric AS gross,
+             -- Review PR 11.3. A leaver belongs to the department on their
+             -- last row, so the department rides on the roster rather than
+             -- being looked up again.
+             COALESCE(r.department, 'Unassigned') AS department,
+             -- For a row carrying a termination date only: the components the
+             -- final pay actually held, which is what tells an involuntary
+             -- exit from a voluntary one. Every row's keys would be the whole
+             -- components JSON through a query that does not need it.
+             --
+             -- **Non-zero values only**, which is the whole of it: an upload
+             -- writes every mapped column, zeros included, so a bare key list
+             -- said every leaver had been paid in lieu of notice and made all
+             -- five Australian exits read as involuntary. The regex guard
+             -- before the cast is the one periodComponentTotals uses, because
+             -- a components map may legitimately hold a non-numeric value.
+             CASE
+               WHEN r.termination_date IS NOT NULL
+               THEN ARRAY(
+                 SELECT e.key
+                 FROM jsonb_each(r.components) AS e
+                 WHERE (e.value #>> '{}') ~ '^-?[0-9]+(\.[0-9]+)?$'
+                   AND (e.value #>> '{}')::numeric <> 0
+               )
+             END AS "finalPayKeys"
       FROM valid_periods p
       LEFT JOIN snaps r ON r.payroll_period_id = p.id
       WHERE r.id IS NOT NULL
@@ -417,7 +459,8 @@ function departmentQueries(
              p.period_end AS "periodEnd",
              COUNT(DISTINCT r.employee_external_id)::int AS headcount,
              COALESCE(SUM(r.gross_salary), 0)::numeric AS gross,
-             COALESCE(SUM(r.net_salary), 0)::numeric   AS net
+             COALESCE(SUM(r.net_salary), 0)::numeric   AS net,
+             SUM(r.fte)::numeric                       AS "fteTotal"
       FROM valid_periods p
       JOIN snaps r ON r.payroll_period_id = p.id
       GROUP BY 1, 2
@@ -454,6 +497,8 @@ function assemblePeriods(
       hireDate: r.hireDate,
       terminationDate: r.terminationDate,
       gross: r.gross,
+      department: r.department,
+      finalPayKeys: r.finalPayKeys,
     });
     employmentRowsByPeriod.set(r.id, rows);
   }
@@ -471,6 +516,9 @@ function assemblePeriods(
       headcount: hc ? hc.headcount : 0,
       gross: hc ? hc.gross : 0,
       net: hc ? hc.net : 0,
+      // Review PR 11.2. `null` all the way through means "no FTE column was
+      // mapped"; a period with no row at all is the same answer.
+      fteTotal: hc ? hc.fteTotal : null,
       components: componentsByPeriod.get(p.id) ?? [],
       employeeIds: employeeIdsByPeriod.get(p.id) ?? [],
       employmentRows: employmentRowsByPeriod.get(p.id) ?? [],
@@ -485,12 +533,17 @@ function assembleDepartments(
   const periodEnds = [...new Set(headcounts.map((h) => h.periodEnd))].sort();
 
   const headcountsByDepartment = new Map<string, Map<string, number>>();
+  /** Only departments with a mapped FTE column appear, so absent stays absent. */
+  const fteByDepartment = new Map<string, number>();
   const grossByDepartment = new Map<string, number>();
   const netByDepartment = new Map<string, number>();
   for (const h of headcounts) {
     const dept = headcountsByDepartment.get(h.department) ?? new Map<string, number>();
     dept.set(h.periodEnd, h.headcount);
     headcountsByDepartment.set(h.department, dept);
+    if (h.fteTotal !== null) {
+      fteByDepartment.set(h.department, (fteByDepartment.get(h.department) ?? 0) + h.fteTotal);
+    }
     grossByDepartment.set(h.department, (grossByDepartment.get(h.department) ?? 0) + h.gross);
     netByDepartment.set(h.department, (netByDepartment.get(h.department) ?? 0) + h.net);
   }
@@ -512,6 +565,7 @@ function assembleDepartments(
         headcounts: periodEnds.map((end) => deptHeadcounts.get(end) ?? 0),
         gross: grossByDepartment.get(department) ?? 0,
         net: netByDepartment.get(department) ?? 0,
+        fteTotal: fteByDepartment.get(department) ?? null,
       };
     },
   );
@@ -771,7 +825,8 @@ async function buildSummaryContext(
       SELECT p.id,
              COUNT(r.id)::int AS headcount,
              COALESCE(SUM(r.gross_salary), 0)::numeric AS gross,
-             COALESCE(SUM(r.net_salary), 0)::numeric AS net
+             COALESCE(SUM(r.net_salary), 0)::numeric AS net,
+             SUM(r.fte)::numeric AS "fteTotal"
       FROM valid_periods p
       LEFT JOIN snaps r ON r.payroll_period_id = p.id
       GROUP BY p.id
@@ -1081,7 +1136,36 @@ export const annualRouter = router({
     )
     .query(async ({ ctx, input }) => {
       const { summary } = await loadSummaryContext(ctx, input);
-      return summary;
+      /**
+       * **The leavers table names individuals, so a viewer gets the counts.**
+       *
+       * Review PR 11.3 asks for the table for admins and managers, and counts
+       * for everyone else. The redaction is here rather than inside
+       * `buildSummaryContext` on purpose: that is memoised for 30 seconds per
+       * inputs, so redacting inside it would serve whichever shape the first
+       * caller in the window happened to need — an admin's names to a viewer,
+       * or a viewer's blanks to an admin.
+       *
+       * `byType` and `tenure` are aggregates and stay: how many people left
+       * and how long they had been there names nobody. A department with one
+       * leaver does identify that person to a reader who knows the team, which
+       * is what review PR 13's small-group suppression is for and is not
+       * settled here.
+       */
+      if (canReadPayDetail(ctx.currentUser.role)) return summary;
+      return {
+        ...summary,
+        attrition: {
+          ...summary.attrition,
+          leavers: summary.attrition.leavers.map((l) => ({
+            ...l,
+            employeeExternalId: "",
+            employeeName: null,
+            finalPay: 0,
+            tenureMonths: null,
+          })),
+        },
+      };
     }),
 
   /**

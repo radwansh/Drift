@@ -1,8 +1,9 @@
-import type { Category, CategoryTotals, ComponentAggregate } from "./types";
+import type { Category, CategoryTotals, ComponentAggregate, QuantityCategory } from "./types";
 import {
   EMPLOYEE_DEDUCTION_CATEGORIES,
   EMPLOYER_COST_CATEGORIES,
   MONEY_CATEGORIES,
+  isQuantityCategory,
 } from "./types";
 
 /**
@@ -24,7 +25,7 @@ export function buildCategoryTotals(
   ambiguityOf?: (key: string) => { question: string } | undefined,
 ): CategoryTotals {
   const byCategory: Partial<Record<Category, number>> = {};
-  const quantities: Partial<Record<"absence_days" | "other_quantity", number>> = {};
+  const quantities: Partial<Record<QuantityCategory, number>> = {};
   const byKey: Record<string, { category: Category; total: number }> = {};
   const mixedSignKeys: string[] = [];
   const uncategorisedKeys: string[] = [];
@@ -35,7 +36,7 @@ export function buildCategoryTotals(
     byKey[c.key] = { category, total: c.total };
     if (category === "ignore") continue;
 
-    if (category === "absence_days" || category === "other_quantity") {
+    if (isQuantityCategory(category)) {
       quantities[category] = (quantities[category] ?? 0) + c.total;
       continue;
     }

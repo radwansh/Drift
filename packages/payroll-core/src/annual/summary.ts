@@ -7,6 +7,7 @@ import type {
   Money,
   PeriodKind,
   PeriodType,
+  QuantityCategory,
 } from "./types";
 import {
   BENEFITS_AND_RETIREMENT_EMPLOYER_CATEGORIES,
@@ -14,8 +15,9 @@ import {
   EMPLOYER_COST_CATEGORIES,
   QUANTITY_CATEGORIES,
   STATUTORY_EMPLOYER_CATEGORIES,
+  isQuantityCategory,
 } from "./types";
-import { classifyComponent, ambiguityFor } from "./classify";
+import { classifyComponent, classifyComponentWithReason, ambiguityFor } from "./classify";
 import { buildCategoryTotals, sumCategories } from "./categoryTotals";
 import {
   buildForecast,
@@ -26,6 +28,15 @@ import {
   type OneOffsExcluded,
 } from "./forecast";
 import { computeHeadcountFlows, type HeadcountFlows } from "./headcount";
+import { leaveTagOf, leaveTotalsOf, type LeaveTag } from "./leave";
+import {
+  collectLeavers,
+  computeWorkforceTenure,
+  SMALL_GROUP_HEADCOUNT,
+  type LeaverRecord,
+  type LeaverType,
+  type WorkforceTenure,
+} from "./attrition";
 import { computeYoY, type YoYResult } from "./yoy";
 import {
   computeBudgetView,
@@ -46,6 +57,55 @@ import { average, pct, roundMoney } from "./math";
 import { computeMonthlyView, type MonthlyPeriodInput, type MonthlyView } from "./monthly";
 import { minorUnits, smallestUnit } from "../money";
 
+/**
+ * **Paid leave, which the product could not see** (review PR 11.1).
+ *
+ * Every figure is inside `base_salary` and stays there: this view reports it,
+ * it does not reclassify it. See `leave.ts` for why the tag is read from the
+ * component key rather than from the classifier rule alone.
+ */
+export interface LeaveView {
+  /** Every tagged component, across the year. */
+  total: Money;
+  byTag: Partial<Record<LeaveTag, Money>>;
+  /** Paid leave over base salary. The AU year is 5.7%. */
+  shareOfBase: number | null;
+  /** Personal and sick leave, the part HR is asked about. */
+  personal: Money;
+  /**
+   * Employee-periods with a positive personal-leave amount — 130 on the AU
+   * year. `null` where no aggregate carries row counts, which is not 0.
+   */
+  personalOccurrences: number | null;
+  /**
+   * Leave days, where a days or hours column is mapped. `null` means the
+   * figures are **amount only**, and the panel says so rather than printing 0.
+   */
+  days: number | null;
+  /** The components behind the figures, largest first. */
+  components: {
+    key: string;
+    tag: LeaveTag;
+    category: Category;
+    total: Money;
+    occurrences: number | null;
+  }[];
+}
+
+/**
+ * **Who left, why, and from where** (review PR 11.3).
+ *
+ * `leavers` names individuals, so the router strips the names and the final
+ * pay for a role without pay-detail access — a viewer sees the counts and the
+ * types, which is what the review asks for.
+ */
+export interface AttritionView {
+  leavers: LeaverRecord[];
+  /** How many of each type. The AU year is 3 involuntary, 2 voluntary or unknown. */
+  byType: Partial<Record<LeaverType, number>>;
+  tenure: WorkforceTenure;
+}
+
 export interface DepartmentTotalsInput {
   department: string;
   components: readonly {
@@ -55,6 +115,11 @@ export interface DepartmentTotalsInput {
     posRows?: number;
   }[];
   headcounts: readonly number[];
+  /**
+   * The department's FTE across the range, summed from `employee_snapshots.fte`
+   * (review PR 11.2). `null` or absent means no FTE column is mapped.
+   */
+  fteTotal?: number | null;
   /**
    * Department gross and net straight from SQL (step 15). Without these the
    * department cost has to be reconstructed from components, which is what led
@@ -87,6 +152,46 @@ export interface DepartmentView {
   costPerHeadFullYear: Money;
   /** Cost to date over average heads. Shown as the secondary figure. */
   costPerHeadYtd: Money;
+  /**
+   * **Joiners, leavers and turnover for this department** (review PR 11.3),
+   * from the company definitions applied to this department's rows — never a
+   * second derivation.
+   */
+  joiners: number;
+  leavers: number;
+  /**
+   * Leavers over this department's average **employed** headcount. That is the
+   * mean of the period-end employed figures, not `avgHeadcount` above, which
+   * is the register's row count: Site Operations is 4 over 24.83 = 16.1%.
+   */
+  turnoverRate: number | null;
+  avgHeadcountEmployed: number | null;
+  /**
+   * **True where the department is too small for a rate to mean much.**
+   *
+   * Safety & Quality is 1 leaver over an average of 1.92 people — 52%, which
+   * is arithmetically right and says almost nothing about the department. The
+   * UI shows the note rather than hiding the figure.
+   */
+  smallGroup: boolean;
+  /**
+   * **Paid leave inside this department's base pay** (review PR 11.1), and the
+   * personal/sick part of it, which is the one HR is asked about.
+   */
+  leaveTotal: Money;
+  personalLeaveTotal: Money;
+  /**
+   * **Overtime hours, by the department that worked them** (review PR 11.2).
+   *
+   * `null` when no overtime-hours column is mapped — not zero, which would say
+   * the department worked none. Where a department genuinely worked none and
+   * the column *is* mapped, the figure is 0.
+   */
+  overtimeHours: number | null;
+  /** Regular hours worked. `null` on the same rule. */
+  hoursWorked: number | null;
+  /** Average FTE: the department's FTE total over the periods it appears in. */
+  avgFte: number | null;
   absencesDays: number;
   absencesAmount: Money;
 }
@@ -111,6 +216,30 @@ export interface Coverage {
   missing: ExpectedSlot[];
   /** Past slots whose figures were estimated rather than uploaded (step 14). */
   estimatedLabels: string[];
+}
+
+/**
+ * The period's FTE total, or `null` when no FTE column is mapped.
+ *
+ * **Found by the classifier rule, not by a category**, because there is no FTE
+ * category: `quantity-fte` places the column in `other_quantity` alongside PTO
+ * hours and anything else a register counts, so the category alone cannot tell
+ * them apart. The category is still checked — an admin who recategorises the
+ * column to money has said it is not a count, and it drops out of the figure
+ * rather than being summed into it.
+ *
+ * Summing an FTE column across a period's rows gives that period's total FTE;
+ * averaging those totals over the uploaded periods gives the year's average,
+ * the same shape as average headcount.
+ */
+function fteTotalOf(totals: CategoryTotals): number | null {
+  let total: number | null = null;
+  for (const [key, entry] of Object.entries(totals.byKey)) {
+    if (!isQuantityCategory(entry.category)) continue;
+    if (classifyComponentWithReason(key).rule !== "quantity-fte") continue;
+    total = (total ?? 0) + entry.total;
+  }
+  return total;
 }
 
 export interface AnnualSummaryOptions {
@@ -216,6 +345,30 @@ export interface AnnualPeriodRow {
   leavers: number | null;
 }
 
+/** Review PR 11.2. Every member is `null` when its column is not mapped. */
+export interface HoursView {
+  /** Regular hours worked: `hours_worked` across the uploaded periods. */
+  worked: number | null;
+  overtime: number | null;
+  /** Overtime over regular plus overtime, as a percentage. */
+  overtimeShare: number | null;
+  /** Overtime hours per average head. */
+  overtimePerHead: number | null;
+  /** Overtime hours per average FTE, where an FTE column is mapped. */
+  overtimePerFte: number | null;
+  /**
+   * The mean of each uploaded period's FTE total.
+   *
+   * There is no FTE *category* — `quantity-fte` is a classifier **rule**, and
+   * the column sits in `other_quantity` beside anything else counted — so this
+   * is found by the rule, which is why an admin recategorising the column to
+   * money takes it out of the figure rather than corrupting it.
+   */
+  avgFte: number | null;
+  /** Full-year total employment cost over average FTE. */
+  costPerFte: Money | null;
+}
+
 export interface AnnualSummary {
   year: number;
   periodType: PeriodType;
@@ -270,7 +423,7 @@ export interface AnnualSummary {
     categories: Category[];
     byCategory: Partial<Record<Category, Money>>;
   } | null;
-  quantities: Partial<Record<"absence_days" | "other_quantity", number>>;
+  quantities: Partial<Record<QuantityCategory, number>>;
   bridge: { actual: BridgeLine; forecast: BridgeLine; fullYear: BridgeLine };
   forecastPerPeriod: {
     label: string;
@@ -299,6 +452,26 @@ export interface AnnualSummary {
   headcount: HeadcountFlows;
   avgHeadcountYtd: number;
   avgHeadcountFullYear: number;
+  /**
+   * **Hours and overtime** (review PR 11.2).
+   *
+   * Every figure is `null` when the column it needs is not mapped, and
+   * `null` means "not known" — never zero. A company with no hours column has
+   * not worked no overtime, and a panel that printed 0.0 would say it had.
+   *
+   * The share is a percentage of hours **attended**, so its denominator is
+   * regular plus overtime. Dividing by regular alone would read above 100% for
+   * a week of mostly overtime, and dividing by a bucket holding both was the
+   * bug this PR exists to fix.
+   */
+  hours: HoursView;
+  /**
+   * **The year's paid leave** (review PR 11.1) — inside base pay, reported
+   * rather than reclassified.
+   */
+  leave: LeaveView;
+  /** **Who left, why and from where** (review PR 11.3). */
+  attrition: AttritionView;
   statutory: {
     effectiveTaxRate: number | null;
     employeeSocialSecurityRate: number | null;
@@ -464,7 +637,7 @@ export function computeSummary(opts: AnnualSummaryOptions): AnnualSummary {
   const ytdGross = round(actual.reduce((a, p) => a + p.gross, 0));
   const ytdNet = round(actual.reduce((a, p) => a + p.net, 0));
 
-  const quantityTotals: Partial<Record<"absence_days" | "other_quantity", number>> = {};
+  const quantityTotals: Partial<Record<QuantityCategory, number>> = {};
   for (const row of periodRows) {
     for (const q of QUANTITY_CATEGORIES) {
       const v = row.quantities[q];
@@ -551,6 +724,58 @@ export function computeSummary(opts: AnnualSummaryOptions): AnnualSummary {
       return slot ? { label: slot.label, code: slot.code } : null;
     },
   });
+  /**
+   * ---- attrition by department (review PR 11.3) ----
+   *
+   * `computeHeadcountFlows` once per department, over that department's own
+   * rows. Nothing is re-derived: a department's turnover is the company
+   * definition applied to a subset, so the two cannot disagree about who left.
+   *
+   * `previousYearLastEmployeeIds` is deliberately not passed — it is a prior
+   * *company* roster, and only the no-hire-date fallback reads it. Handing a
+   * company roster to a department would make everybody on it look like a
+   * continuing member of every department at once.
+   */
+  const departmentNames = new Set<string>();
+  for (const p of actual) {
+    for (const r of p.employmentRows ?? []) {
+      departmentNames.add(r.department ?? "Unassigned");
+    }
+  }
+  const flowsByDepartment = new Map<string, HeadcountFlows>();
+  for (const dept of departmentNames) {
+    flowsByDepartment.set(
+      dept,
+      computeHeadcountFlows({
+        periods: actual.map((p) => ({
+          ...p,
+          employmentRows: (p.employmentRows ?? []).filter(
+            (r) => (r.department ?? "Unassigned") === dept,
+          ),
+        })),
+        slotIndexes: actualSlots.map((s) => s.index),
+        periodsPerYear: expected.length,
+        periodsElapsed,
+      }),
+    );
+  }
+
+  const leavers = collectLeavers(actual.map((p) => ({ rows: p.employmentRows ?? [] })));
+  const lastActualPeriod = actual[actual.length - 1];
+  const attrition: AttritionView = {
+    leavers,
+    byType: leavers.reduce<Partial<Record<LeaverType, number>>>((acc, l) => {
+      acc[l.type] = (acc[l.type] ?? 0) + 1;
+      return acc;
+    }, {}),
+    tenure: computeWorkforceTenure({
+      currentRows: lastActualPeriod?.employmentRows ?? [],
+      periodEnd: lastActualPeriod?.periodEnd ?? null,
+      leavers,
+      allRows: actual.flatMap((p) => p.employmentRows ?? []),
+    }),
+  };
+
   const avgHeadcountYtd = headcount.avgHeadcount;
   /**
    * What the forecast holds, and what an estimated or forecast row charts:
@@ -787,6 +1012,79 @@ export function computeSummary(opts: AnnualSummaryOptions): AnnualSummary {
 
   const uncategorisedKeys = Array.from(new Set(periodRows.flatMap((r) => r.uncategorisedKeys)));
 
+  /**
+   * Hoisted out of the returned object so paid leave can be taken from exactly
+   * the figures the categories panel shows (review PR 11.1). Summed across
+   * periods, not overwritten — see the note that used to sit here.
+   */
+  const ytdByKey = periodRows.reduce<Record<string, { category: Category; total: number }>>(
+    (acc, r) => {
+      for (const [k, v] of Object.entries(r.byKey)) {
+        const running = acc[k];
+        acc[k] = { category: v.category, total: (running?.total ?? 0) + v.total };
+      }
+      return acc;
+    },
+    {},
+  );
+
+  // ---- paid leave (review PR 11.1) ----
+  //
+  // Occurrences are **employee-periods**, taken from the per-component
+  // positive-row counts the aggregates already carry: a component paid to 12
+  // people in each of 11 months is 132 occurrences. That is the figure HR asks
+  // for ("how much personal leave did we have?") and it is not the number of
+  // people, which one id appearing in 11 months would overstate elevenfold.
+  const occurrencesByKey = new Map<string, number>();
+  for (const p of actual) {
+    for (const c of p.components) {
+      if (c.posRows > 0) {
+        occurrencesByKey.set(c.key, (occurrencesByKey.get(c.key) ?? 0) + c.posRows);
+      }
+    }
+  }
+
+  const leaveTotals = leaveTotalsOf(ytdByKey);
+  const leaveComponents = Object.entries(ytdByKey)
+    .map(([key, entry]) => ({ key, entry, tag: leaveTagOf(key, entry.category) }))
+    .filter((c): c is { key: string; entry: { category: Category; total: number }; tag: LeaveTag } =>
+      c.tag !== null,
+    )
+    .map((c) => ({
+      key: c.key,
+      tag: c.tag,
+      category: c.entry.category,
+      total: round(c.entry.total),
+      occurrences: occurrencesByKey.get(c.key) ?? null,
+    }))
+    .sort((a, b) => Math.abs(b.total) - Math.abs(a.total));
+
+  const baseForLeave = ytdCategories.base_salary ?? 0;
+  const personalKeys = leaveComponents.filter((c) => c.tag === "personal");
+  const personalOccurrences = personalKeys.reduce<number | null>(
+    (acc, c) => (c.occurrences === null ? acc : (acc ?? 0) + c.occurrences),
+    null,
+  );
+
+  /**
+   * Days only where a days or hours column is actually mapped. With none, the
+   * panel says "amount only" rather than printing 0 days beside a six-figure
+   * amount — which would read as "we paid 216,209.12 for no time off".
+   */
+  const leaveDays = quantityTotals.absence_days ?? null;
+
+  const leave: LeaveView = {
+    total: round(leaveTotals.total),
+    byTag: Object.fromEntries(
+      Object.entries(leaveTotals.byTag).map(([tag, value]) => [tag, round(value)]),
+    ) as Partial<Record<LeaveTag, Money>>,
+    shareOfBase: pct(leaveTotals.total, baseForLeave),
+    personal: round(leaveTotals.byTag.personal ?? 0),
+    personalOccurrences,
+    days: leaveDays,
+    components: leaveComponents,
+  };
+
   // An ambiguous column is uncategorised, so it would otherwise appear in both
   // warnings with two different explanations. It gets the specific question and
   // is taken out of the generic notice.
@@ -855,6 +1153,56 @@ export function computeSummary(opts: AnnualSummaryOptions): AnnualSummary {
     overtimePctOfBase: pct(variableMoneyValue("overtime"), variableMoneyValue("base_salary")),
   };
 
+  /**
+   * Hours and overtime (review PR 11.2).
+   *
+   * `?? null` rather than `?? 0` throughout: a company with no hours column
+   * has not worked no overtime, and the panel must be able to say "not mapped"
+   * rather than print a confident zero.
+   */
+  /**
+   * **FTE is a snapshot field, not a component** — `employee_snapshots.fte`,
+   * which `suggestColumnRole` maps an `FTE` column onto. So the figure comes
+   * from the period input, and `fteTotalOf` is only the fallback for a register
+   * that happens to carry FTE as a counted column instead.
+   */
+  const fteByPeriod = actual
+    .map((p, i) => {
+      const row = periodRows[i];
+      return p.fteTotal ?? (row ? fteTotalOf(row) : null);
+    })
+    .filter((v): v is number => v !== null);
+  /**
+   * Rounded for display only. Every figure derived from it divides by the
+   * **unrounded** mean: dividing the year's cost by a 47.48 that is really
+   * 47.4832 moved cost per FTE by AUD 7.90, and compounding a display rounding
+   * into an arithmetic one is how two figures on a screen come to disagree.
+   */
+  const avgFteRaw = fteByPeriod.length > 0 ? average(fteByPeriod) : null;
+  const avgFte = avgFteRaw === null ? null : roundMoney(avgFteRaw);
+  const hoursWorked = quantityTotals.hours_worked ?? null;
+  const overtimeHours = quantityTotals.overtime_hours ?? null;
+  const hoursAttended =
+    hoursWorked !== null && overtimeHours !== null ? hoursWorked + overtimeHours : null;
+  const fullYearEmploymentCost = round(fullYearGross + fullYearEmployerCosts);
+  const hours: HoursView = {
+    worked: hoursWorked,
+    overtime: overtimeHours,
+    overtimeShare:
+      overtimeHours !== null && hoursAttended !== null ? pct(overtimeHours, hoursAttended) : null,
+    overtimePerHead:
+      overtimeHours !== null && avgHeadcountYtd > 0
+        ? roundMoney(overtimeHours / avgHeadcountYtd)
+        : null,
+    overtimePerFte:
+      overtimeHours !== null && avgFteRaw !== null && avgFteRaw > 0
+        ? roundMoney(overtimeHours / avgFteRaw)
+        : null,
+    avgFte,
+    costPerFte:
+      avgFteRaw !== null && avgFteRaw > 0 ? round(fullYearEmploymentCost / avgFteRaw) : null,
+  };
+
   const employerCostForPeriod = (p: AnnualPeriodInput): number => {
     const row = buildCategoryTotals(p.components, resolve).byCategory;
     return EMPLOYER_COST_CATEGORIES.reduce((total, c) => total + (row[c] ?? 0), 0);
@@ -896,6 +1244,8 @@ export function computeSummary(opts: AnnualSummaryOptions): AnnualSummary {
     // Cost = gross + employer costs. Employee deductions are already *inside*
     // gross, so adding them (as v1 did) inflated every department by its own
     // withholdings and pushed cost per head above the company average.
+    const deptFlows = flowsByDepartment.get(d.department);
+    const deptFte = d.fteTotal ?? fteTotalOf(row);
     const deptGross = typeof d.gross === "number" ? d.gross : sumEarnings([row]);
     const actualDep = round(deptGross + employerCosts);
     const avgHeadcount = average(d.headcounts);
@@ -911,6 +1261,23 @@ export function computeSummary(opts: AnnualSummaryOptions): AnnualSummary {
       // Days, not money: likewise kept at the two-decimal default.
       absencesDays: roundMoney(row.quantities.absence_days ?? 0),
       absencesAmount: round(row.byCategory.absence_deduction ?? 0),
+      // Hours are counts too, and absent means absent rather than zero
+      // (review PR 11.2).
+      joiners: deptFlows?.joinerTotal ?? 0,
+      leavers: deptFlows?.leaverTotal ?? 0,
+      turnoverRate: deptFlows?.turnoverRate ?? null,
+      avgHeadcountEmployed:
+        deptFlows === undefined ? null : roundMoney(deptFlows.avgHeadcount),
+      smallGroup: deptFlows !== undefined && deptFlows.avgHeadcount < SMALL_GROUP_HEADCOUNT,
+      leaveTotal: round(leaveTotalsOf(row.byKey).total),
+      personalLeaveTotal: round(leaveTotalsOf(row.byKey).byTag.personal ?? 0),
+      overtimeHours:
+        row.quantities.overtime_hours === undefined
+          ? null
+          : roundMoney(row.quantities.overtime_hours),
+      hoursWorked:
+        row.quantities.hours_worked === undefined ? null : roundMoney(row.quantities.hours_worked),
+      avgFte: deptFte === null ? null : roundMoney(deptFte / Math.max(d.headcounts.length, 1)),
     };
   });
   const totalDeptActual = departments.reduce((a, d) => a + d.actual, 0);
@@ -1075,13 +1442,7 @@ export function computeSummary(opts: AnnualSummaryOptions): AnnualSummary {
       // year's label, the "Uncategorised components" row contradicted the
       // "Earnings not categorised" row three lines above it in the same table,
       // and the Excel Components sheet headed "Total to date" was December.
-      byKey: periodRows.reduce<Record<string, { category: Category; total: number }>>((acc, r) => {
-        for (const [k, v] of Object.entries(r.byKey)) {
-          const running = acc[k];
-          acc[k] = { category: v.category, total: (running?.total ?? 0) + v.total };
-        }
-        return acc;
-      }, {}),
+      byKey: ytdByKey,
       quantities: quantityTotals,
       mixedSignKeys: mixedKeys,
       uncategorisedKeys,
@@ -1089,6 +1450,8 @@ export function computeSummary(opts: AnnualSummaryOptions): AnnualSummary {
       // manager can put the question beside the column it is about.
       ambiguousKeys: ambiguousEntries,
     },
+    leave,
+    attrition,
     categoryForecast: categoryForecast,
     categoryFullYear: categoryFullYear,
     oneOffsExcluded: forecast.oneOffs,
@@ -1137,6 +1500,7 @@ export function computeSummary(opts: AnnualSummaryOptions): AnnualSummary {
     headcount,
     avgHeadcountYtd,
     avgHeadcountFullYear: headcountFullYearCounts.length > 0 ? average(headcountFullYearCounts) : 0,
+    hours,
     statutory,
     mix,
     yoy,
