@@ -49,7 +49,7 @@ import {
 } from "@/components/ui/alert-dialog";
 import { AlertCircle, Upload } from "lucide-react";
 import { formatPeriodLabel } from "@/lib/date";
-import { withGapRows } from "@/components/payroll-periods/gap-rows";
+import { withGapRows } from "@/lib/period-gaps";
 import { PERIOD_TYPE_LABELS } from "@/lib/constants";
 
 const PAGE_SIZE = 20;

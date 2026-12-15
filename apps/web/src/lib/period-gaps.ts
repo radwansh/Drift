@@ -1,3 +1,13 @@
+/**
+ * **Which slots a company has not uploaded** (review PR 12.5), and the pair
+ * adjacency built on the same answer (review PR 7.5).
+ *
+ * Moved out of `components/payroll-periods/` when `comparisons.run` began
+ * calling it: a server router importing from a components folder reads as a
+ * mistake, and two copies of "which slots are missing" is the real one — the
+ * periods list and the comparison must not disagree about whether 9-22 Aug
+ * 2026 was uploaded.
+ */
 import {
   generateExpectedPeriods,
   assignSlot,
@@ -161,4 +171,61 @@ export function withGapRows<T extends UploadedPeriod>(
     const bEnd = b.kind === "period" ? b.period.periodEnd : b.gap.end;
     return aEnd.localeCompare(bEnd);
   });
+}
+
+/**
+ * **What a comparison's two periods are to each other** (review PR 7.5).
+ *
+ * `comparisons.run` checked that both periods belonged to the company and
+ * nothing else: not their order, not whether they are adjacent, not whether
+ * they share a cadence. The US comparison from 26 Jul–8 Aug to 23 Aug–5 Sep
+ * 2026 spans the one fortnight nobody uploaded and read like any other — a
+ * variance covering four weeks presented as a fortnight's movement, with the
+ * missing register nowhere on the screen.
+ *
+ * Computed from `findPeriodGaps` above rather than from a rule of its own, so
+ * the comparison and the periods list cannot disagree about whether 9–22 Aug
+ * 2026 was uploaded.
+ */
+export interface PairAdjacency {
+  /**
+   * **True when "current" does not end after "previous"**, which is a refusal
+   * rather than a label: every figure in the comparison is signed, so a
+   * reversed pair does not mislabel the variance, it inverts it.
+   *
+   * Equal end dates count as reversed. Two registers for the same slot are a
+   * re-upload or a supplementary run (review PR 12.7), and neither is a
+   * period-on-period comparison.
+   */
+  reversed: boolean;
+  /** `false` when the two periods are different cadences. */
+  sameCadence: boolean;
+  /** The slots strictly between the pair that hold no upload. */
+  skipped: PeriodGap[];
+}
+
+export function comparisonAdjacency(
+  previous: UploadedPeriod,
+  current: UploadedPeriod,
+  fiscalStartMonth = 1,
+): PairAdjacency {
+  const reversed = current.periodEnd <= previous.periodEnd;
+  const sameCadence = current.periodType === previous.periodType;
+
+  /**
+   * Nothing to measure across a reversed or mixed pair.
+   *
+   * Reversed is refused before the label is ever read. Mixed cadences have no
+   * shared calendar to count slots on — `findPeriodGaps` considers each cadence
+   * separately for exactly that reason — so reporting "0 skipped" would be a
+   * claim rather than a measurement, and the warning says the cadences differ
+   * instead.
+   */
+  if (reversed || !sameCadence) return { reversed, sameCadence, skipped: [] };
+
+  return {
+    reversed,
+    sameCadence,
+    skipped: findPeriodGaps([previous, current], fiscalStartMonth),
+  };
 }

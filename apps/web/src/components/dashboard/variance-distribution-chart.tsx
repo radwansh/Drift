@@ -24,8 +24,15 @@ import {
 interface DistributionItem {
   label: string;
   count: number;
-  /** Ignored: colour comes from the design system by meaning, not from the engine. */
-  color: string;
+  /**
+   * **Ignored, optional, and no longer written** (review PR 7.4).
+   *
+   * Colour comes from the design system by meaning, not from the engine — the
+   * engine had red on decreases and green on increases, which is the opposite
+   * of Ink & Signal. It stays on the type because a summary stored before the
+   * field stopped being written still carries one.
+   */
+  color?: string;
 }
 
 interface VarianceDistributionChartProps {

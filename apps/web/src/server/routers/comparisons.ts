@@ -1,6 +1,8 @@
 import { z } from "zod";
 import { TRPCError } from "@trpc/server";
 import { eq, and, desc, inArray, lt, sql } from "drizzle-orm";
+import { comparisonAdjacency } from "@/lib/period-gaps";
+import { resolveFiscalStartMonth } from "@saas/payroll-core";
 import {
   minGroupSizeOfSettings,
   suppressComparisonDepartments,
@@ -184,6 +186,46 @@ export const comparisonsRouter = router({
       }
 
       /**
+       * **What the two periods are to each other** (review PR 7.5).
+       *
+       * This procedure checked that both belonged to the company and nothing
+       * else — not their order, not whether they are adjacent, not whether they
+       * share a cadence.
+       *
+       * **A reversed pair is refused, not labelled.** Every figure in the
+       * comparison is signed, so swapping the periods does not mislabel the
+       * variance: it inverts it. A fall of AUD 1,206.21 is reported as a rise
+       * of AUD 1,206.21, correctly computed from the arguments given and wrong
+       * about the payroll. The message names which period is earlier, because
+       * "invalid pair" leaves an admin to work out which of two dropdowns to
+       * change.
+       */
+      const span = comparisonAdjacency(
+        previousPeriod,
+        currentPeriod,
+        /**
+         * The company's own fiscal start, through the same resolver the
+         * Employee File scope uses. It matters because the slot calendar the
+         * skipped slots are counted on is anchored on it — a July-start
+         * company counting a monthly gap against a January calendar would
+         * name the wrong month.
+         */
+        resolveFiscalStartMonth(
+          (company?.settings as { fiscalStartMonth?: number } | null)?.fiscalStartMonth,
+          company ?? null,
+        ),
+      );
+      if (span.reversed) {
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message:
+            currentPeriod.periodEnd === previousPeriod.periodEnd
+              ? `Both periods end on ${currentPeriod.periodEnd}. Two registers for the same dates are a re-upload or a second pay run, not a period-on-period comparison.`
+              : `The period picked as "current" (ending ${currentPeriod.periodEnd}) is earlier than the one picked as "previous" (ending ${previousPeriod.periodEnd}). Swap them.`,
+        });
+      }
+
+      /**
        * The company currency, as step 8b specifies — one currency per tenant,
        * so there is nothing to choose between.
        *
@@ -335,6 +377,11 @@ export const comparisonsRouter = router({
             previousPeriodId: input.previousPeriodId,
             status: "running",
             createdById: ctx.currentUser.id,
+            // Review PR 7.5: measured now, because a register uploaded for the
+            // gap later must not rewrite the history of a comparison run
+            // across it. `reversed` is not stored — it is refused above, so a
+            // stored row can only ever be false.
+            pairSpan: { sameCadence: span.sameCadence, skipped: span.skipped },
           })
           .returning();
       }
@@ -512,6 +559,10 @@ export const comparisonsRouter = router({
           results,
           currency,
           canExport,
+          // Review PR 7.5. Measured above rather than read back off the row,
+          // because a reused run (review PR 12.1) keeps the span it was first
+          // made with and that is the span this pair still has.
+          pairSpan: { sameCadence: span.sameCadence, skipped: span.skipped },
         };
       } catch (cause) {
         await ctx.db
@@ -1046,6 +1097,9 @@ export const comparisonsRouter = router({
         comparisonRunId: run.id,
         currentPeriodId: run.currentPeriodId,
         previousPeriodId: run.previousPeriodId,
+        // Review PR 7.5: NULL for a row written before migration 0019 —
+        // "adjacent" would be a guess, so the UI shows no label at all.
+        pairSpan: run.pairSpan,
         // Review PR 13, same rule as `run` and `getById`.
         summary: suppressComparisonDepartments(
           run.resultSummary,

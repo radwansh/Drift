@@ -4,7 +4,21 @@ import { callClaude, isAiAvailable } from "./client";
 import { NARRATIVE_SYSTEM_PROMPT } from "./narrative/prompts";
 import { formatMoney } from "./money";
 
-function ruleBasedNarrative(
+/**
+ * **Exported for review PR 7.3**, so the Dashboard can show deterministic prose
+ * without spending a Claude call.
+ *
+ * The Dashboard wrote its own text — a `buildNarrative` in the page component —
+ * which printed a negative variance without its minus sign, described the net
+ * variance as "the total of the increases", and said "0 new employees were
+ * added this period". This function is the one that was already right, and
+ * exporting it is what let that one be deleted rather than repaired.
+ *
+ * It calls nothing and costs nothing, which is what makes it safe on a
+ * `memberProcedure` that a viewer reaches: a narrative they can read without
+ * anybody being billed for it.
+ */
+export function ruleBasedNarrative(
   summary: AggregatedSummary,
   companyName: string,
   currentPeriod: string,

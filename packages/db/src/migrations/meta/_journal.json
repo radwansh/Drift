@@ -134,6 +134,13 @@
       "when": 1797185141182,
       "tag": "0018_anomaly_reviews",
       "breakpoints": true
+    },
+    {
+      "idx": 19,
+      "version": "7",
+      "when": 1797279755120,
+      "tag": "0019_comparison_pair_span",
+      "breakpoints": true
     }
   ]
 }

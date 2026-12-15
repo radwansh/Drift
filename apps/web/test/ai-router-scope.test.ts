@@ -461,10 +461,22 @@ describe("who may spend a Claude call", () => {
     expect(ai.callClaude).not.toHaveBeenCalled();
   });
 
-  it("but still lets that company read what is stored", async () => {
+  it("but still lets that company read a summary", async () => {
     const read = await caller(aiOff, "viewer").getNarrative({ comparisonRunId: aiOff.runId });
     expect(read.canGenerate).toBe(false);
-    expect(read.narrative).toBeNull();
+    /**
+     * **Review PR 7.3 changed this contract**: nothing is stored, so the
+     * procedure computes deterministic prose rather than answering with nulls.
+     *
+     * That is the point of the change — the Dashboard used to build its own
+     * text because this returned nothing to show. A company with AI switched
+     * off reads a summary and cannot generate one, which is exactly the right
+     * pair of answers.
+     */
+    expect(read.narrative?.summary).toBeTruthy();
+    expect(read.source).toBe("rules");
+    expect(read.model).toBeNull();
+    expect(ai.generateNarrativeWithSource).not.toHaveBeenCalled();
   });
 });
 
@@ -553,13 +565,28 @@ describe("the stored narrative and its source", () => {
     expect(ai.callClaude).toHaveBeenCalledTimes(2);
   });
 
-  it("returns null rather than throwing when nothing is stored yet", async () => {
+  it("computes rule-based prose when nothing is stored, and spends nothing", async () => {
     await clearStoredNarrative(acme.runId);
     const read = await caller(acme, "viewer").getNarrative({ comparisonRunId: acme.runId });
-    expect(read.narrative).toBeNull();
-    expect(read.source).toBeNull();
+
+    /**
+     * **Review PR 7.3.** This used to answer with nulls, which is why the
+     * Dashboard wrote its own prose in the page component — and that prose
+     * printed a negative variance without its minus sign and said "0 new
+     * employees were added this period".
+     *
+     * `source` is "rules" and `model` is null: CLAUDE.md's rule that
+     * rule-based text is never labelled with a model name, now enforced on the
+     * one path that reaches every first view of a comparison.
+     */
+    expect(read.narrative?.summary).toBeTruthy();
+    expect(read.source).toBe("rules");
     expect(read.model).toBeNull();
     expect(read.canGenerate).toBe(true);
+
+    // A query that spent a call would be refetched on mount and on window
+    // focus — the finding behind `server/rate-limit.ts`.
+    expect(ai.generateNarrativeWithSource).not.toHaveBeenCalled();
   });
 
   /**
@@ -590,7 +617,14 @@ describe("the stored narrative and its source", () => {
       UPDATE comparison_runs SET ai_narrative = 'not json at all' WHERE id = ${acme.runId}
     `);
     const read = await caller(acme, "viewer").getNarrative({ comparisonRunId: acme.runId });
-    expect(read.narrative).toBeNull();
+
+    // Unparseable stored text is treated as nothing stored, so the reader gets
+    // the rule-based summary rather than a blank panel (review PR 7.3). What
+    // matters is that the garbage never reaches the screen and is never
+    // attributed to a model.
+    expect(read.source).toBe("rules");
+    expect(read.model).toBeNull();
+    expect(read.narrative?.summary).not.toContain("not json at all");
   });
 });
 

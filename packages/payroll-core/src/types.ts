@@ -318,7 +318,21 @@ export interface AggregatedSummary {
   largestIncrease: { employeeName: string; department: string | null; amount: number } | null;
   largestDecrease: { employeeName: string; department: string | null; amount: number } | null;
   averageChange: { absolute: number; percentage: number | null };
-  distribution: Array<{ label: string; count: number; color: string }>;
+  /**
+   * **The variance distribution** (review PR 7.4).
+   *
+   * `label` stays `string` rather than the engine's own union: the array is
+   * stored inside `comparison_runs.result_summary`, and a summary written
+   * before the bands were renamed carries the old five. Narrowing the type
+   * would make every stored row fail to parse.
+   *
+   * `color` is **optional and no longer written**. It put red on decreases and
+   * green on increases — the opposite of Ink & Signal, where rust is up and
+   * cobalt is down — and the chart has always ignored it in favour of
+   * `bucketColor`, so it travelled in every stored summary as a wrong answer
+   * nobody read. It stays on the type to keep old rows readable.
+   */
+  distribution: Array<{ label: string; count: number; color?: string }>;
   /**
    * Money only. Quantities and ignored columns are not here — see
    * `quantityBreakdown`. `category` is carried so a chart can group earnings,
