@@ -341,6 +341,10 @@ describe("the check status on the periods list", () => {
       balanced: true,
       earningsBalance: 0,
       balance: 0,
+      // Review PR 12.5: the employer cost the periods list now shows. This
+      // register has no employer-cost component, so it is 0 rather than null —
+      // the aggregates exist and say there was none.
+      employerCost: 0,
     });
   });
 
@@ -374,6 +378,8 @@ describe("the check status on the periods list", () => {
       earningsBalance: -300,
       // Gross minus net is 200, and the deductions are 200, so this line ties.
       balance: 0,
+      // Review PR 12.5. No employer-cost component on this register either.
+      employerCost: 0,
     });
   });
 

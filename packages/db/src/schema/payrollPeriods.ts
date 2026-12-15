@@ -24,6 +24,15 @@ export const payrollPeriods = pgTable("payroll_periods", {
   sourceFilename: varchar("source_filename", { length: 500 }),
   currencyCode: varchar("currency_code", { length: 3 }).notNull().default("USD"),
   status: varchar("status", { length: 20 }).notNull().default("processing"),
+  /**
+   * **What kind of pay run this period is** (review PR 12.7):
+   * `regular`, `supplementary` or `replacement`.
+   *
+   * NULL is meaningful and is what every period uploaded before migration 0017
+   * holds: no kind was ever recorded, and calling it `regular` would be a
+   * guess. Both de-duplication paths keep the pre-0017 rule for a NULL.
+   */
+  runKind: varchar("run_kind", { length: 20 }),
   totalEmployees: integer("total_employees").notNull().default(0),
   /** scale 3, not 2 — see the note on `employee_snapshots.gross_salary`. */
   totalGross: numeric("total_gross", { precision: 20, scale: 3 }).notNull().default("0"),

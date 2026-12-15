@@ -2,6 +2,7 @@ import { z } from "zod";
 import { TRPCError } from "@trpc/server";
 import { eq } from "drizzle-orm";
 import { companies } from "@saas/db";
+import { PeriodType } from "@saas/types";
 import { canEditSettings } from "@/lib/roles";
 import { statutoryYearBasisOfSettings } from "../statutory-year";
 import {
@@ -64,8 +65,21 @@ import {
  * `country` and `industry` join `tolerances` here: onboarding collects both,
  * an editor may correct either afterwards, and neither gates anything. The
  * trial keys below are the opposite case and are refused by name.
+ *
+ * **`payFrequency` joins them in review PR 12.4**, and it belongs on this list
+ * for the same reason: onboarding asks for it, an editor may correct it, and it
+ * gates nothing. It is a **declaration**, not a derivation — what the company
+ * says it pays on — and the upload wizard uses it to propose the next period
+ * before any register exists to infer one from. A company that has uploaded
+ * nothing has no cadence to read off its data, which is exactly when a proposal
+ * is worth most.
+ *
+ * It does **not** decide the annual dashboard's cadence or the comparison
+ * pickers'. Those read the periods actually uploaded, which is the fact rather
+ * than the intention, and a company whose declaration and registers disagree
+ * must see its registers.
  */
-const WRITABLE_SETTINGS_KEYS = ["tolerances", "country", "industry"] as const;
+const WRITABLE_SETTINGS_KEYS = ["tolerances", "country", "industry", "payFrequency"] as const;
 
 /**
  * Keys that exist in the column and are refused here **by name**, so the error
@@ -146,6 +160,35 @@ const SETTINGS_OWNED_ELSEWHERE = new Map<string, string>([
  * capability is not paying for it. Two paths to one key, one of them gated on
  * money and the other closed.
  */
+/**
+ * **The value, for the keys where a wrong one is worse than a refusal** (review
+ * PR 12.4).
+ *
+ * The patch is a `Record<string, unknown>` checked key by key, so being on the
+ * allow-list has never said anything about the value. That was tolerable while
+ * every writable key was read only by a screen that could shrug at a surprise.
+ * `payFrequency` is not: the upload wizard proposes a period from it, and
+ * `"fortnightly"` or `"Monthly"` would silently propose nothing at all, with no
+ * error anywhere to explain why the field that worked yesterday is empty.
+ *
+ * Only the keys that need it are listed. This is not a schema for the column —
+ * `tolerances` is validated by the engine that reads it, and inventing a second
+ * definition here is how two definitions drift apart.
+ */
+function assertSettingsValues(patch: Record<string, unknown>): void {
+  if ("payFrequency" in patch) {
+    const value = patch.payFrequency;
+    // `null` clears it, which is "we have not said" rather than an invalid
+    // answer. The wizard then falls back to inferring from the uploads.
+    if (value !== null && !PeriodType.safeParse(value).success) {
+      throw new TRPCError({
+        code: "BAD_REQUEST",
+        message: `payFrequency must be one of ${PeriodType.options.join(", ")}, or null.`,
+      });
+    }
+  }
+}
+
 function assertWritableSettingsKey(key: string): void {
   if ((WRITABLE_SETTINGS_KEYS as readonly string[]).includes(key)) return;
   const owner = SETTINGS_OWNED_ELSEWHERE.get(key);
@@ -205,11 +248,32 @@ export const settingsRouter = router({
     const settings = company.settings as Record<string, unknown> | null;
     const country = typeof settings?.country === "string" ? settings.country : null;
 
+    /**
+     * **What the company says it pays on** (review PR 12.4).
+     *
+     * Lifted out by name like `country` and `statutoryYearBasis`, never by
+     * returning the column: `settings` is shared by five features, the billing
+     * keys among them, and the note above this procedure is about not sending
+     * it out whole.
+     *
+     * Parsed loosely on purpose — anything that is not one of the cadences
+     * reads as `null`, "not said". The write path validates (see
+     * `assertSettingsValues`), so a bad value can only come from a direct SQL
+     * edit, and the right answer to one of those is to fall back to inferring
+     * from the uploads rather than to break the upload wizard.
+     */
+    const payFrequency =
+      typeof settings?.payFrequency === "string" &&
+      PeriodType.safeParse(settings.payFrequency).success
+        ? (settings.payFrequency as string)
+        : null;
+
     return {
       id: company.id,
       name: company.name,
       currencyCode: company.currencyCode,
       country,
+      payFrequency,
       /**
        * **Which date decides the tax year for statutory limits** (review PR 10
        * item 4). Read off the same `settings` column this already selects, so
@@ -291,6 +355,7 @@ export const settingsRouter = router({
       const unsetKeys = input.unsetSettings ?? [];
 
       for (const key of [...patchKeys, ...unsetKeys]) assertWritableSettingsKey(key);
+      assertSettingsValues(patch);
 
       const both = patchKeys.filter((key) => unsetKeys.includes(key));
       if (both.length > 0) {

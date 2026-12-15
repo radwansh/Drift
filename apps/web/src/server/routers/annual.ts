@@ -112,6 +112,8 @@ const PeriodRowSchema = z.object({
     .transform((value) => (value === null || value === undefined ? null : toIsoDate(value))),
   currencyCode: z.string(),
   createdAt: z.union([z.string(), z.date()]).transform(toIsoTimestamp),
+  /** Review PR 12.7. NULL for every period uploaded before migration 0017. */
+  runKind: z.string().nullable(),
 });
 
 const HeadcountRowSchema = z.object({
@@ -256,13 +258,25 @@ function validPeriodsCte(
   const interval = fiscalYearInterval(year, fiscalStartMonth);
   return sql`
     valid_periods AS (
-      SELECT DISTINCT ON (period_type, period_start, period_end)
-             id, period_type, period_start, period_end, pay_date, currency_code, created_at
-      FROM payroll_periods
-      WHERE company_id = ${companyId} AND status = 'ready'
-        AND period_type = ${periodType} AND currency_code = ${currency}
-        AND period_end >= ${interval.start}::date AND period_end < ${interval.endExclusive}::date
-      ORDER BY period_type, period_start, period_end, created_at DESC
+      -- Review PR 12.7. The de-duplication is per date range, which is right
+      -- for a corrected re-upload and silently wrong for a supplementary run
+      -- carrying the regular period's dates -- the US March 2026 bonus, which
+      -- took 129,502.95 of regular gross off the slot. A supplementary run is
+      -- grouped by its own id, so it shares a bucket with nothing: it neither
+      -- supersedes nor is superseded, and groupBySlot sums both into the slot.
+      -- A NULL run_kind keeps the pre-0017 rule.
+      SELECT DISTINCT ON (period_type, period_start, period_end, supersede_group)
+             id, period_type, period_start, period_end, pay_date, currency_code, created_at,
+             run_kind AS "runKind"
+      FROM (
+        SELECT *,
+               CASE WHEN run_kind = 'supplementary' THEN id::text ELSE '' END AS supersede_group
+        FROM payroll_periods
+        WHERE company_id = ${companyId} AND status = 'ready'
+          AND period_type = ${periodType} AND currency_code = ${currency}
+          AND period_end >= ${interval.start}::date AND period_end < ${interval.endExclusive}::date
+      ) candidates
+      ORDER BY period_type, period_start, period_end, supersede_group, created_at DESC
     ),
     snaps AS (
       SELECT DISTINCT ON (payroll_period_id, employee_external_id)
@@ -315,7 +329,11 @@ function yearQueries(
              period_end    AS "periodEnd",
              pay_date      AS "payDate",
              currency_code AS "currencyCode",
-             created_at    AS "createdAt"
+             created_at    AS "createdAt",
+             -- Review PR 12.7. Selected on both period queries, because
+             -- PeriodRowSchema is shared and a field present on one and absent
+             -- on the other is the drift this repo keeps finding.
+             "runKind"
       FROM valid_periods
       ORDER BY period_end
     `),
@@ -513,6 +531,8 @@ function assemblePeriods(
       periodEnd: p.periodEnd,
       payDate: p.payDate,
       createdAt: p.createdAt,
+      // Review PR 12.7: dedupePeriods reads it, and only 'supplementary' acts.
+      runKind: p.runKind,
       headcount: hc ? hc.headcount : 0,
       gross: hc ? hc.gross : 0,
       net: hc ? hc.net : 0,
@@ -816,7 +836,11 @@ async function buildSummaryContext(
              -- keeps finding.
              pay_date      AS "payDate",
              currency_code AS "currencyCode",
-             created_at    AS "createdAt"
+             created_at    AS "createdAt",
+             -- Review PR 12.7. Selected on both period queries, because
+             -- PeriodRowSchema is shared and a field present on one and absent
+             -- on the other is the drift this repo keeps finding.
+             "runKind"
       FROM valid_periods
       ORDER BY period_end
     `),

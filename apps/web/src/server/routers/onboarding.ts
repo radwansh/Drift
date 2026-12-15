@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { TRPCError } from "@trpc/server";
+import { PeriodType } from "@saas/types";
 import { and, eq, sql, type SQL } from "drizzle-orm";
 import { companies, payrollPeriods, users } from "@saas/db";
 import { editorProcedure, memberProcedure, router } from "../trpc";
@@ -186,6 +187,17 @@ export const onboardingRouter = router({
        * default instead of showing January as though it had been chosen.
        */
       fiscalStartMonth: typeof storedMonth === "number" ? storedMonth : null,
+      /**
+       * **Review PR 12.4.** Null when nobody has said, so step 4 shows "Not
+       * sure yet" rather than a cadence that looks chosen. Parsed, so a value
+       * written straight into the column cannot put the select into a state its
+       * own options do not contain.
+       */
+      payFrequency:
+        typeof settings.payFrequency === "string" &&
+        PeriodType.safeParse(settings.payFrequency).success
+          ? (settings.payFrequency as string)
+          : null,
       /** How far they got: 0 means nothing saved, 5 means every step saved. */
       stepsSaved: onboardingStepOf(settings),
       currencyLocked: periodRows.length > 0,
@@ -339,17 +351,38 @@ export const onboardingRouter = router({
    * read-modify-write, and neither of these is one.
    */
   saveFiscalStartMonth: onboardingProcedure
-    .input(z.object({ month: FiscalStartMonthSchema }))
+    .input(
+      z.object({
+        month: FiscalStartMonthSchema,
+        /**
+         * **What the company says it pays on** (review PR 12.4), asked beside
+         * the fiscal start because both are "how your payroll year works".
+         *
+         * Optional, and `null` is a real answer meaning "not said" — the upload
+         * wizard then infers the cadence from the registers instead. Nothing
+         * gates on it: it only makes the wizard able to propose a period to a
+         * company that has uploaded nothing, which is exactly when a proposal
+         * is worth most and when nothing can be inferred.
+         *
+         * Written in the same statement as the step progress, so a company
+         * cannot end up past step 4 with the frequency unsaved.
+         */
+        payFrequency: PeriodType.nullable().optional(),
+      }),
+    )
     .mutation(async ({ ctx, input }) => {
       await writeFiscalStartMonth(ctx.db, ctx.companyId, input.month);
       await ctx.db
         .update(companies)
         .set({
-          settings: mergeCompanySettings(stepPatch(ctx.companySettings, 4)),
+          settings: mergeCompanySettings({
+            ...stepPatch(ctx.companySettings, 4),
+            ...(input.payFrequency === undefined ? {} : { payFrequency: input.payFrequency }),
+          }),
           updatedAt: new Date(),
         })
         .where(eq(companies.id, ctx.companyId));
-      return { month: input.month };
+      return { month: input.month, payFrequency: input.payFrequency ?? null };
     }),
 
   /**

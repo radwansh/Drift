@@ -50,6 +50,12 @@ export interface PeriodCheck {
   balanced: boolean | null;
   earningsBalance: number;
   balance: number;
+  /**
+   * Review PR 12.5. `null` where the period has no aggregates to add up — a
+   * period written by an older build before the backfill ran — which is not 0:
+   * printing 0 would say the employer paid nothing on top of gross.
+   */
+  employerCost?: number | null;
 }
 
 interface PeriodRowProps {
@@ -97,7 +103,22 @@ export function PeriodRow({ period, check, onDelete, onCompare }: PeriodRowProps
 
   return (
     <TableRow>
-      <TableCell className="font-semibold text-cv-ink">{periodLabel}</TableCell>
+      <TableCell className="font-semibold text-cv-ink">
+        <span className="flex flex-wrap items-center gap-1.5">
+          {periodLabel}
+          {/*
+            Review PR 12.7. A second pay run carries the regular period's own
+            dates, so without this the list shows two rows reading "Feb 2026"
+            and a reader would take one for a mistake. Neutral, not a status
+            colour: an extra pay run is the payroll working.
+          */}
+          {period.runKind === "supplementary" && (
+            <Badge tone="neutral">
+              Extra run
+            </Badge>
+          )}
+        </span>
+      </TableCell>
       <TableCell className="whitespace-nowrap text-cv-ink-muted">
         {formatDateRange(period.dateRange.from, period.dateRange.to)}
       </TableCell>
@@ -125,6 +146,17 @@ export function PeriodRow({ period, check, onDelete, onCompare }: PeriodRowProps
       <TableCell className="cv-num text-right">{period.totalEmployees}</TableCell>
       <TableCell className="cv-num text-right">
         {formatCurrency(period.totalGross, period.currencyCode)}
+      </TableCell>
+      {/* Review PR 12.5: the table showed gross alone, so the two figures a
+          payroll manager is asked for — what people took home, and what the
+          period actually cost — were not on it. */}
+      <TableCell className="cv-num text-right">
+        {formatCurrency(period.totalNet, period.currencyCode)}
+      </TableCell>
+      <TableCell className="cv-num text-right">
+        {check?.employerCost === undefined || check.employerCost === null
+          ? "—"
+          : formatCurrency(check.employerCost, period.currencyCode)}
       </TableCell>
       <TableCell className="whitespace-nowrap text-cv-ink-muted">
         {formatDate(period.createdAt)}

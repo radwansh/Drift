@@ -18,6 +18,15 @@ export const PayrollPeriod = z.object({
   totalNet: z.number().nonnegative(),
   rawFileKey: z.string().nullable(),
   errorMessage: z.string().nullable(),
+  /**
+   * **Which pay run this is** (review PR 12.7), from
+   * `payroll_periods.run_kind` (migration 0017).
+   *
+   * Optional and nullable, and NULL is meaningful rather than absent: a period
+   * uploaded before the column existed recorded no kind, and calling it
+   * "regular" would be a guess that changes what an existing year reports.
+   */
+  runKind: z.enum(["regular", "supplementary", "replacement"]).nullable().optional(),
   createdAt: z.string().datetime(),
   updatedAt: z.string().datetime(),
 });

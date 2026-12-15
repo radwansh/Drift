@@ -9,6 +9,18 @@ interface ToCheckPanelProps {
   exposure: ExposureSummary;
   currency: string;
   currentLabel?: string;
+  /**
+   * **What nobody has dealt with yet** (review PR 12.3).
+   *
+   * `exposure.total` is every counted finding, so marking one reviewed changed
+   * nothing on this tile and the figure only ever grew. This is the same total
+   * over the flags still `open`, and it is what the tile leads with.
+   *
+   * Optional, so a caller with no review state renders the tile as before
+   * rather than reporting 0 — which would say "nothing to check" about a
+   * comparison nobody has looked at.
+   */
+  openExposure?: number;
 }
 
 /** "possible_duplicate_payment" -> "Possible Duplicate Payment", sentence-cased. */
@@ -48,8 +60,23 @@ function typeLabel(type: string): string {
  * a step, and a rate keyed wrong for two months and then corrected shows as a
  * step up, a flat month and a step down — none of which is the overpayment.
  */
-export function ToCheckPanel({ exposure, currency, currentLabel }: ToCheckPanelProps) {
+export function ToCheckPanel({
+  exposure,
+  currency,
+  currentLabel,
+  openExposure,
+}: ToCheckPanelProps) {
   const { total, byType, counted, uncounted } = exposure;
+
+  /**
+   * **Review PR 12.3: the headline is the open total.**
+   *
+   * `undefined` means the caller has no review state, and then the tile shows
+   * every counted finding as it always did — reporting 0 there would say
+   * "nothing to check" about a comparison nobody has looked at.
+   */
+  const headline = openExposure ?? total;
+  const someDealtWith = openExposure !== undefined && openExposure < total;
 
   if (counted === 0 && uncounted === 0) {
     return (
@@ -83,8 +110,18 @@ export function ToCheckPanel({ exposure, currency, currentLabel }: ToCheckPanelP
     >
       <div className="flex flex-col gap-4">
         <p className="m-0 cv-num text-2xl font-semibold leading-8 text-cv-ink">
-          {formatMoney(total, currency)}
+          {formatMoney(headline, currency)}
         </p>
+        {/*
+          Review PR 12.3. The whole figure stays visible when some of it has
+          been dealt with: a tile that silently shrinks looks like the payroll
+          changed, where what changed is how much of it somebody has checked.
+        */}
+        {someDealtWith && (
+          <p className="m-0 -mt-3 text-xs leading-4 text-cv-ink-subtle">
+            still open, of {formatMoney(total, currency)} found
+          </p>
+        )}
 
         {byType.length > 0 && (
           <ul className="m-0 flex list-none flex-col gap-2 p-0">

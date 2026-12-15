@@ -1,6 +1,6 @@
 import type { ExpectedSlot, PeriodType } from "./types";
 import { formatDateRange } from "../date-text";
-import { addDays, endOfMonth } from "./dates";
+import { addDays, endOfMonth, parseISO } from "./dates";
 import {
   DEFAULT_FISCAL_START_MONTH,
   fiscalMonths,
@@ -21,13 +21,32 @@ export const MONTH_NAMES = [
  * This handles re-uploads of the *same* period. An off-cycle run with different
  * dates that belongs to the same calendar slot is a separate concern, merged by
  * groupBySlot in slots.ts.
+ *
+ * **A supplementary run is never superseded, and never supersedes**
+ * (review PR 12.7). Keeping the newest upload per date range is right for a
+ * corrected re-upload and silently wrong for a second pay run carrying the same
+ * dates: the US March 2026 bonus was paid as its own run over 22 Feb–7 Mar 2026,
+ * so this kept the 80,090.00 bonus and dropped **129,502.95** of regular gross,
+ * leaving one info line reading "1 superseded upload ignored" as the only
+ * trace. `groupBySlot` then sums both runs into the slot, which is what makes
+ * the slot's gross 209,592.95 again.
+ *
+ * `runKind` absent or NULL keeps the pre-0017 rule, because a period uploaded
+ * before the column existed recorded no kind and reporting it as regular would
+ * be a guess.
  */
-export function dedupePeriods<T extends { periodType: string; periodStart: string; periodEnd: string; createdAt: string }>(
+export function dedupePeriods<T extends { periodType: string; periodStart: string; periodEnd: string; createdAt: string; runKind?: string | null; id?: string }>(
   periods: readonly T[],
 ): T[] {
   const newest = new Map<string, T>();
   for (const p of periods) {
-    const key = `${p.periodType}|${p.periodStart}|${p.periodEnd}`;
+    // A supplementary run is keyed to itself, so it shares a bucket with
+    // nothing: it cannot lose to a later regular upload, and a later regular
+    // upload cannot lose to it.
+    const key =
+      p.runKind === "supplementary"
+        ? `supplementary|${p.id ?? `${p.periodStart}|${p.createdAt}`}`
+        : `${p.periodType}|${p.periodStart}|${p.periodEnd}`;
     const existing = newest.get(key);
     if (!existing || p.createdAt > existing.createdAt) newest.set(key, p);
   }
@@ -35,7 +54,7 @@ export function dedupePeriods<T extends { periodType: string; periodStart: strin
 }
 
 /** How many uploads were superseded by de-duplication (for DUPLICATES_IGNORED). */
-export function countSupersededUploads<T extends { periodType: string; periodStart: string; periodEnd: string; createdAt: string }>(
+export function countSupersededUploads<T extends { periodType: string; periodStart: string; periodEnd: string; createdAt: string; runKind?: string | null; id?: string }>(
   periods: readonly T[],
 ): number {
   return periods.length - dedupePeriods(periods).length;
@@ -163,4 +182,43 @@ export function futureExpectedPeriods(
   if (covered.size === 0) return [...expected];
   const lastCovered = Math.max(...covered);
   return expected.filter((s) => s.index > lastCovered);
+}
+
+/**
+ * **The label a period carries on the slot calendar** (review PR 12.5).
+ *
+ * The periods list wrote its own label from the period's **start** month, so a
+ * 26 Dec 2026 – 25 Jan 2027 monthly payroll read "December 2026" there and
+ * "Jan 2027" on the annual view — the same register named after two different
+ * months on two screens. `assignSlot` places a period on the slot its **end**
+ * date falls in, and this names it by the same rule, so the two cannot
+ * disagree.
+ *
+ * It takes no calendar, which is the point: naming a period does not require
+ * generating a year of slots, and a label function that needed the fiscal
+ * start month to render a row would be a worse trade than this. Where a
+ * calendar does exist, prefer `assignSlot(...).label` and `.code` directly.
+ */
+export function periodSlotLabel(
+  cadence: string,
+  start: string,
+  end: string,
+): { label: string; code: string } {
+  const endDate = parseISO(end);
+  const year = endDate.getUTCFullYear();
+  const month = MONTH_NAMES[endDate.getUTCMonth()] ?? "";
+
+  switch (cadence) {
+    case "monthly":
+      return { label: `${month} ${year}`, code: month };
+    case "bi_monthly": {
+      // The half is the half the period *ends* in, for the same reason.
+      const half = endDate.getUTCDate() <= 15 ? "B1" : "B2";
+      return { label: `${half} ${month} ${year}`, code: `${half} ${month}` };
+    }
+    default:
+      // Weekly and bi-weekly are dated, and the year is part of the date — a
+      // weekly label read "Week of Mar 02" with no year anywhere on the row.
+      return { label: formatDateRange(start, end), code: formatDateRange(start, end) };
+  }
 }

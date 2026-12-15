@@ -47,7 +47,9 @@ import {
   AlertDialogAction,
   AlertDialogCancel,
 } from "@/components/ui/alert-dialog";
+import { AlertCircle, Upload } from "lucide-react";
 import { formatPeriodLabel } from "@/lib/date";
+import { withGapRows } from "@/components/payroll-periods/gap-rows";
 import { PERIOD_TYPE_LABELS } from "@/lib/constants";
 
 const PAGE_SIZE = 20;
@@ -87,6 +89,12 @@ export default function PayrollPeriodsPage() {
   const [periodTypeFilter, setPeriodTypeFilter] = useState<string>("all");
   const [statusFilter, setStatusFilter] = useState<string>("all");
   const [uploadOpen, setUploadOpen] = useState(false);
+  /** The slot a gap row was opened for (review PR 12.5). */
+  const [uploadDefaults, setUploadDefaults] = useState<{
+    periodType: string;
+    periodStart: string;
+    periodEnd: string;
+  } | null>(null);
   const [deleteId, setDeleteId] = useState<string | null>(null);
   const [clearConfirmOpen, setClearConfirmOpen] = useState(false);
   const [page, setPage] = useState(1);
@@ -141,10 +149,41 @@ export default function PayrollPeriodsPage() {
       totalNet: Number(row.totalNet ?? 0),
       rawFileKey: row.rawFileKey,
       errorMessage: row.errorMessage,
+      // Review PR 12.7: so the row can say "Extra run" rather than showing two
+      // identical dates with no explanation.
+      runKind: row.runKind as PayrollPeriod["runKind"],
       createdAt: new Date(row.createdAt).toISOString(),
       updatedAt: new Date(row.updatedAt).toISOString(),
     }));
   }, [listQuery.data]);
+
+  /**
+   * **The uploaded periods and the gaps between them**, in date order (review
+   * PR 12.5). `filteredPeriods` is upload order, which is what the query
+   * returns; a gap row only means anything between the two periods it sits
+   * between.
+   *
+   * These are the rows of the page on screen, so a gap is reported relative to
+   * the periods being shown — not relative to the company's whole history,
+   * which this page does not hold.
+   */
+  const periodRows = useMemo(
+    () =>
+      withGapRows(
+        filteredPeriods.map((period) => ({
+          ...period,
+          periodStart: period.dateRange.from,
+          periodEnd: period.dateRange.to,
+        })),
+        // The calendar-year default, deliberately: slots are generated for
+        // every calendar year the uploads touch and then clipped to the
+        // uploaded span, so the fiscal start shifts which year a slot is filed
+        // under rather than whether it exists. A July-start year gives the
+        // same answer, which `test/period-gaps.test.ts` asserts both ways —
+        // so this page does not need to fetch the company's fiscal setting.
+      ),
+    [filteredPeriods],
+  );
 
   const hasAnyPeriods = total > 0;
 
@@ -277,7 +316,16 @@ export default function PayrollPeriodsPage() {
           </Button>
         )}
 
-        <UploadModal open={uploadOpen} onOpenChange={setUploadOpen} />
+        <UploadModal
+          open={uploadOpen}
+          onOpenChange={(next) => {
+            setUploadOpen(next);
+            // Cleared on close, so the next plain "Upload payroll" press does
+            // not open on a gap somebody clicked an hour ago.
+            if (!next) setUploadDefaults(null);
+          }}
+          defaults={uploadDefaults}
+        />
       </div>
 
       {listQuery.error && (
@@ -311,6 +359,8 @@ export default function PayrollPeriodsPage() {
                 <TableHead>Status</TableHead>
                 <TableHead className="text-right">Employees</TableHead>
                 <TableHead className="text-right">Gross pay</TableHead>
+                <TableHead className="text-right">Net pay</TableHead>
+                <TableHead className="text-right">Employer cost</TableHead>
                 <TableHead>Uploaded</TableHead>
                 <TableHead>File</TableHead>
                 <TableHead className="text-right">Actions</TableHead>
@@ -348,15 +398,59 @@ export default function PayrollPeriodsPage() {
                   </TableCell>
                 </TableRow>
               ) : (
-                filteredPeriods.map((period) => (
-                  <PeriodRow
-                    key={period.id}
-                    period={period}
-                    check={listQuery.data?.checks[period.id]}
-                    onDelete={(id) => setDeleteId(id)}
-                    onCompare={handleCompare}
-                  />
-                ))
+                /**
+                 * Review PR 12.5: the uploaded periods **and the slots the
+                 * cadence says are missing**, in date order. The list used to
+                 * show only what was there, so the one fortnight of the US
+                 * year nobody uploaded was invisible on the screen whose job
+                 * is to say what the company has.
+                 */
+                periodRows.map((row) =>
+                  row.kind === "period" ? (
+                    <PeriodRow
+                      key={row.period.id}
+                      period={row.period}
+                      check={listQuery.data?.checks[row.period.id]}
+                      onDelete={(id) => setDeleteId(id)}
+                      onCompare={handleCompare}
+                    />
+                  ) : (
+                    <TableRow key={`gap-${row.gap.start}`} className="bg-cv-surface-sunken">
+                      <TableCell colSpan={8} className="text-cv-ink-muted">
+                        <span className="flex items-center gap-2">
+                          <AlertCircle
+                            className="h-4 w-4 shrink-0 text-cv-ink-subtle"
+                            aria-hidden="true"
+                          />
+                          <span>
+                            {row.gap.label} ·{" "}
+                            <span className="text-cv-ink-subtle">not uploaded</span>
+                          </span>
+                        </span>
+                      </TableCell>
+                      <TableCell colSpan={3} className="text-right">
+                        {/* Pre-filled with the slot's own dates, so the wizard
+                            opens on the period that is missing rather than on
+                            whatever it would have guessed. */}
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          icon={<Upload aria-hidden="true" />}
+                          onClick={() => {
+                            setUploadDefaults({
+                              periodType: row.gap.periodType,
+                              periodStart: row.gap.start,
+                              periodEnd: row.gap.end,
+                            });
+                            setUploadOpen(true);
+                          }}
+                        >
+                          Upload
+                        </Button>
+                      </TableCell>
+                    </TableRow>
+                  ),
+                )
               )}
             </TableBody>
           </Table>

@@ -443,6 +443,8 @@ describe("settings.updateCompany refuses the keys it does not own", () => {
       "currencyCode",
       "id",
       "name",
+      // Review PR 12.4: lifted out by name, like every other field here.
+      "payFrequency",
       "statutoryYearBasis",
     ]);
     expect(company).not.toHaveProperty("settings");
@@ -460,6 +462,8 @@ describe("settings.updateCompany refuses the keys it does not own", () => {
       "currencyCode",
       "id",
       "name",
+      // Review PR 12.4: lifted out by name, like every other field here.
+      "payFrequency",
       "statutoryYearBasis",
     ]);
     // The one field whose value differs by role, and the reason the annual
@@ -586,4 +590,57 @@ describe("settings.getCheckout", () => {
       expect(result.configured).toBe(false);
     },
   );
+});
+
+/**
+ * **Review PR 12.4: the pay frequency a company declares.**
+ *
+ * It joins the writable keys because onboarding asks for it, an editor may
+ * correct it, and it gates nothing. Unlike the other three it has a *value* a
+ * wrong answer breaks silently — the upload wizard proposes a period from it —
+ * so the write path validates it.
+ */
+describe("payFrequency", () => {
+  it("is writable, and comes back from getCompany", async () => {
+    const seeded = await seedCompany(ctx.db, "payfreq-write", "USD");
+    await caller(seeded, "admin").updateCompany({ settings: { payFrequency: "bi_weekly" } });
+    expect((await caller(seeded, "admin").getCompany()).payFrequency).toBe("bi_weekly");
+  });
+
+  it("refuses a value that is not a cadence", async () => {
+    const seeded = await seedCompany(ctx.db, "payfreq-bad", "USD");
+    // "fortnightly" would propose nothing at all, with no error anywhere to
+    // say why the field that worked yesterday is empty.
+    await expect(
+      caller(seeded, "admin").updateCompany({ settings: { payFrequency: "fortnightly" } }),
+    ).rejects.toThrow(/payFrequency must be one of/);
+    await expect(
+      caller(seeded, "admin").updateCompany({ settings: { payFrequency: "Monthly" } }),
+    ).rejects.toThrow(/payFrequency must be one of/);
+  });
+
+  it("takes null as not said", async () => {
+    const seeded = await seedCompany(ctx.db, "payfreq-null", "USD");
+    await caller(seeded, "admin").updateCompany({ settings: { payFrequency: "monthly" } });
+    await caller(seeded, "admin").updateCompany({ settings: { payFrequency: null } });
+    expect((await caller(seeded, "admin").getCompany()).payFrequency).toBeNull();
+  });
+
+  it("reads null for a value written straight into the column", async () => {
+    // The write path validates, so a bad value can only come from a direct SQL
+    // edit — and the right answer to one of those is to fall back to inferring
+    // from the uploads, not to break the wizard.
+    const seeded = await seedCompany(ctx.db, "payfreq-raw", "USD");
+    await ctx.db.execute(
+      sql`UPDATE companies SET settings = settings || '{"payFrequency":"fortnightly"}'::jsonb WHERE id = ${seeded.companyId}`,
+    );
+    expect((await caller(seeded, "admin").getCompany()).payFrequency).toBeNull();
+  });
+
+  it("refuses a viewer, like every other settings write", async () => {
+    const seeded = await seedCompany(ctx.db, "payfreq-viewer", "USD");
+    await expect(
+      caller(seeded, "viewer").updateCompany({ settings: { payFrequency: "monthly" } }),
+    ).rejects.toThrow();
+  });
 });

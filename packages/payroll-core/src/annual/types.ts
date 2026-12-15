@@ -197,6 +197,17 @@ export interface AnnualPeriodInput {
    */
   payDate?: string | null;
   /**
+   * **What kind of pay run this is** (review PR 12.7): `regular`,
+   * `supplementary` or `replacement`.
+   *
+   * Only `supplementary` changes anything — it exempts the period from
+   * de-duplication, so a second run carrying the regular period's dates is
+   * summed into the slot rather than replacing it. Absent or null keeps the
+   * pre-0017 rule, because a period uploaded before the column existed recorded
+   * no kind and calling it regular would be a guess.
+   */
+  runKind?: string | null;
+  /**
    * The period's total FTE, summed from `employee_snapshots.fte`
    * (review PR 11.2).
    *

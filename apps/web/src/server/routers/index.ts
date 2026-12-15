@@ -1,6 +1,7 @@
 import { router } from "../trpc";
 import { authRouter } from "./auth";
 import { payrollPeriodsRouter } from "./payroll-periods";
+import { anomalyReviewsRouter } from "./anomaly-reviews";
 import { comparisonsRouter } from "./comparisons";
 import { employeesRouter } from "./employees";
 import { employeeFileRouter } from "./employee-file";
@@ -17,6 +18,8 @@ export const appRouter = router({
   auth: authRouter,
   payrollPeriods: payrollPeriodsRouter,
   comparisons: comparisonsRouter,
+  /** Review PR 12.3: a payroll manager's own notes on anomalies. */
+  anomalyReviews: anomalyReviewsRouter,
   employees: employeesRouter,
   employeeFile: employeeFileRouter,
   columnMappings: columnMappingsRouter,
