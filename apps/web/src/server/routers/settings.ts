@@ -1,5 +1,8 @@
 import { z } from "zod";
 import { TRPCError } from "@trpc/server";
+import { clearSummaryMemo } from "./annual";
+import { MIN_GROUP_SIZE_CEILING, MIN_GROUP_SIZE_FLOOR } from "@saas/payroll-core";
+import { minGroupSizeOfSettings } from "../small-group-visibility";
 import { eq } from "drizzle-orm";
 import { companies } from "@saas/db";
 import { PeriodType } from "@saas/types";
@@ -79,7 +82,24 @@ import {
  * than the intention, and a company whose declaration and registers disagree
  * must see its registers.
  */
-const WRITABLE_SETTINGS_KEYS = ["tolerances", "country", "industry", "payFrequency"] as const;
+const WRITABLE_SETTINGS_KEYS = [
+  "tolerances",
+  "country",
+  "industry",
+  "payFrequency",
+  /**
+   * **The minimum group size** (review PR 13). Writable because what counts as
+   * anonymous is a company's own judgement about its own staff — a 30-person
+   * construction firm and a 3,000-person retailer do not have the same answer.
+   *
+   * It is a **privacy floor, not a capability**, which is why it lives here and
+   * not with `plan`: nobody buys it, and raising it only hides more. Lowering
+   * it reveals more, which is exactly why its value is validated below and
+   * bounded in the engine as well — an admin may decide a team of two is
+   * identifiable enough to show, and may not decide that zero people are.
+   */
+  "minGroupSize",
+] as const;
 
 /**
  * Keys that exist in the column and are refused here **by name**, so the error
@@ -176,6 +196,29 @@ const SETTINGS_OWNED_ELSEWHERE = new Map<string, string>([
  * definition here is how two definitions drift apart.
  */
 function assertSettingsValues(patch: Record<string, unknown>): void {
+  if ("minGroupSize" in patch) {
+    const value = patch.minGroupSize;
+    /**
+     * **No `null`, unlike `payFrequency`.** "Not said" is a real answer about a
+     * pay cadence and falls back to inferring from the uploads; there is no
+     * safe inference for a privacy floor, so the absence of an answer is the
+     * default of 3 rather than nothing. Clearing it means writing 1, which
+     * `MIN_GROUP_SIZE_FLOOR` defines as "no suppression" — a number an admin
+     * has to type, not a blank they could leave by accident.
+     */
+    if (
+      typeof value !== "number" ||
+      !Number.isInteger(value) ||
+      value < MIN_GROUP_SIZE_FLOOR ||
+      value > MIN_GROUP_SIZE_CEILING
+    ) {
+      throw new TRPCError({
+        code: "BAD_REQUEST",
+        message: `minGroupSize must be a whole number between ${MIN_GROUP_SIZE_FLOOR} and ${MIN_GROUP_SIZE_CEILING}. ${MIN_GROUP_SIZE_FLOOR} means no suppression.`,
+      });
+    }
+  }
+
   if ("payFrequency" in patch) {
     const value = patch.payFrequency;
     // `null` clears it, which is "we have not said" rather than an invalid
@@ -262,6 +305,15 @@ export const settingsRouter = router({
      * edit, and the right answer to one of those is to fall back to inferring
      * from the uploads rather than to break the upload wizard.
      */
+    /**
+     * **Review PR 13.** Returned so the settings screen can show what is in
+     * force, and normalised on the way out for the same reason as
+     * `payFrequency`: the write path validates, so an out-of-range value can
+     * only come from a direct SQL edit, and the screen should show the figure
+     * the dashboard is actually applying rather than the one in the column.
+     */
+    const minGroupSize = minGroupSizeOfSettings(settings);
+
     const payFrequency =
       typeof settings?.payFrequency === "string" &&
       PeriodType.safeParse(settings.payFrequency).success
@@ -274,6 +326,7 @@ export const settingsRouter = router({
       currencyCode: company.currencyCode,
       country,
       payFrequency,
+      minGroupSize,
       /**
        * **Which date decides the tax year for statutory limits** (review PR 10
        * item 4). Read off the same `settings` column this already selects, so
@@ -386,6 +439,26 @@ export const settingsRouter = router({
         .where(eq(companies.id, ctx.companyId))
         .returning();
       if (!updated) throw new TRPCError({ code: "NOT_FOUND", message: "Company not found" });
+
+      /**
+       * **Review PR 13: the annual summary memo captured this value.**
+       *
+       * `loadSummaryContext` caches for thirty seconds keyed on the procedure's
+       * *inputs* — year, cadence, currency, forecast method — while the context
+       * it caches carries `minGroupSize`, which comes off `settings`. Without this
+       * drop, an admin who raises the minimum watches the department table not
+       * change for half a minute, with nothing on screen to say why. Found by
+       * the test that sets it to 1 and expects Management back, not by
+       * reasoning: the same hazard is why `writeFiscalStartMonth` has always
+       * ended with the clear.
+       *
+       * Unconditional rather than only when the key is in the patch: the keys
+       * this procedure writes are few, the cache is a 30-second read cache that
+       * costs two batched round trips to refill, and a condition here is one
+       * more thing to forget when the next captured setting is added.
+       */
+      clearSummaryMemo();
+
       return updated;
     }),
 

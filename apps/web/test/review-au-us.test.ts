@@ -6,6 +6,7 @@ import { sql } from "drizzle-orm";
 import { createTestDb, type TestDb } from "./pglite-neon";
 import { ensureUser } from "@/server/ensure-user";
 import { payrollPeriodsRouter } from "@/server/routers/payroll-periods";
+import { settingsRouter } from "@/server/routers/settings";
 import { annualRouter, buildInsightPayload } from "@/server/routers/annual";
 import { comparisonsRouter } from "@/server/routers/comparisons";
 import { employeeFileRouter } from "@/server/routers/employee-file";
@@ -4280,5 +4281,178 @@ describe("PR 11.3: a viewer sees the counts, not the names", () => {
     // And an admin still gets the table.
     const asAdmin = await annualCaller().getSummary({ year: 2026 });
     expect(asAdmin.attrition.leavers.every((l) => l.employeeExternalId !== "")).toBe(true);
+  });
+});
+
+/* ======================================================================== */
+/* PR 13 — small-group suppression.                                         */
+/*                                                                          */
+/* A department with one person in it reports that person's pay to everybody */
+/* who can see a total. AU Management is an average headcount of 1 and       */
+/* AUD 254,576.04, which is the General Manager's; US Executive is 1 and     */
+/* USD 303,185.84, the CEO's. The figures below are the real pipeline's, not */
+/* hand-computed, and they are the acceptance for this change.              */
+/* ======================================================================== */
+
+describe("PR 13: small-group suppression", () => {
+  async function auViewer() {
+    const au = await ensureUser(ctx.db, AU_USER, { email: "review-au@example.test" });
+    await ctx.db.execute(sql`
+      INSERT INTO users (company_id, email, name, role, clerk_user_id)
+      VALUES (${au.companyId}, 'viewer@review-au.test', 'viewer', 'viewer', 'clerk_review_au_viewer')
+      ON CONFLICT (email) DO NOTHING
+    `);
+    return "clerk_review_au_viewer";
+  }
+
+  async function usViewer() {
+    const us = await ensureUser(ctx.db, US_USER, { email: "review-us@example.test" });
+    await ctx.db.execute(sql`
+      INSERT INTO users (company_id, email, name, role, clerk_user_id)
+      VALUES (${us.companyId}, 'viewer@review-us.test', 'viewer', 'viewer', 'clerk_review_us_viewer')
+      ON CONFLICT (email) DO NOTHING
+    `);
+    return "clerk_review_us_viewer";
+  }
+
+  it("merges the Australian year's two smallest departments for a viewer", async () => {
+    const summary = await annualCaller(await auViewer()).getSummary({ year: 2026 });
+    const byName = Object.fromEntries(summary.departments.map((d) => [d.department, d]));
+
+    // Management (1 head, AUD 254,576.04) and Safety & Quality (2 heads,
+    // AUD 258,420.39) reach 3 between them, so Finance & Admin at exactly 3
+    // stays its own row.
+    expect(byName["Management"]).toBeUndefined();
+    expect(byName["Safety & Quality"]).toBeUndefined();
+    expect(byName["Finance & Admin"]).toBeDefined();
+
+    const merged = byName["Other (small teams)"];
+    expect(merged).toBeDefined();
+    expect(merged?.avgHeadcount).toBe(3);
+    expect(merged?.actual).toBeCloseTo(512996.43, 2);
+    expect(merged?.smallGroup).toBe(true);
+
+    // A cost per head over a group assembled because its members are too small
+    // to name is the one figure that would undo the merge.
+    expect(merged?.costPerHeadFullYear).toBe(0);
+    expect(merged?.costPerHeadYtd).toBe(0);
+    expect(merged?.avgFte).toBeNull();
+
+    expect(summary.smallGroupNote).toEqual({
+      label: "Other (small teams)",
+      departments: 2,
+      headcount: 3,
+      belowMinimum: false,
+      minGroupSize: 3,
+    });
+  });
+
+  it("borrows the US year's next smallest, because Executive is alone under 3", async () => {
+    const summary = await annualCaller(await usViewer()).getSummary({ year: 2026 });
+    const byName = Object.fromEntries(summary.departments.map((d) => [d.department, d]));
+
+    // Executive is the only department under 3. Merging it alone would publish
+    // a one-person group under a label claiming it is several, so Operations —
+    // the next smallest, at exactly 3 — joins it.
+    expect(byName["Executive"]).toBeUndefined();
+    expect(byName["Operations"]).toBeUndefined();
+    expect(byName["Finance & HR"]).toBeDefined();
+
+    const merged = byName["Other (small teams)"];
+    expect(merged?.avgHeadcount).toBe(4);
+    expect(merged?.actual).toBeCloseTo(666064.44, 2);
+    expect(summary.smallGroupNote?.departments).toBe(2);
+  });
+
+  it("leaves an admin exactly what they see today", async () => {
+    const asAdmin = await annualCaller().getSummary({ year: 2026 });
+    const byName = Object.fromEntries(asAdmin.departments.map((d) => [d.department, d]));
+
+    expect(byName["Management"]?.avgHeadcount).toBe(1);
+    expect(byName["Management"]?.actual).toBeCloseTo(254576.04, 2);
+    expect(byName["Management"]?.costPerHeadFullYear).toBeCloseTo(254576.04, 2);
+    expect(byName["Other (small teams)"]).toBeUndefined();
+    expect(asAdmin.smallGroupNote).toBeNull();
+  });
+
+  it("keeps the company total, so the table still adds up", async () => {
+    const viewer = await annualCaller(await auViewer()).getSummary({ year: 2026 });
+    const admin = await annualCaller().getSummary({ year: 2026 });
+
+    const sum = (rows: { actual: number }[]) =>
+      Math.round(rows.reduce((t, d) => t + d.actual, 0) * 100) / 100;
+
+    // Suppression merges rows; it never drops money. A table that does not sum
+    // to the company total is worse than one that says "these three are
+    // grouped because there are only three of them".
+    expect(sum(viewer.departments)).toBeCloseTo(sum(admin.departments), 2);
+    expect(viewer.departments).toHaveLength(admin.departments.length - 1);
+  });
+
+  it("closes the drill-down, which takes a department name", async () => {
+    const viewer = await auViewer();
+
+    // Suppressing the table while leaving this open would be theatre: a viewer
+    // who knows the department is called "Management" would read the same
+    // AUD 254,576.04 from here. `NOT_FOUND`, not `FORBIDDEN` — a refusal that
+    // confirms the department exists gives away the fact being withheld.
+    await expect(
+      annualCaller(viewer).drillDown({ year: 2026, department: "Management" }),
+    ).rejects.toThrow(/not found/i);
+
+    // The group a viewer *can* see is still drillable.
+    const merged = await annualCaller(viewer).drillDown({
+      year: 2026,
+      department: "Other (small teams)",
+    });
+    expect(merged.department?.avgHeadcount).toBe(3);
+
+    // And an admin drills into the real department.
+    const asAdmin = await annualCaller().drillDown({ year: 2026, department: "Management" });
+    expect(asAdmin.department?.actual).toBeCloseTo(254576.04, 2);
+  });
+
+  it("suppresses the workbook, which leaves the product", async () => {
+    const viewer = await annualCaller(await auViewer()).exportWorkbook({ year: 2026 });
+    const wb = XLSX.read(Buffer.from(viewer.base64, "base64"), { type: "buffer" });
+    const sheet = wb.Sheets["Departments"];
+    expect(sheet).toBeDefined();
+    const text = XLSX.utils.sheet_to_csv(sheet!);
+
+    // "Executive · 1 · USD 303,185.84" in a spreadsheet that can be mailed on is
+    // the strongest case for this change, and `exportWorkbook` is a
+    // `memberProcedure`.
+    expect(text).not.toContain("Management");
+    expect(text).not.toContain("Safety & Quality");
+    expect(text).toContain("Other (small teams)");
+
+    const asAdmin = await annualCaller().exportWorkbook({ year: 2026 });
+    const adminText = XLSX.utils.sheet_to_csv(
+      XLSX.read(Buffer.from(asAdmin.base64, "base64"), { type: "buffer" }).Sheets["Departments"]!,
+    );
+    expect(adminText).toContain("Management");
+  });
+
+  it("stops suppressing when the company sets the minimum to 1", async () => {
+    const viewer = await auViewer();
+    /**
+     * Through the real router, not raw SQL. `loadSummaryContext` memoises for
+     * thirty seconds keyed on the procedure's inputs, and the context it caches
+     * carries `minGroupSize` — so the write has to drop that memo or the table
+     * does not move for half a minute. A raw UPDATE here would have passed
+     * while the product was broken.
+     */
+    const settings = settingsRouter.createCaller({ userId: AU_USER, db: ctx.db } as never);
+    await settings.updateCompany({ settings: { minGroupSize: 1 } });
+    try {
+      const summary = await annualCaller(viewer).getSummary({ year: 2026 });
+      // 1 is how a company says "we do not want this" — nothing has a headcount
+      // below 1 — rather than a separate boolean that could disagree with the
+      // number beside it.
+      expect(summary.departments.some((d) => d.department === "Management")).toBe(true);
+      expect(summary.smallGroupNote).toBeNull();
+    } finally {
+      await settings.updateCompany({ unsetSettings: ["minGroupSize"] });
+    }
   });
 });

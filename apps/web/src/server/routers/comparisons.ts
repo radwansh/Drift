@@ -2,6 +2,10 @@ import { z } from "zod";
 import { TRPCError } from "@trpc/server";
 import { eq, and, desc, inArray, lt, sql } from "drizzle-orm";
 import {
+  minGroupSizeOfSettings,
+  suppressComparisonDepartments,
+} from "../small-group-visibility";
+import {
   comparisonRuns,
   comparisonResults,
   componentCategories,
@@ -155,7 +159,9 @@ export const comparisonsRouter = router({
         // Read in the same batch, so it costs no extra round trip.
         ctx.db.query.companies.findFirst({
           where: eq(companies.id, ctx.companyId),
-          columns: { currencyCode: true },
+          // `settings` for review PR 13's minimum group size. Same batch, same
+          // row the currency comes off, so it costs no extra round trip.
+          columns: { currencyCode: true, settings: true },
         }),
         /**
          * The answers a payroll admin gave in the upload wizard.
@@ -489,7 +495,24 @@ export const comparisonsRouter = router({
           ctx.currentUser.role as (typeof PAY_DETAIL_ROLES)[number],
         );
 
-        return { comparisonRun: updated, summary, results, currency, canExport };
+        /**
+         * **Review PR 13: a department of one is a salary.** The AU year has
+         * Management at one person and the US year has Executive at one, and
+         * the department table states each as a company figure. Applied here on
+         * the way out, never before the insert — the stored summary stays what
+         * the admin who ran it computed.
+         */
+        return {
+          comparisonRun: updated,
+          summary: suppressComparisonDepartments(
+            summary,
+            ctx.currentUser.role,
+            minGroupSizeOfSettings(company?.settings),
+          ),
+          results,
+          currency,
+          canExport,
+        };
       } catch (cause) {
         await ctx.db
           .update(comparisonRuns)
@@ -522,7 +545,28 @@ export const comparisonsRouter = router({
         .where(eq(comparisonResults.comparisonRunId, input.id))
         .orderBy(comparisonResults.employeeName);
 
-      return { ...run, results };
+      /**
+       * **Review PR 13.** CLAUDE.md records a viewer's access to the per-employee
+       * rows as a product decision — the owner answered that question on
+       * 5 December 2026 and the answer was yes, so `results` goes out whole and
+       * is not narrowed here. The department *table* is a different claim: it
+       * says "this department costs X" in a table whose premise is that it
+       * contains no individuals, and for a department of one that sentence is a
+       * salary. Only `departmentBreakdown` is touched.
+       */
+      const company = await ctx.db.query.companies.findFirst({
+        where: eq(companies.id, ctx.companyId),
+        columns: { settings: true },
+      });
+      return {
+        ...run,
+        resultSummary: suppressComparisonDepartments(
+          run.resultSummary,
+          ctx.currentUser.role,
+          minGroupSizeOfSettings(company?.settings),
+        ),
+        results,
+      };
     }),
 
   /**
@@ -994,14 +1038,20 @@ export const comparisonsRouter = router({
 
       const company = await ctx.db.query.companies.findFirst({
         where: eq(companies.id, ctx.companyId),
-        columns: { currencyCode: true },
+        // `settings` for review PR 13's minimum group size.
+        columns: { currencyCode: true, settings: true },
       });
 
       return {
         comparisonRunId: run.id,
         currentPeriodId: run.currentPeriodId,
         previousPeriodId: run.previousPeriodId,
-        summary: run.resultSummary,
+        // Review PR 13, same rule as `run` and `getById`.
+        summary: suppressComparisonDepartments(
+          run.resultSummary,
+          ctx.currentUser.role,
+          minGroupSizeOfSettings(company?.settings),
+        ),
         aiNarrative: run.aiNarrative,
         /**
          * What wrote the stored narrative. NULL is "unattributed" — a row from
@@ -1037,7 +1087,12 @@ export const comparisonsRouter = router({
       });
 
       return {
-        summary: run.resultSummary,
+        // Review PR 13, same rule as the three above.
+        summary: suppressComparisonDepartments(
+          run.resultSummary,
+          ctx.currentUser.role,
+          minGroupSizeOfSettings(company?.settings),
+        ),
         aiNarrative: run.aiNarrative,
         companyName: company?.name ?? "",
         currency: company?.currencyCode ?? "USD",

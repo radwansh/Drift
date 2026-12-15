@@ -16,3 +16,6 @@ export * from "./attrition";
 export * from "./budget";
 export * from "./summary";
 export * from "./math";
+export * from "./small-groups";
+
+export * from "./small-group-merge";

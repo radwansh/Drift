@@ -350,7 +350,8 @@ export function AnnualDashboard({
             <AnnualScenario summary={summary} />
           </div>
 
-          <AnnualDepartments summary={summary} />
+          {/* Review PR 13: null for an admin, a note for everyone else. */}
+          <AnnualDepartments summary={summary} smallGroupNote={summary?.smallGroupNote} />
 
           <AnnualAuditTrail />
         </>

@@ -24,8 +24,28 @@ import {
 import { ScrollShadow } from "@/components/annual/scroll-shadow";
 import { AnnualDrilldown } from "@/components/annual/annual-drilldown";
 
+/** What `annual.getSummary` reports when it merged some departments. */
+export interface SmallGroupNote {
+  label: string;
+  departments: number;
+  headcount: number;
+  belowMinimum: boolean;
+  minGroupSize: number;
+}
+
 interface AnnualDepartmentsProps {
   summary: AnnualSummary | null;
+  /**
+   * **Review PR 13**, and `null`/absent means nothing was merged — for an admin
+   * it is always null.
+   *
+   * A separate prop rather than a field on `AnnualSummary`: the engine computes
+   * the real departments and knows nothing about who is asking, and the merge
+   * happens in `routers/annual.ts` after the 30-second memo so one computation
+   * serves an admin and a viewer. Putting the note on the engine's own type
+   * would invite a future caller to look for it there, where it will never be.
+   */
+  smallGroupNote?: SmallGroupNote | null;
 }
 
 type SortKey =
@@ -65,7 +85,7 @@ const COLUMNS: { key: SortKey; label: string; numeric: boolean }[] = [
  * against the company figure, sortable columns, and a sticky header and first
  * column so the department name stays visible while scrolling sideways.
  */
-export function AnnualDepartments({ summary }: AnnualDepartmentsProps) {
+export function AnnualDepartments({ summary, smallGroupNote }: AnnualDepartmentsProps) {
   const [sort, setSort] = useState<{ key: SortKey; dir: "asc" | "desc" }>({
     key: "actual",
     dir: "desc",
@@ -257,6 +277,27 @@ export function AnnualDepartments({ summary }: AnnualDepartmentsProps) {
           </TableBody>
         </Table>
       </ScrollShadow>
+
+      {/*
+        **Review PR 13: say that the table was changed.**
+
+        A merged row with no explanation reads as a department the company
+        actually has, and a reader comparing this against last quarter's pack
+        would conclude a reorganisation happened. Naming the rule — not the
+        departments, which would undo it — is what makes the table honest rather
+        than merely quiet.
+      */}
+      {smallGroupNote && (
+        <p className="m-0 mt-3 text-[13px] leading-[18px] text-cv-ink-subtle">
+          {smallGroupNote.departments} departments with fewer than{" "}
+          {smallGroupNote.minGroupSize} people are shown together as{" "}
+          {smallGroupNote.label}
+          {smallGroupNote.belowMinimum
+            ? ", which is still under that minimum because there is nothing left to group it with"
+            : ""}
+          . Cost per head is not shown for that row.
+        </p>
+      )}
 
       <AnnualDrilldown
         summary={summary}
