@@ -3074,7 +3074,7 @@ describe("PR 5.4: the employer 401(k) match that stopped", () => {
         `but the employer contribution has gone from ${formatMoney(122.27, "USD")} to ` +
         `${formatMoney(0, "USD")}. Check the plan's match formula and the pay item.`,
     );
-    expect(flag?.description).not.toMatch(/d.d{3,}/);
+    expect(flag?.description).not.toMatch(/\d\.\d{3,}/);
   });
 
   /**
