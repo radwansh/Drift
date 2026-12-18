@@ -23,6 +23,7 @@ import {
   aggregateResults,
   classifyComponent,
   detectLifeEvent,
+  isPartPeriod,
   minorUnits,
   runComparison,
   DuplicateEmployeeIdsError,
@@ -260,7 +261,14 @@ export const comparisonsRouter = router({
        * rather than becoming a note. Six is the window the review names.
        */
       const priorPeriods = await ctx.db
-        .select({ id: payrollPeriods.id })
+        // The two dates ride along so the duplicate-payment sample can tell a
+        // part period from a full one. Columns on a query that was already
+        // being made, not a second request.
+        .select({
+          id: payrollPeriods.id,
+          periodStart: payrollPeriods.periodStart,
+          periodEnd: payrollPeriods.periodEnd,
+        })
         .from(payrollPeriods)
         .where(
           and(
@@ -406,6 +414,10 @@ export const comparisonsRouter = router({
               payrollPeriodId: employeeSnapshots.payrollPeriodId,
               employeeExternalId: employeeSnapshots.employeeExternalId,
               components: employeeSnapshots.components,
+              // Same reason as the two dates above: a starter's first part
+              // month is not a sample for a median of months.
+              hireDate: employeeSnapshots.hireDate,
+              terminationDate: employeeSnapshots.terminationDate,
             })
             .from(employeeSnapshots)
             .where(
@@ -417,6 +429,10 @@ export const comparisonsRouter = router({
 
           /** Period order, so 'newest first' means what it says. */
           const rank = new Map(priorPeriods.map((r, i) => [r.id, i]));
+          /** Each prior period's own window, for the part-period test below. */
+          const windowOf = new Map(
+            priorPeriods.map((r) => [r.id, { start: r.periodStart, end: r.periodEnd }]),
+          );
           const perPeriod = new Map<string, Map<number, number>>();
           /**
            * Review PR 5.7: base pay per prior period, from the **same** pass.
@@ -446,9 +462,30 @@ export const comparisonsRouter = router({
               perPeriod.set(row.employeeExternalId, byPeriod);
             }
 
+            /**
+             * **A part period is not a sample either** — the period holding
+             * this person's hire or termination date is a fraction of a
+             * month's pay, and the duplicate-payment rule tests the current
+             * month against an exact multiple of the median of these.
+             *
+             * Left in, a starter raises a critical in their third month: two
+             * working days in the first and twenty-one in the second sum to
+             * the twenty-three of the third, so the third is exactly twice
+             * their mean. Seven new starters and rehires were flagged this
+             * way across two Australian construction years, none of them a
+             * duplicate payment.
+             */
+            const periodWindow = windowOf.get(row.payrollPeriodId);
+            const isPart =
+              periodWindow !== undefined &&
+              isPartPeriod(periodWindow, {
+                hireDate: row.hireDate,
+                terminationDate: row.terminationDate,
+              });
+
             // A period with no base pay is not a sample: it is an unpaid month,
             // and a zero in the median would halve it.
-            if (base > 0) {
+            if (base > 0 && !isPart) {
               const byPeriod =
                 basePerPeriod.get(row.employeeExternalId) ?? new Map<number, number>();
               byPeriod.set(slot, (byPeriod.get(slot) ?? 0) + base);

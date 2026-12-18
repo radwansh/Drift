@@ -20,6 +20,21 @@ export interface ComparisonResult {
 const MAX_IDS_IN_MESSAGE = 10;
 
 /**
+ * **How far above the crowd an individual movement still counts as the crowd.**
+ *
+ * A company note silences the per-person warnings its component drove, and the
+ * question is where that stops. Three times the median movement of the people
+ * who moved: a keying error that turned 8.5 overtime hours into 85.0 is ten
+ * times it and stays a warning, while the ordinary spread of a construction
+ * month — where overtime moves for most of the workforce and by very different
+ * amounts — sits inside it.
+ *
+ * The median rather than the mean, because the mean of a month that contains
+ * the outlier is dragged by it, which is how an error raises its own ceiling.
+ */
+const OUTLIER_MULTIPLE = 3;
+
+/**
  * Raised when either register carries more than one row for an employee ID.
  *
  * Step 2 of docs/PAYROLL_AUDIT_FIX_PLAN.md. `matchEmployees` keeps the first
@@ -350,6 +365,25 @@ export function runComparison(
    * It is also why the annual bonus needed it: the bonus is larger than any
    * commission in the six periods before it, so the spike guard in
    * `checkNetChange` escalated it back to a warning for **everyone**.
+   *
+   * **A company-wide note must not hide an individual outlier.** Two tests
+   * stand between the note and the downgrade, because without them the rule
+   * silenced every warning its component drove, however large and whichever
+   * way it went:
+   *
+   * - **Same direction.** In a December construction comparison overtime fell
+   *   for 815 of 1,176 people, so the note's direction is `down` — and one
+   *   person whose overtime *rose* tenfold, 8.5 hours keyed as 85.0, was
+   *   downgraded along with them. A movement against the company's is not the
+   *   company's movement. The sign is read from the person's own
+   *   `componentDeltas`, never parsed back out of the description.
+   * - **Not an outlier.** Overtime and base pay move for most of a
+   *   construction workforce every month, so without a size test the note is
+   *   a standing amnesty for those components. More than `OUTLIER_MULTIPLE`
+   *   times the note's `medianAbsMove` stays a warning.
+   *
+   * `exposure` is untouched either way: what the money is does not change
+   * because the company moved too, only whether anybody is asked to look.
    */
   const notes = computeCompanyNotes(
     results,
@@ -366,6 +400,27 @@ export function runComparison(
         const driver = [...companyWide].find((c) => flag.description.includes(`"${c}"`));
         if (!driver) continue;
         const note = notes.find((n) => n.component === driver)!;
+
+        /**
+         * This person's own movement in the driver component. A flag whose
+         * driver has no delta on this row cannot be judged either way, so it
+         * keeps the severity the detector gave it.
+         */
+        const moved = result.componentDeltas.find((d) => d.component === driver)?.absoluteDiff;
+        if (moved === null || moved === undefined) continue;
+
+        // Against the company's direction: not the company's movement.
+        if (note.direction === "up" ? moved <= 0 : moved >= 0) continue;
+
+        /**
+         * Far above the crowd: still this person's finding. Guarded on a
+         * positive median so a note with no yardstick downgrades as before —
+         * quieter rather than noisier, the safe direction here.
+         */
+        if (note.medianAbsMove > 0 && Math.abs(moved) > OUTLIER_MULTIPLE * note.medianAbsMove) {
+          continue;
+        }
+
         flag.severity = "info";
         flag.description =
           `${flag.description} ` +

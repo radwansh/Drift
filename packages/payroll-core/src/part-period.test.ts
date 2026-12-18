@@ -1,5 +1,11 @@
 import { describe, it, expect } from "vitest";
-import { basePayOf, countWorkingDays, detectPartPeriodPay, workingDayShare } from "./part-period";
+import {
+  basePayOf,
+  countWorkingDays,
+  detectPartPeriodPay,
+  isPartPeriod,
+  workingDayShare,
+} from "./part-period";
 import type { Category } from "./annual/types";
 
 /**
@@ -323,5 +329,56 @@ describe("detectPartPeriodPay", () => {
       components: { "Ordinary Hours": 6059.73 },
     });
     expect(finding?.description).toContain("= 3856.19 expected; 2203.54 over.");
+  });
+});
+
+/**
+ * **A part period is not a sample**, and three callers ask the question
+ * without wanting the arithmetic: the duplicate-payment median must not take
+ * a fraction of a month's pay as a month's pay.
+ */
+describe("isPartPeriod", () => {
+  const august = { start: "2024-08-01", end: "2024-08-31" };
+
+  it("is true for the period holding the hire date", () => {
+    expect(isPartPeriod(august, { hireDate: "2024-08-29" })).toBe(true);
+  });
+
+  it("is true for the period holding the termination date", () => {
+    expect(isPartPeriod(august, { terminationDate: "2024-08-12" })).toBe(true);
+  });
+
+  it("includes both ends of the window", () => {
+    expect(isPartPeriod(august, { hireDate: "2024-08-01" })).toBe(true);
+    expect(isPartPeriod(august, { hireDate: "2024-08-31" })).toBe(true);
+  });
+
+  it("is false for a full period, whichever side the dates fall", () => {
+    // Somebody hired before the period and still employed after it: the whole
+    // month is theirs, and it is an ordinary sample.
+    expect(isPartPeriod(august, { hireDate: "2021-03-01" })).toBe(false);
+    expect(isPartPeriod(august, { hireDate: "2024-09-02" })).toBe(false);
+    expect(isPartPeriod(august, { terminationDate: "2024-07-31" })).toBe(false);
+  });
+
+  it("is false when neither date is mapped", () => {
+    // A company that mapped no dates gets the rule as it was, not a guess.
+    expect(isPartPeriod(august, {})).toBe(false);
+    expect(isPartPeriod(august, { hireDate: null, terminationDate: null })).toBe(false);
+  });
+
+  it("agrees with workingDayShare about which periods are part periods", () => {
+    // The two must not disagree: `workingDayShare` returning null and
+    // `isPartPeriod` returning false are the same statement, and the second
+    // exists only to answer it without counting days.
+    const cases = [
+      { hireDate: "2024-08-29" },
+      { terminationDate: "2024-08-12" },
+      { hireDate: "2021-03-01" },
+      {},
+    ];
+    for (const dates of cases) {
+      expect(isPartPeriod(august, dates)).toBe(workingDayShare(august, dates) !== null);
+    }
   });
 });

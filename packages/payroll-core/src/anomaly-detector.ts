@@ -4,7 +4,7 @@ import { classifyComponent } from "./annual/classify";
 import { detectExemptOvertime } from "./us/exempt-overtime";
 import { detectMatchStopped } from "./us/retirement-match";
 import { hourlyRateMovement, type HourlyRateMovement } from "./hourly-rate";
-import { basePayOf, detectPartPeriodPay, workingDayShare } from "./part-period";
+import { basePayOf, detectPartPeriodPay, isPartPeriod, workingDayShare } from "./part-period";
 import type { PeriodWindow } from "./life-events";
 import { classifyComponentWithReason } from "./annual/classify";
 import type { Category } from "./annual/types";
@@ -133,13 +133,31 @@ export interface AnomalyOptions {
    * previous period's own base joins the sample here, so a caller supplies
    * the periods **before** the pair and nothing else.
    *
-   * **Two samples at least, or the rule does not fire.** PO-0402 goes from
-   * 870.00 to 1,740.00 — exactly 2x — because his first period was a half
-   * period, and his second is his first full one. With the pair itself
-   * supplying one sample, a caller with no history cannot reach two, so
-   * that period is skipped without the rule needing to know what a part
-   * period is. A period with no base pay at all is not a sample: it is an
-   * unpaid month, and callers leave it out.
+   * **Part periods are left out, by the caller and here.** A period holding
+   * the person's hire or termination date, or opening an employment spell, is
+   * a fraction of a month's pay rather than a month's pay, and a median of
+   * months cannot take one as a sample. `isPartPeriod` is the test; the
+   * caller applies it to the periods it supplies and this file applies it to
+   * the previous side, which joins the sample here rather than in the caller.
+   *
+   * **Two samples at least, after that exclusion, or the rule does not fire.**
+   * PO-0402 goes from 870.00 to 1,740.00 — exactly 2x — because his first
+   * period was a half period and his second is his first full one. With the
+   * pair itself supplying one sample, a caller with no history cannot reach
+   * two, so that period is skipped.
+   *
+   * That guard alone was not enough, and the gap was specific: it only ever
+   * caught a part period sitting in the **pair**. Once a starter has one full
+   * period behind them the part period moves into the history, the sample
+   * reaches two, and the median is the mean of a part month and a full one —
+   * which the next full month is almost exactly twice. A starter with 2
+   * working days in their first month and 21 in their second produces a
+   * critical in their third, on a payroll where nothing went wrong. Seven new
+   * starters and rehires across two Australian construction years were
+   * flagged this way.
+   *
+   * A period with no base pay at all is not a sample either: it is an unpaid
+   * month, and callers leave it out.
    */
   basePayHistory?: readonly number[];
   /**
@@ -265,6 +283,7 @@ export function detectAnomalies(
     categoryOf,
     money,
     opts.basePayHistory,
+    opts.previousPeriod,
   );
 
   if (!duplicate) {
@@ -736,12 +755,33 @@ function checkDuplicatePayment(
   categoryOf: (key: string) => Category,
   money: (amount: number) => string,
   history: readonly number[] | undefined,
+  previousWindow: PeriodWindow | undefined,
 ): boolean {
   const previousBase = sumBase(comp.previousComponents, categoryOf);
   const currentBase = sumBase(comp.currentComponents, categoryOf);
   if (previousBase <= 0 || currentBase <= 0) return false;
 
-  const sample = [previousBase, ...(history ?? []).filter((base) => base > 0)];
+  /**
+   * **A part period is not a sample.** The previous side joins the median's
+   * sample here rather than in the caller, so the exclusion the callers apply
+   * to `basePayHistory` has to be applied to it too — otherwise a starter
+   * whose first period is the previous one contributes a fraction of a
+   * month's pay to a median of months.
+   *
+   * With no window there is nothing to test, and the previous side joins as
+   * before: the rule is then exactly as quiet as it was, never noisier.
+   */
+  const previousIsPart =
+    previousWindow !== undefined &&
+    isPartPeriod(previousWindow, {
+      hireDate: previous.hireDate,
+      terminationDate: previous.terminationDate,
+    });
+
+  const sample = [
+    ...(previousIsPart ? [] : [previousBase]),
+    ...(history ?? []).filter((base) => base > 0),
+  ];
   if (sample.length < 2) return false;
 
   // An FTE change explains a multiple outright.

@@ -323,3 +323,90 @@ describe("runComparison - a duplicate employee ID refuses the comparison", () =>
     expect(summary.employeesAffected.total).toBe(2);
   });
 });
+
+/**
+ * **A company-wide note must not hide an individual outlier.**
+ *
+ * One register, built so the three cases sit side by side: overtime falls for
+ * four of five people, so the note's direction is `down` and its median
+ * movement is 500. E1 moves with the company by an ordinary amount, E4 moves
+ * the other way, and E5 moves four times the median.
+ */
+describe("runComparison - the company note does not silence an outlier", () => {
+  /** Unambiguous, so the test does not depend on the built-in vocabulary. */
+  const categoryOf = (key: string) => (key === "Overtime" ? "overtime" : "base_salary") as const;
+
+  const row = (id: string, name: string, base: number, overtime: number) =>
+    emp(id, name, "Site", { "Base Pay": base, Overtime: overtime }, base + overtime, base + overtime);
+
+  const previous = [
+    row("E1", "Ana", 1000, 1000),
+    row("E2", "Ben", 1000, 1000),
+    row("E3", "Cal", 1000, 1000),
+    row("E4", "Dia", 1000, 1000),
+    row("E5", "Eli", 1000, 2500),
+  ];
+
+  const current = [
+    row("E1", "Ana", 1000, 500), // down 500 — with the company, ordinary size
+    row("E2", "Ben", 1000, 500), // down 500
+    row("E3", "Cal", 1000, 500), // down 500
+    row("E4", "Dia", 1000, 1600), // up 600 — against the company
+    row("E5", "Eli", 1000, 500), // down 2000 — four times the median
+  ];
+
+  const run = () => runComparison(current, previous, { currency: "AUD", categoryOf });
+
+  const netFlagOf = (results: ReturnType<typeof run>["results"], id: string) =>
+    results
+      .find((r) => r.employeeExternalId === id)!
+      .anomalyFlags?.find((f) => f.type === "net_change_beyond_tolerance");
+
+  it("raises one company note, carrying the median movement", () => {
+    const { summary } = run();
+    const note = summary.companyNotes.find((n) => n.component === "Overtime");
+
+    expect(note).toBeDefined();
+    expect(note!.direction).toBe("down");
+    // E1, E2, E3 and E5 fell; E4 rose.
+    expect(note!.employeeCount).toBe(4);
+    // |−500|, |−500|, |−500|, |+600|, |−2000| -> median 500.
+    expect(note!.medianAbsMove).toBe(500);
+  });
+
+  it("downgrades an ordinary movement in the company's own direction", () => {
+    const flag = netFlagOf(run().results, "E1");
+
+    expect(flag).toBeDefined();
+    expect(flag!.severity).toBe("info");
+    expect(flag!.description).toContain("company-wide change");
+  });
+
+  it("keeps a warning when the person moved the other way", () => {
+    // Overtime fell for the company and rose tenfold for this person: the
+    // keying error the old rule downgraded alongside the fall it hid behind.
+    const flag = netFlagOf(run().results, "E4");
+
+    expect(flag).toBeDefined();
+    expect(flag!.severity).toBe("warning");
+    expect(flag!.description).not.toContain("company-wide change");
+  });
+
+  it("keeps a warning for a movement far above the median", () => {
+    const flag = netFlagOf(run().results, "E5");
+
+    expect(flag).toBeDefined();
+    expect(flag!.severity).toBe("warning");
+    expect(flag!.description).not.toContain("company-wide change");
+  });
+
+  it("leaves exposure alone whichever way it goes", () => {
+    // Only the severity and the sentence change. `net_change_beyond_tolerance`
+    // carries no amount by design (review PR 9.3), and a downgrade must not be
+    // the thing that starts inventing one.
+    const { results } = run();
+    for (const id of ["E1", "E4", "E5"]) {
+      expect(netFlagOf(results, id)!.exposure).toBeNull();
+    }
+  });
+});
