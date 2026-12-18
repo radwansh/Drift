@@ -1,6 +1,7 @@
 import { describe, it, expect } from "vitest";
 import { runComparison, DuplicateEmployeeIdsError } from "./comparator";
 import type { EmployeeRecord, AggregatedSummary } from "./types";
+import type { Category } from "./annual/types";
 
 function emp(
   id: string,
@@ -334,7 +335,7 @@ describe("runComparison - a duplicate employee ID refuses the comparison", () =>
  */
 describe("runComparison - the company note does not silence an outlier", () => {
   /** Unambiguous, so the test does not depend on the built-in vocabulary. */
-  const categoryOf = (key: string) => (key === "Overtime" ? "overtime" : "base_salary") as const;
+  const categoryOf = (key: string): Category => (key === "Overtime" ? "overtime" : "base_salary");
 
   const row = (id: string, name: string, base: number, overtime: number) =>
     emp(id, name, "Site", { "Base Pay": base, Overtime: overtime }, base + overtime, base + overtime);
