@@ -360,6 +360,24 @@ export interface AggregatedSummary {
     employeeCount: number;
     comparedCount: number;
     totalChange: number;
+    /**
+     * **The median absolute movement of this component**, across the people
+     * it moved for — the yardstick that tells an ordinary monthly swing from
+     * an individual outlier.
+     *
+     * A company note used to silence *every* individual net-change warning
+     * its component drove, however large. Overtime and base pay move for
+     * most of a construction workforce every month, so a keying error that
+     * multiplied one person's overtime tenfold was downgraded alongside the
+     * 815 ordinary movements it hid behind. The comparator refuses to
+     * downgrade a movement more than three times this figure.
+     *
+     * Computed over the movers only, and as a magnitude: the note's own
+     * `direction` carries the sign, and a median over signed values on a
+     * component that moved both ways would sit near zero and make every
+     * mover an outlier.
+     */
+    medianAbsMove: number;
   }>;
   /**
    * Hours, days and anything else on `QUANTITY_CATEGORIES`.

@@ -8,6 +8,7 @@ import type {
 import { collectAnomalies } from "./anomaly-detector";
 import { DEFAULT_MINOR_UNITS, roundToMinorUnits, smallestUnit } from "./money";
 import { classifyComponent } from "./annual/classify";
+import { median } from "./annual/math";
 import { EMPLOYER_COST_CATEGORIES, isQuantityCategory, type Category } from "./annual/types";
 import { bridgeComparison } from "./driver-bridge";
 
@@ -495,16 +496,24 @@ export function computeCompanyNotes(results: ComparisonOutput[], round: Round, q
   const compared = results.filter((r) => r.previousNet !== null && r.currentNet !== null);
   if (compared.length === 0) return [];
 
-  type Tally = { up: number; down: number; total: number };
+  /**
+   * `moves` holds every mover's movement as a magnitude, so the note can
+   * carry a median the comparator measures an individual against. Collected
+   * here because this loop already visits every delta once; a second pass in
+   * the comparator would walk the whole register again to learn the same
+   * thing.
+   */
+  type Tally = { up: number; down: number; total: number; moves: number[] };
   const byComponent = new Map<string, Tally>();
 
   for (const r of compared) {
     for (const d of r.componentDeltas) {
       if (d.absoluteDiff === null || Math.abs(d.absoluteDiff) < quantum) continue;
-      const tally = byComponent.get(d.component) ?? { up: 0, down: 0, total: 0 };
+      const tally = byComponent.get(d.component) ?? { up: 0, down: 0, total: 0, moves: [] };
       if (d.absoluteDiff > 0) tally.up += 1;
       else tally.down += 1;
       tally.total += d.absoluteDiff;
+      tally.moves.push(Math.abs(d.absoluteDiff));
       byComponent.set(d.component, tally);
     }
   }
@@ -523,6 +532,7 @@ export function computeCompanyNotes(results: ComparisonOutput[], round: Round, q
       employeeCount: movedUp ? tally.up : tally.down,
       comparedCount: compared.length,
       totalChange: round(tally.total),
+      medianAbsMove: round(median(tally.moves)),
     });
   }
 

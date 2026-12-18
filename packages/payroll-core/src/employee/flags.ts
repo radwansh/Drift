@@ -15,7 +15,7 @@ import { detectPaidAfterTermination, type TerminationPayRow } from "../terminati
 import { detectExemptOvertime } from "../us/exempt-overtime";
 import { detectMatchGaps, retirementSidesOf } from "../us/retirement-match";
 import { smallestUnit } from "../money";
-import { detectPartPeriodPay, workingDayShare } from "../part-period";
+import { detectPartPeriodPay, isPartPeriod, workingDayShare } from "../part-period";
 import type { EmployeeFlag, EmployeeSlotRow, EmployeeSnapshotRow } from "./types";
 
 /**
@@ -577,8 +577,24 @@ export function buildEmployeeFlags(opts: BuildEmployeeFlagsOptions): EmployeeFla
          * The window ends **before** `previous`, because the detector adds the
          * previous period's own base as the first sample itself.
          */
-        basePayHistory: historyOf(paid, i, "base_salary"),
+        basePayHistory: historyOf(paid, i, "base_salary", { excludePartPeriods: true }),
         variablePayHistory: historyOf(paid, i, "bonus_commission"),
+        /**
+         * **The previous slot's window, and deliberately not the current
+         * one.**
+         *
+         * `checkDuplicatePayment` reads it to keep a part period out of its
+         * median sample: `historyOf` above excludes part periods from the
+         * history, but the previous side joins that sample inside the
+         * detector, so without this a starter whose *previous* slot is their
+         * short first month still reaches a false critical.
+         *
+         * The detector's own part-period rule needs **both** windows and so
+         * stays dormant, which is what this file wants: it raises
+         * `part_period_overpaid` itself, over the whole series, and a second
+         * pairwise copy would report one short month twice.
+         */
+        previousPeriod: { start: previous.slot.start, end: previous.slot.end },
       },
     );
 
@@ -615,12 +631,34 @@ export const CRITICAL_LIST_FLAGS: readonly string[] = ["net_exceeds_gross", "neg
  * `duplicate` slots are left out: a slot holding two rows is summed, so its
  * base is itself a doubling, and putting it in the sample would raise the
  * median by half a month and hide the very thing the median is there to find.
+ *
+ * `excludePartPeriods` additionally drops a slot holding the person's hire or
+ * termination date, and the spell's own first slot. Only the base-pay sample
+ * asks for it: that sample feeds a median the current month is tested against
+ * as an exact multiple, so a fraction of a month's pay in it produces a
+ * critical on an ordinary starter. The variable-pay sample is read for a
+ * largest-so-far comparison instead, where a short month is simply a small
+ * number and distorts nothing.
+ *
+ * `paid` is already restricted to the current employment spell, so `i === 0`
+ * is that spell's first slot — a hire date earlier than the first uploaded
+ * period leaves no date inside any window to find, and the slot is a part
+ * period all the same.
  */
-function historyOf(paid: readonly EmployeeSlotRow[], index: number, category: Category): number[] {
+function historyOf(
+  paid: readonly EmployeeSlotRow[],
+  index: number,
+  category: Category,
+  opts: { excludePartPeriods?: boolean } = {},
+): number[] {
   const history: number[] = [];
   for (let i = index - 2; i >= 0 && history.length < 6; i--) {
     const slot = paid[i];
     if (!slot || slot.kind === "duplicate") continue;
+    if (opts.excludePartPeriods) {
+      if (i === 0) continue;
+      if (isPartPeriod({ start: slot.slot.start, end: slot.slot.end }, slot)) continue;
+    }
     history.push(slot.byCategory[category] ?? 0);
   }
   return history.reverse();

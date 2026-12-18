@@ -125,6 +125,39 @@ export interface EmploymentDates {
   terminationDate?: string | null;
 }
 
+/**
+ * Whether a date falls inside a period, both ends included.
+ *
+ * ISO-8601 strings compare correctly as strings, which is why nothing here
+ * parses a `Date`: a `Date` would bring a timezone to a question that has
+ * none, and the register's dates are days rather than instants.
+ */
+export function dateInPeriod(date: string | null | undefined, period: PeriodWindow): boolean {
+  if (date === null || date === undefined) return false;
+  return date >= period.start && date <= period.end;
+}
+
+/**
+ * **Does this period hold either end of this person's employment?**
+ *
+ * The cheap half of `workingDayShare`, exported because three callers need the
+ * question answered without the arithmetic: a part period is not a sample.
+ *
+ * `checkDuplicatePayment` takes a median of a person's earlier base pay and
+ * asks whether this month is exactly twice it. A starter's first part month
+ * belongs to no such series — it is a fraction of a month's pay, not a
+ * month's pay — and leaving it in is how a new starter became a critical.
+ * A starter hired on the 29th of August has 2 working days in August and 21
+ * in September, which sum to October's 23: October then sits at exactly twice
+ * the median of a two-sample series whose median was the mean of a part month
+ * and a full one.
+ *
+ * A period holding a termination date is the same thing at the other end.
+ */
+export function isPartPeriod(period: PeriodWindow, dates: EmploymentDates): boolean {
+  return dateInPeriod(dates.hireDate, period) || dateInPeriod(dates.terminationDate, period);
+}
+
 export interface WorkingDayShare {
   /** Working days the employee was employed for, inside the period. */
   employedDays: number;
@@ -153,8 +186,8 @@ export function workingDayShare(
 ): WorkingDayShare | null {
   const hired = dates.hireDate ?? null;
   const left = dates.terminationDate ?? null;
-  const hiredInside = hired !== null && hired >= period.start && hired <= period.end;
-  const leftInside = left !== null && left >= period.start && left <= period.end;
+  const hiredInside = dateInPeriod(hired, period);
+  const leftInside = dateInPeriod(left, period);
   if (!hiredInside && !leftInside) return null;
 
   const periodDays = countWorkingDays(period.start, period.end, holidays);

@@ -681,3 +681,99 @@ describe("PR 5.7: the rate, the pay, or the duplicate", () => {
     expect(types(flags)).not.toContain("possible_duplicate_payment");
   });
 });
+
+/**
+ * **A part period must not count towards "exactly twice the usual".**
+ *
+ * The median the duplicate rule tests against is a median of *months*. A
+ * starter's first short month is a fraction of one, and leaving it in is how
+ * an ordinary new starter reached a critical: two working days in the first
+ * month and twenty-one in the second sum to the twenty-three of the third, so
+ * the third is exactly twice their mean.
+ *
+ * The callers keep part periods out of `basePayHistory`; this file keeps them
+ * out of the previous side, which joins the sample inside the detector.
+ */
+describe("checkDuplicatePayment: a part period is not a sample", () => {
+  const september = { start: "2024-09-01", end: "2024-09-30" };
+  const october = { start: "2024-10-01", end: "2024-10-31" };
+
+  /** 21 of 23 days in the previous month, then a full month at the same rate. */
+  const partPrevious = { Salary: 2100 };
+  const fullCurrent = { Salary: 2300 };
+
+  const pairOf = (current: Record<string, number>, previous: Record<string, number>) =>
+    makeComparison({ currentComponents: current, previousComponents: previous });
+
+  it("stays silent when the previous period holds the hire date", () => {
+    // Sample without the exclusion: [2100, 2500] -> median 2300, and the
+    // current month is 2300. Exactly 1x is no multiple, so make the arithmetic
+    // the real one: the part month plus the full month equals this month.
+    const current = { Salary: 4600 };
+    const flags = detectAnomalies(
+      { ...rec(current, 4600, 3600), fte: 1, hireDate: "2024-09-10" },
+      { ...rec(partPrevious, 2100, 1700), fte: 1, hireDate: "2024-09-10" },
+      pairOf(current, partPrevious),
+      {
+        basePayHistory: [2500],
+        currentPeriod: october,
+        previousPeriod: september,
+      },
+    );
+
+    // [2100 (part, excluded), 2500] -> one sample -> the rule does not fire.
+    expect(types(flags)).not.toContain("possible_duplicate_payment");
+
+    /**
+     * **And the same inputs without the window still fire**, which is what
+     * makes the assertion above mean something. Without this, a later change
+     * that silenced the rule for an unrelated reason would leave the test
+     * green while proving nothing.
+     */
+    const unguarded = detectAnomalies(
+      { ...rec(current, 4600, 3600), fte: 1, hireDate: "2024-09-10" },
+      { ...rec(partPrevious, 2100, 1700), fte: 1, hireDate: "2024-09-10" },
+      pairOf(current, partPrevious),
+      { basePayHistory: [2500] },
+    );
+    // [2100, 2500] -> median 2300 -> 4,600 is exactly 2x it.
+    expect(types(unguarded)).toContain("possible_duplicate_payment");
+  });
+
+  it("still raises the critical on a genuine doubling after full periods", () => {
+    // The same shape with nothing short in it: three full periods behind a
+    // month paid twice. The exclusion must not have blunted the rule.
+    const current = { Salary: 5000 };
+    const previous = { Salary: 2500 };
+    const flags = detectAnomalies(
+      { ...rec(current, 5000, 4000), fte: 1, hireDate: "2021-03-01" },
+      { ...rec(previous, 2500, 2000), fte: 1, hireDate: "2021-03-01" },
+      pairOf(current, previous),
+      {
+        basePayHistory: [2500, 2500, 2500],
+        currentPeriod: october,
+        previousPeriod: september,
+      },
+    );
+
+    const flag = flags.find((f) => f.type === "possible_duplicate_payment");
+    expect(flag?.severity).toBe("critical");
+    expect(flag?.description).toContain("exactly 2x");
+  });
+
+  it("keeps the previous side when no window says it is a part period", () => {
+    // A company that mapped no dates, or a caller that passes no windows, gets
+    // the rule exactly as it was. Stated so the contract is visible: the
+    // exclusion is evidence-driven, never inferred from a short-looking month.
+    const current = { Salary: 5000 };
+    const previous = { Salary: 2500 };
+    const flags = detectAnomalies(
+      { ...rec(current, 5000, 4000), fte: 1 },
+      { ...rec(previous, 2500, 2000), fte: 1 },
+      pairOf(current, previous),
+      { basePayHistory: [2500] },
+    );
+
+    expect(types(flags)).toContain("possible_duplicate_payment");
+  });
+});
