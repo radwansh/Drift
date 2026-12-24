@@ -2,7 +2,7 @@
 
 import { useMemo } from "react";
 import type { AnnualSummary } from "@saas/payroll-core";
-import { Panel } from "@/components/cv";
+import { Notice, Panel } from "@/components/cv";
 import { Skeleton } from "@/components/ui/skeleton";
 import {
   Table,
@@ -121,6 +121,29 @@ export function AnnualBridge({ summary }: AnnualBridgeProps) {
       description="Where gross pay goes, to date. Totals start at zero; deductions step down from gross and employer costs step up."
     >
       <div className="flex flex-col gap-6">
+        {/*
+          **Why every line below is measured against a zero gross.**
+
+          The balancing lines are `gross − mapped earnings` and
+          `gross − net − deductions`. With gross and net at zero they become
+          the negated earnings and the negated deductions, which is arithmetic
+          working perfectly and saying nothing a reader can use: an Australian
+          year reported an earnings balance of −31,888,929.43, which is simply
+          its whole earnings total with a minus sign.
+
+          The numbers stay rather than being blanked. They are all true, and
+          the 31.9m is the one fact worth keeping on screen — it says the
+          components *did* load, so only the two total columns are missing.
+          What was absent was the sentence explaining them.
+        */}
+        {summary.bridge.actual.gross === 0 && summary.bridge.actual.earningsBalance !== 0 && (
+          <Notice tone="warning" title="No gross or net pay is mapped for this year">
+            The earnings and deductions below loaded correctly, but no column on these periods is
+            mapped as gross or net pay, so both read zero. The two balancing lines are therefore
+            just those totals with the sign flipped, and the rates below cannot be worked out. Map
+            the register&rsquo;s gross and net columns and upload the periods again.
+          </Notice>
+        )}
         <Waterfall
           rows={waterfall}
           currency={currency}

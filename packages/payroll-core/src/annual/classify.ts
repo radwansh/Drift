@@ -453,6 +453,12 @@ function vocabulary(text: string): Set<string> {
 const TOTAL_PATTERNS: readonly RegExp[] = [
   /\bgross\b/,
   /\bnet\b/,
+  // The British and Australian spelling. Without it `Nett Pay` missed every
+  // total pattern, fell through the cascade to the base rule on the word
+  // "pay", and was booked as `base_salary` — the register's net total added
+  // to its own earnings, which doubles the payroll and breaks identity 1 by
+  // the whole of net. Found while wiring up `totalColumnSide`.
+  /\bnett\b/,
   /\btotal\b/,
   /\btotals\b/,
   /\bsubtotal\b/,
@@ -777,6 +783,105 @@ export function isTotalColumn(key: string): boolean {
   if (!text) return false;
   if (TOTAL_EXCLUSIONS.some((r) => r.test(text))) return false;
   return TOTAL_PATTERNS.some((r) => r.test(text));
+}
+
+/**
+ * A total belonging to another period, or to a span rather than this run.
+ *
+ * Refused outright below. Storing a year-to-date gross as the period's gross
+ * overstates every figure in the product, which is a worse failure than the
+ * zero this whole function exists to fix.
+ */
+const TOTAL_SPAN_QUALIFIERS: readonly RegExp[] = [
+  /\bytd\b/,
+  /\bmtd\b/,
+  /\bqtd\b/,
+  /\bftd\b/,
+  /\b(year|month|quarter|period) to date\b/,
+  /\bto date\b/,
+  /\bcumulative\b/,
+  /\bprior\b/,
+  /\bprevious\b/,
+  /\blast (period|month|year|run)\b/,
+  /\bopening\b/,
+  /\bclosing\b/,
+  /\bbrought forward\b/,
+  /\bcarried forward\b/,
+];
+
+/** A movement in a total is not the total. */
+const TOTAL_IDENTITY_EXCLUSIONS: readonly RegExp[] = [
+  /\bmovement\b/,
+  /\bchange\b/,
+  /\bdifference\b/,
+  /\bvariance\b/,
+  /\bgross up\b/,
+  /\bgrossup\b/,
+];
+
+const GROSS_IDENTITY_PATTERNS: readonly RegExp[] = [/\bgross\b/, /salaire brut/, /\bbrut\b/];
+
+const NET_IDENTITY_PATTERNS: readonly RegExp[] = [
+  /\bnet\b/,
+  /\bnett\b/,
+  /\btake home\b/,
+  /net a payer/,
+  /salaire net/,
+];
+
+/**
+ * Which identity a total column states: the register's **gross**, its **net**,
+ * or neither.
+ *
+ * `isTotalColumn` answers "is this a total, and therefore not a component?" —
+ * the question that keeps `Gross Earnings` out of the earnings sum. This
+ * answers the half nobody was asking: *which* total it is, so the upload can
+ * store it as `gross_salary` / `net_salary` rather than discard it.
+ *
+ * Those two halves were split across three places that did not talk to each
+ * other. This classifier knew `Gross Earnings` was a total and returned
+ * `ignore`; `suggestColumnRole` has no role for gross or net at all
+ * (`SNAPSHOT_FIELDS` is hire date, termination date and FTE); and the upload
+ * wizard detected them from a table of six literal strings, which
+ * `Gross Earnings` and `Net Pay` are not among. So an Australian register
+ * imported with gross 0 and net 0 on every row and no error of any kind: the
+ * comparison called all 1,030 matched people "unchanged", and the Dashboard's
+ * pay-run-cost card showed employer super alone under the label "gross plus
+ * employer costs".
+ *
+ * Deliberately narrower than `isTotalColumn`, in three ways:
+ *
+ * - **A total of something else is not an identity.** `Total Deductions` and
+ *   `Total Employer Cost` are totals, and stay ignored; neither is this
+ *   period's gross or net.
+ * - **A total of another period is not this period's** — see
+ *   `TOTAL_SPAN_QUALIFIERS`.
+ * - **Ambiguity is refused, not guessed.** `Gross to Net` names both sides, so
+ *   it names neither.
+ *
+ * `Take Home Pay` is claimed here even though `isTotalColumn` is false for it:
+ * it is ignored one rule later, by `IGNORE_AGGREGATE_PATTERNS`. Which rule
+ * ignores a column is not the invariant that matters. This is: **a key is only
+ * ever claimed when `classifyComponent` already refuses it as a pay
+ * component**, enforced on the last line rather than left to the tests, so no
+ * widening of the patterns above can quietly take an earning out of the
+ * bridge.
+ */
+export function totalColumnSide(key: string): "gross" | "net" | null {
+  const text = normalize(key);
+  if (!text) return null;
+  if (TOTAL_EXCLUSIONS.some((r) => r.test(text))) return null;
+  if (TOTAL_SPAN_QUALIFIERS.some((r) => r.test(text))) return null;
+  if (TOTAL_IDENTITY_EXCLUSIONS.some((r) => r.test(text))) return null;
+
+  const gross = GROSS_IDENTITY_PATTERNS.some((r) => r.test(text));
+  const net = NET_IDENTITY_PATTERNS.some((r) => r.test(text));
+  // Neither, or both: not an identity either way.
+  if (gross === net) return null;
+
+  if (classifyComponentWithReason(key).category !== "ignore") return null;
+
+  return gross ? "gross" : "net";
 }
 
 /** Side markers written as a standalone token rather than a word. */

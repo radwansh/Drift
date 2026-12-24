@@ -235,6 +235,22 @@ export interface AggregatedSummary {
   /** Gross, for anything costing the payroll rather than paying it. */
   totalGross: PeriodTotal;
   /**
+   * **Gross and net are zero on both sides, and the register still holds pay.**
+   *
+   * Not a rounding artefact and not a quiet month: it means the register's own
+   * total columns never reached `employee_snapshots`, so every figure built on
+   * gross or net is zero while the components are intact. A screen that reads
+   * gross or net must say so rather than print the number — the failure this
+   * exists for did not look like a failure. An Australian register's
+   * pay-run-cost card read `AUD 1,124,666.80` under the label "gross plus
+   * employer costs" when that figure was the employer superannuation alone,
+   * and the real gross was `11,312,550.04`.
+   *
+   * Optional, so every stored summary written before this flag existed still
+   * parses. Absent means "not measured", never "checked and fine".
+   */
+  grossNetUnmapped?: boolean;
+  /**
    * **Every employer cost on the register** (review PR 9.2), summed from the
    * components in `EMPLOYER_COST_CATEGORIES`.
    *

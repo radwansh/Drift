@@ -1,6 +1,7 @@
 import { describe, it, expect } from "vitest";
 import {
   suggestColumnRole,
+  suggestIdentityRole,
   readDateColumn,
   readFteColumn,
   readDimensionValue,
@@ -313,5 +314,87 @@ describe("suggestColumnRole", () => {
     // 'taux' is in plenty of rate columns. Only the narrower FTE phrases match.
     expect(suggestColumnRole("Taux de taxe")).toBeNull();
     expect(suggestColumnRole("Taux horaire")).toBeNull();
+  });
+});
+
+/**
+ * One vocabulary for the five identity columns.
+ *
+ * Before this, the upload wizard matched six literal strings and `@saas/ai`
+ * matched a different list, and neither asked the classifier — which already
+ * knew `Gross Earnings` was a total. The register below imported with gross 0
+ * and net 0 on every row.
+ */
+describe("suggestIdentityRole", () => {
+  it.each([
+    ["Employee ID", "employee_id"],
+    ["employee_id", "employee_id"],
+    ["Emp ID", "employee_id"],
+    ["Payroll Number", "employee_id"],
+    ["Employee Name", "employee_name"],
+    ["Full Name", "employee_name"],
+    ["Department", "department"],
+    ["Dept", "department"],
+    ["Gross Earnings", "gross_salary"],
+    ["Gross Pay", "gross_salary"],
+    ["Gross Salary", "gross_salary"],
+    ["Net Pay", "net_salary"],
+    ["Net Salary", "net_salary"],
+    ["Take Home Pay", "net_salary"],
+  ])("reads %s as %s", (header, role) => {
+    expect(suggestIdentityRole(header)).toBe(role);
+  });
+
+  it.each(["Base Pay", "Overtime (1.5x)", "PAYG Withholding", "Site Allowance", "Union Fee"])(
+    "leaves the pay component %s alone",
+    (header) => {
+      expect(suggestIdentityRole(header)).toBeNull();
+    },
+  );
+
+  /**
+   * A record role wins over the identity vocabulary: a date column reaching
+   * the money totals would put a nine-digit number on the gross line.
+   */
+  it.each(["Start Date", "Termination Date", "FTE", "Site", "Job Title", "Contract Type"])(
+    "leaves the record column %s to suggestColumnRole",
+    (header) => {
+      expect(suggestIdentityRole(header, { australian: true })).toBeNull();
+    },
+  );
+
+  it("refuses a year-to-date total", () => {
+    expect(suggestIdentityRole("Gross Earnings YTD")).toBeNull();
+  });
+
+  /**
+   * The whole register this was found on: exactly five identities, each on the
+   * right column, across 42 headers.
+   */
+  it("finds the five identities of a real Australian construction register", () => {
+    const headers =
+      "Employee ID,Full Name,Department,Site,Job Title,Contract Type,Pay Type,Base Pay," +
+      "Casual Loading,Public Holiday Pay,Inclement Weather Pay,Annual Leave,Personal Leave," +
+      "Long Service Leave,Annual Leave Loading,Overtime (1.5x),Overtime (2.0x),Industry Allowance," +
+      "Site Allowance,Tool Allowance,Leading Hand Allowance,Travel Allowance," +
+      "Meal Allowance (Overtime),Living Away From Home Allowance,Performance Bonus," +
+      "Project Completion Bonus,Unused Annual Leave on Termination," +
+      "Annual Leave Loading on Termination,Payment in Lieu of Notice,Redundancy Payment," +
+      "Gross Earnings,PAYG Withholding,Salary Sacrifice (Superannuation),Union Fee," +
+      "Child Support Deduction,Net Pay,Superannuation Guarantee Contribution,Base Hours," +
+      "Overtime Hours,FTE,Start Date,Termination Date";
+
+    const found = headers
+      .split(",")
+      .map((h) => [h, suggestIdentityRole(h, { australian: true })] as const)
+      .filter(([, role]) => role !== null);
+
+    expect(found).toEqual([
+      ["Employee ID", "employee_id"],
+      ["Full Name", "employee_name"],
+      ["Department", "department"],
+      ["Gross Earnings", "gross_salary"],
+      ["Net Pay", "net_salary"],
+    ]);
   });
 });

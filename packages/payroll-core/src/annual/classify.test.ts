@@ -4,6 +4,7 @@ import {
   classifyComponent,
   classifyComponentWithReason,
   isTotalColumn,
+  totalColumnSide,
   openQuestionsFor,
 } from "./classify";
 import type { Category } from "./types";
@@ -536,5 +537,118 @@ describe("ALL_CATEGORIES", () => {
         expect(ALL_CATEGORIES).toContain(category);
       }
     }
+  });
+});
+
+/**
+ * `totalColumnSide` — which identity a total column states.
+ *
+ * The Tidewell incident: an Australian register whose totals are named
+ * `Gross Earnings` and `Net Pay` imported with gross 0 and net 0 on every
+ * row, because the only thing that recognised a gross column was a table of
+ * six literal strings in the upload wizard.
+ */
+describe("totalColumnSide", () => {
+  const GROSS = ["Gross Earnings", "Gross Pay", "Gross Salary", "Total Gross", "Gross", "Salaire Brut"];
+  const NET = ["Net Pay", "Net Salary", "Nett Pay", "Take Home Pay", "Net", "Net A Payer"];
+
+  it.each(GROSS)("claims %s as the gross identity", (key) => {
+    expect(totalColumnSide(key)).toBe("gross");
+  });
+
+  it.each(NET)("claims %s as the net identity", (key) => {
+    expect(totalColumnSide(key)).toBe("net");
+  });
+
+  it.each(["Total Deductions", "Total Employer Cost", "Grand Total", "Subtotal", "Total Hours"])(
+    "does not claim %s, a total of something that is neither side",
+    (key) => {
+      expect(totalColumnSide(key)).toBeNull();
+    },
+  );
+
+  it.each([
+    "Gross Earnings YTD",
+    "YTD Gross",
+    "Net Pay Year To Date",
+    "Cumulative Gross",
+    "Prior Period Net",
+    "Gross Pay Last Period",
+  ])("refuses %s, which totals another span", (key) => {
+    expect(totalColumnSide(key)).toBeNull();
+  });
+
+  it.each(["Net Movement", "Net Change", "Gross Variance", "Gross Up", "Gross Salary Adjustment", "Net Arrears"])(
+    "refuses %s, a movement or a correction rather than the total",
+    (key) => {
+      expect(totalColumnSide(key)).toBeNull();
+    },
+  );
+
+  it("refuses a header that names both sides", () => {
+    expect(totalColumnSide("Gross to Net")).toBeNull();
+  });
+
+  it.each([
+    "Base Pay",
+    "Overtime (1.5x)",
+    "PAYG Withholding",
+    "Annual Leave",
+    "Superannuation Guarantee Contribution",
+    "Site Allowance",
+  ])("does not claim the pay component %s", (key) => {
+    expect(totalColumnSide(key)).toBeNull();
+  });
+
+  /**
+   * The invariant the function enforces on its own last line, asserted here
+   * too: widening the patterns can never take a real earning or deduction out
+   * of the bridge, because a claimed key is always one the classifier already
+   * refuses as a component.
+   */
+  it("only ever claims a column the classifier already refuses as a component", () => {
+    for (const key of [...GROSS, ...NET]) {
+      expect(classifyComponent(key)).toBe("ignore");
+    }
+  });
+
+  /**
+   * `Nett Pay` missed every total pattern, reached the base rule on the word
+   * "pay", and was booked as `base_salary` — the net total counted as an
+   * earning, which doubles the payroll.
+   */
+  it("reads Nett Pay as a total rather than as base salary", () => {
+    expect(classifyComponent("Nett Pay")).toBe("ignore");
+    expect(isTotalColumn("Nett Pay")).toBe(true);
+  });
+
+  /**
+   * The regression test that matters: the real 42 headers of the Australian
+   * construction register this was found on. Exactly two are identities, and
+   * nothing else in a register full of allowances, loadings, leave kinds and
+   * termination lines is mistaken for one.
+   */
+  it("claims exactly two identities across a real Australian construction register", () => {
+    const headers =
+      "Employee ID,Full Name,Department,Site,Job Title,Contract Type,Pay Type,Base Pay," +
+      "Casual Loading,Public Holiday Pay,Inclement Weather Pay,Annual Leave,Personal Leave," +
+      "Long Service Leave,Annual Leave Loading,Overtime (1.5x),Overtime (2.0x),Industry Allowance," +
+      "Site Allowance,Tool Allowance,Leading Hand Allowance,Travel Allowance," +
+      "Meal Allowance (Overtime),Living Away From Home Allowance,Performance Bonus," +
+      "Project Completion Bonus,Unused Annual Leave on Termination," +
+      "Annual Leave Loading on Termination,Payment in Lieu of Notice,Redundancy Payment," +
+      "Gross Earnings,PAYG Withholding,Salary Sacrifice (Superannuation),Union Fee," +
+      "Child Support Deduction,Net Pay,Superannuation Guarantee Contribution,Base Hours," +
+      "Overtime Hours,FTE,Start Date,Termination Date";
+
+    const claimed = headers
+      .split(",")
+      .map((h) => [h, totalColumnSide(h)] as const)
+      .filter(([, side]) => side !== null);
+
+    expect(claimed).toEqual([
+      ["Gross Earnings", "gross"],
+      ["Net Pay", "net"],
+    ]);
   });
 });

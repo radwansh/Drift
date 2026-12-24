@@ -11,6 +11,7 @@ import {
   detectPaidAfterTermination,
   detectExemptOvertime,
   classifyComponent,
+  totalColumnSide,
   minorUnits,
   isSnapshotField,
   isPeriodField,
@@ -398,6 +399,17 @@ export function validateRows(
     });
   }
 
+  /**
+   * Both identities or no reconciliation: the two sums are statements *about*
+   * gross and net, so there is nothing to state without them.
+   *
+   * This skip is safe **only because the identity gate below makes an unmapped
+   * total column an error**, so a register that has a gross column and did not
+   * map it never reaches here. Before that gate it was the hole in the floor:
+   * the one check that would catch an unmapped gross was switched off by the
+   * unmapped gross, the panel said "Not checked", and a register imported with
+   * gross 0 on every row. Do not relax the gate and leave this as it is.
+   */
   const registerRows =
     grossMapping && netMapping
       ? reconcileRows(rows, mappings, grossMapping, netMapping, textColumnSet)
@@ -571,6 +583,56 @@ export function validateRows(
     }
   }
 
+  /**
+   * **The register's own two totals have to be mapped.**
+   *
+   * Every gross and net check above sits inside `if (grossMapping)` /
+   * `if (netMapping)`, and `reconcileRows` is skipped outright when either
+   * is absent — so the one gate that would catch an unmapped gross is
+   * switched off by the very thing it would catch. `processUpload` then
+   * stores `grossMapping ? … : 0`, and the register lands with gross 0 and
+   * net 0 on every row.
+   *
+   * That is not a quiet failure. An Australian construction register of
+   * 1,084 people imported this way: the comparison called all 1,030 matched
+   * people unchanged, and the Dashboard card labelled `gross plus employer
+   * costs` showed the employer super alone — a believable seven-figure
+   * number that omitted every dollar of pay.
+   *
+   * An **error** when the file carries a column the classifier can name,
+   * on the precedent the duplicate-ID check sets above: the register is what
+   * has to be corrected, so the gate is at the door. A warning would have
+   * been scrolled past exactly as the missing mapping was.
+   *
+   * A **warning** when it carries no such column, because a register of
+   * components with no total line is a real shape and refusing it would
+   * block an admin who has nothing to map.
+   */
+  for (const side of ["gross", "net"] as const) {
+    const mapped = side === "gross" ? grossMapping : netMapping;
+    if (mapped) continue;
+
+    const candidate = mappings.find((m) => totalColumnSide(m.sourceColumn) === side);
+    const role = side === "gross" ? "gross pay" : "net pay";
+
+    if (candidate) {
+      errors.push({
+        column: candidate.sourceColumn,
+        message:
+          `${candidate.sourceColumn} looks like this register's ${role} total, but no column ` +
+          `is mapped as ${role}. Map it in the mapping step: without it every row imports ` +
+          `with ${side} 0, and the comparison reports no change for anybody.`,
+        severity: "error",
+      });
+    } else {
+      warnings.push({
+        message:
+          `No column is mapped as ${role}, so every row will import with ${side} 0. ` +
+          `Map the register's ${role} column if it has one.`,
+        severity: "warning",
+      });
+    }
+  }
   // The control total: what the admin ticks the register against. Clarivo's own
   // totals can only ever agree with themselves, so a line left blank means the
   // register was never checked against anything outside Clarivo — reported as

@@ -10,6 +10,7 @@
   },
   "dependencies": {
     "@saas/types": "workspace:*",
+    "@saas/payroll-core": "workspace:*",
     "@anthropic-ai/sdk": "^0.39.0",
     "zod": "^3.24.0"
   },

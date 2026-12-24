@@ -65,6 +65,13 @@ export function aggregateResults(
   let netCurrent = 0;
   let grossMissing = 0;
   let netMissing = 0;
+  /**
+   * Whether this register holds any money at all outside gross and net.
+   *
+   * Only ever compared against zero — see `grossNetUnmapped` below — so the
+   * magnitudes are summed as absolutes and never reported.
+   */
+  let componentMoney = 0;
 
   for (const r of results) {
     if (r.status === "increased") increased++;
@@ -87,10 +94,48 @@ export function aggregateResults(
       if (r.previousNet === null) netMissing++;
       else netPrevious += r.previousNet;
     }
+
+    // Stops at the first non-zero: this only ever answers "is there any", and
+    // a register of 1,500 people has no reason to be summed for a boolean.
+    if (componentMoney === 0) {
+      for (const d of r.componentDeltas) {
+        componentMoney += Math.abs(d.currentValue ?? 0) + Math.abs(d.previousValue ?? 0);
+        if (componentMoney > 0) break;
+      }
+    }
   }
 
   const totalNet = periodTotal(netPrevious, netCurrent, round);
   const totalGross = periodTotal(grossPrevious, grossCurrent, round);
+
+  /**
+   * **The register has pay in it, and no gross or net.**
+   *
+   * The last line of defence against the Tidewell failure, and the reason it
+   * is an assertion about the data rather than one more validation rule: by
+   * the time a comparison is being aggregated the upload is long past, and
+   * every gate it should have tripped is behind it.
+   *
+   * What happened without it. A register whose totals are named
+   * `Gross Earnings` and `Net Pay` had neither recognised, so every row
+   * imported with gross 0 and net 0 while its components came through intact.
+   * Nothing was empty and nothing errored. The status classifier reads net, so
+   * all 1,030 matched people were "unchanged", "employees affected" was 0, and
+   * largest increase and decrease were both "None" — and the pay-run-cost card
+   * showed the employer superannuation on its own, 1,124,666.80, under the
+   * label "gross plus employer costs", against a real gross of 11,312,550.04.
+   *
+   * That is the shape worth catching: not a zero a reader would distrust, but
+   * a plausible figure that is not what its label says. Both sides are tested,
+   * because one period legitimately having no pay is a shutdown month, not a
+   * mapping fault.
+   */
+  const grossNetUnmapped =
+    grossCurrent === 0 &&
+    grossPrevious === 0 &&
+    netCurrent === 0 &&
+    netPrevious === 0 &&
+    componentMoney > 0;
 
   /**
    * **What the pay run costs the employer** (review PR 9.2).
@@ -194,6 +239,7 @@ export function aggregateResults(
     },
     totalNet,
     totalGross,
+    grossNetUnmapped,
     totalEmployerCosts,
     totalEmploymentCost,
     increasesTotal: round(increasesTotal),

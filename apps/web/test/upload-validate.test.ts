@@ -105,3 +105,106 @@ describe("validateRows - a duplicate employee ID is an error, not a warning", ()
     expect(result.warnings.map((w) => w.message)).toEqual(["Negative net salary value"]);
   });
 });
+
+/**
+ * **The register's own total columns have to be mapped.**
+ *
+ * An Australian construction register names its totals `Gross Earnings` and
+ * `Net Pay`. The upload wizard recognised gross and net from a table of six
+ * literal strings, so neither was flagged; `processUpload` stores
+ * `grossMapping ? … : 0`; and every gross and net check in `validateRows` sits
+ * inside `if (grossMapping)`. The file imported with no errors at all, 1,084
+ * rows deep, with gross 0 and net 0 on every one of them.
+ */
+const col = (sourceColumn: string, over: Partial<Record<string, unknown>> = {}) => ({
+  sourceColumn,
+  mappedComponent: "",
+  isEmployeeId: false,
+  isEmployeeName: false,
+  isDepartment: false,
+  isGrossSalary: false,
+  isNetSalary: false,
+  ...over,
+});
+
+// Balanced to the cent, as a real register is: the earnings add up to
+// Gross Earnings, and gross minus PAYG equals Net Pay. An unbalanced fixture
+// would be refused by the reconciliation gate instead, which is a different
+// test.
+const AU_ROW = {
+  "Employee ID": "TW-100001",
+  "Base Pay": "8913.43",
+  "Overtime (1.5x)": "1588.87",
+  "Gross Earnings": "10502.30",
+  "PAYG Withholding": "2593.00",
+  "Net Pay": "7909.30",
+};
+
+describe("validateRows - an unmapped total column is refused", () => {
+  const auColumns = (over: { gross?: boolean; net?: boolean } = {}) => [
+    col("Employee ID", { isEmployeeId: true }),
+    col("Base Pay", { mappedComponent: "base_salary" }),
+    col("Overtime (1.5x)", { mappedComponent: "overtime" }),
+    col("Gross Earnings", over.gross ? { isGrossSalary: true } : { mappedComponent: "ignore" }),
+    col("PAYG Withholding", { mappedComponent: "income_tax" }),
+    col("Net Pay", over.net ? { isNetSalary: true } : { mappedComponent: "ignore" }),
+  ];
+
+  it("refuses the register that started this, naming both columns", () => {
+    const result = validateRows([AU_ROW], auColumns());
+
+    expect(result.valid, "a register with its totals unmapped must not import").toBe(false);
+
+    const messages = result.errors.map((e) => e.message);
+    expect(messages.some((m) => m.includes("Gross Earnings") && m.includes("gross pay"))).toBe(true);
+    expect(messages.some((m) => m.includes("Net Pay") && m.includes("net pay"))).toBe(true);
+  });
+
+  it("names the column rather than describing the problem in the abstract", () => {
+    const result = validateRows([AU_ROW], auColumns({ net: true }));
+    const error = result.errors.find((e) => e.column === "Gross Earnings");
+
+    expect(error).toBeDefined();
+    expect(error?.severity).toBe("error");
+    // The admin has to know which of forty headings to go and map.
+    expect(error?.message).toContain("Gross Earnings");
+  });
+
+  it("accepts the same register once both are mapped", () => {
+    const result = validateRows([AU_ROW], auColumns({ gross: true, net: true }));
+
+    expect(result.valid).toBe(true);
+    expect(result.errors).toHaveLength(0);
+    expect(result.totalGross).toBeCloseTo(10502.3, 2);
+    expect(result.totalNet).toBeCloseTo(7909.3, 2);
+  });
+
+  /**
+   * A register of components with no total line is a real shape, and refusing
+   * it would block an admin who has nothing to map. Still said out loud,
+   * because every figure built on gross or net will be zero.
+   */
+  it("warns rather than refuses when the file has no total column to map", () => {
+    const result = validateRows(
+      [{ "Employee ID": "E1", "Base Pay": "1000" }],
+      [col("Employee ID", { isEmployeeId: true }), col("Base Pay", { mappedComponent: "base_salary" })],
+    );
+
+    expect(result.valid, "a register with no total column at all is still importable").toBe(true);
+    expect(result.errors).toHaveLength(0);
+    expect(result.warnings.filter((w) => w.message.includes("gross pay"))).toHaveLength(1);
+    expect(result.warnings.filter((w) => w.message.includes("net pay"))).toHaveLength(1);
+  });
+
+  /**
+   * The reconciliation gate is skipped when either identity is missing, which
+   * is why the identity gate has to be an error: with both switched off there
+   * was nothing left to catch the register.
+   */
+  it("does not silently report a clean reconciliation when the totals are missing", () => {
+    const result = validateRows([AU_ROW], auColumns());
+
+    expect(result.reconciliation, "no identities means no reconciliation to report").toBeNull();
+    expect(result.valid).toBe(false);
+  });
+});

@@ -228,16 +228,43 @@ export const comparisonsRouter = router({
       }
 
       /**
-       * The company currency, as step 8b specifies — one currency per tenant,
-       * so there is nothing to choose between.
+       * **Which currency this comparison is in**, and the check that used to
+       * be only a comment here.
        *
-       * The two periods also carry a `currencyCode` each, and nothing checks
-       * that they agree with each other or with this one. Two periods in
-       * different currencies make the variance meaningless, not merely
-       * mislabelled, so that is a check and not a formatting question;
-       * recorded as a finding rather than guessed at here.
+       * Step 8b says one currency per tenant, so this read
+       * `company?.currencyCode` and nothing looked at what the two periods
+       * actually carry. They can disagree, and they did: every path in the
+       * upload modal sent a hardcoded `"USD"`, so an Australian company's
+       * registers were all stored as USD. The Dashboard then read the company
+       * and said AUD while the annual view read the periods and said USD —
+       * one register, two currencies, on two screens.
+       *
+       * Two answers, because the two mismatches are not the same problem:
+       *
+       * - **The periods disagree with each other** — refused. Adding one
+       *   currency to another is meaningless rather than mislabelled, and no
+       *   label can rescue it. The message names which period holds which, so
+       *   the admin knows which upload to correct.
+       * - **The periods agree but differ from the company** — the periods
+       *   win, and nothing is refused. This is the legacy shape above: the
+       *   money is what it is, only the company's label disagrees, and
+       *   refusing would lock a tenant out of their own payroll to fix a
+       *   caption. Taking the periods' currency also makes this screen agree
+       *   with the annual view, which already prefers what the periods carry.
+       *   (The plan this came from said to refuse both; refusing the second
+       *   would have bricked the company that found the bug.)
        */
-      const currency = company?.currencyCode ?? "USD";
+      if (currentPeriod.currencyCode !== previousPeriod.currencyCode) {
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message:
+            `The period ending ${currentPeriod.periodEnd} is in ${currentPeriod.currencyCode} ` +
+            `and the one ending ${previousPeriod.periodEnd} is in ${previousPeriod.currencyCode}. ` +
+            `A variance across two currencies is not a number. Re-upload whichever register ` +
+            `carries the wrong one.`,
+        });
+      }
+      const currency = currentPeriod.currencyCode ?? company?.currencyCode ?? "USD";
 
       /**
        * The company's own mapping first, the shared classifier second — the
