@@ -90,6 +90,7 @@ function fillFor(kind: Kind): { fill: string; stroke?: string; dash?: boolean } 
  */
 function MissingOutline({
   kinds = [],
+  values = [],
   x = 0,
   y = 0,
   width = 0,
@@ -97,26 +98,64 @@ function MissingOutline({
   index = 0,
 }: {
   kinds?: readonly Kind[];
+  values?: readonly number[];
   x?: number;
   y?: number;
   width?: number;
   height?: number;
   index?: number;
 }) {
-  if (kinds[index] !== "missing") return null;
   if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return null;
-  return (
-    <rect
-      x={x}
-      y={y}
-      width={width}
-      height={height}
-      fill={`url(#${MISSING_HATCH})`}
-      stroke={CHART.axis}
-      strokeWidth={1}
-      strokeDasharray="3 3"
-    />
-  );
+  const kind = kinds[index];
+
+  if (kind === "missing") {
+    return (
+      <rect
+        x={x}
+        y={y}
+        width={width}
+        height={height}
+        fill={`url(#${MISSING_HATCH})`}
+        stroke={CHART.axis}
+        strokeWidth={1}
+        strokeDasharray="3 3"
+      />
+    );
+  }
+
+  /**
+   * **A period that really was zero, drawn as a period rather than as
+   * nothing.**
+   *
+   * The same hazard as the one above, from the other side. A `missing` slot
+   * gets a full-height mark precisely because a zero-height bar is invisible —
+   * but an `actual` slot whose value is zero is just as invisible, and the
+   * reader cannot tell "paid nothing" from "not in the chart".
+   *
+   * It stopped being hypothetical when a register imported with its gross and
+   * net columns unmapped: every actual period was zero on the default metric,
+   * so the only marks left on the chart were the hatched months nobody had
+   * uploaded. The chart read as though the uploaded months were the missing
+   * ones — exactly inverted.
+   *
+   * A baseline stub in the bar's own colour, so it reads as that bar at zero
+   * and not as a new kind of thing. Two pixels: enough to find, too small to
+   * mistake for a value.
+   */
+  if ((kind === "actual" || kind === "estimated") && values[index] === 0) {
+    const stub = Math.min(2, height);
+    return (
+      <rect
+        x={x}
+        y={y + height - stub}
+        width={width}
+        height={stub}
+        fill={kind === "actual" ? CHART.current : CHART.previous}
+      />
+    );
+  }
+
+  return null;
 }
 
 /**
@@ -221,6 +260,7 @@ export function AnnualPeriodsChart({ summary }: AnnualPeriodsChartProps) {
 
   const kindsPresent = useMemo(() => [...new Set(data.map((d) => d.kind))] as Kind[], [data]);
   const kinds = useMemo(() => data.map((d) => d.kind as Kind), [data]);
+  const values = useMemo(() => data.map((d) => d.value), [data]);
 
   return (
     <Panel
@@ -315,7 +355,7 @@ export function AnnualPeriodsChart({ summary }: AnnualPeriodsChartProps) {
                 radius={BAR_RADIUS_VERTICAL}
                 maxBarSize={48}
                 isAnimationActive={false}
-                background={<MissingOutline kinds={kinds} />}
+                background={<MissingOutline kinds={kinds} values={values} />}
               >
                 {data.map((d, i) => {
                   const style = fillFor(d.kind);

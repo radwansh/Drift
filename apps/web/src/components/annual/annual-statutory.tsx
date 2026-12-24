@@ -71,6 +71,18 @@ export function AnnualStatutory({ summary }: AnnualStatutoryProps) {
     );
   }
 
+  /**
+   * **A rate over a zero gross is not a rate.**
+   *
+   * Both cards below divide by gross, so when the register's gross column was
+   * never mapped they print an em dash under a caption reading "over gross" —
+   * correct, and indistinguishable from a year with no tax in it. The caption
+   * names the cause instead. `AnnualBridge` carries the full explanation and
+   * the remedy; this only has to stop the dash reading as a fact about the
+   * payroll.
+   */
+  const noGross = summary.bridge.actual.gross === 0;
+
   const cat = summary.categories.byCategory;
   const incomeTax = cat.income_tax ?? 0;
   const employeeSS = cat.social_security_employee ?? 0;
@@ -179,7 +191,9 @@ export function AnnualStatutory({ summary }: AnnualStatutoryProps) {
             <p className="m-0 mt-1 text-lg font-semibold leading-6 tabular-nums text-cv-ink">
               {formatPct(summary.statutory.effectiveTaxRate)}
             </p>
-            <p className="m-0 text-xs leading-4 text-cv-ink-subtle">Income tax over gross.</p>
+            <p className="m-0 text-xs leading-4 text-cv-ink-subtle">
+              {noGross ? "No gross is mapped, so this cannot be worked out." : "Income tax over gross."}
+            </p>
           </div>
           <div className="rounded-cv-lg border border-cv-line p-3">
             <p className="m-0 text-xs leading-4 text-cv-ink-subtle">Employer on-cost rate</p>
@@ -187,7 +201,9 @@ export function AnnualStatutory({ summary }: AnnualStatutoryProps) {
               {formatPct(summary.statutory.employerOnCostRate)}
             </p>
             <p className="m-0 text-xs leading-4 text-cv-ink-subtle">
-              Employer social security over gross.
+              {noGross
+                ? "No gross is mapped, so this cannot be worked out."
+                : "Employer social security over gross."}
             </p>
           </div>
         </div>

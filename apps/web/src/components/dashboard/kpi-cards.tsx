@@ -73,10 +73,27 @@ export function KpiCards({ summary, currency, previousLabel }: KpiCardsProps) {
           // up in one row.
           format: (absolute) => formatCurrency(absolute, currency),
         }}
-        caption={`Gross plus employer costs${vs} · net ${signedMoney(
-          net.absolute,
-          currency,
-        )} · gross ${signedMoney(gross.absolute, currency)}`}
+        /*
+          **The card stops claiming to be gross when there is no gross.**
+
+          With the register's total columns unmapped this read "Gross plus
+          employer costs · net 0.00 · gross 0.00" over the employer
+          superannuation alone — AUD 1,124,666.80 against a real gross of
+          11,312,550.04. The two zeroes in the caption were the only clue, and
+          they read as "nothing moved" rather than "nothing was loaded".
+
+          Naming the cause beats hiding the card: the figure is still the
+          employer cost, which is a true thing about the payroll, and an admin
+          who can see what is missing can go and map it.
+        */
+        caption={
+          summary.grossNetUnmapped
+            ? `Employer costs only${vs}. No column is mapped as gross or net pay, so gross and net read zero everywhere. Map them on the period and re-upload.`
+            : `Gross plus employer costs${vs} · net ${signedMoney(
+                net.absolute,
+                currency,
+              )} · gross ${signedMoney(gross.absolute, currency)}`
+        }
       />
       {/*
         **"Affected" is the people whose pay moved** (review PR 14.4).

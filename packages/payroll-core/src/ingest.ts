@@ -35,6 +35,8 @@ import {
   type PeriodField,
 } from "@saas/types";
 
+import { totalColumnSide } from "./annual/classify";
+
 export { SNAPSHOT_FIELDS, isSnapshotField, type SnapshotField };
 export { PERIOD_FIELDS, isPeriodField, type PeriodField };
 
@@ -549,5 +551,107 @@ export function suggestColumnRole(
     if (rule.unless?.some((word) => words.has(word))) continue;
     return rule.role;
   }
+  return null;
+}
+
+/* ------------------------------- identities ------------------------------- */
+
+/**
+ * The five columns that are facts about the row rather than pay: who the
+ * person is, and the register's own two totals.
+ *
+ * These are the `is*` booleans on a mapping, and they are the reason this
+ * function exists. They were detected in **two** places with two different
+ * vocabularies, and neither was shared with the classifier that already knew
+ * the answer:
+ *
+ * - the upload wizard matched a table of six literal strings — `"Employee ID"`,
+ *   `"Employee Name"`, `"Full Name"`, `"Department"`, `"Gross Salary"`,
+ *   `"Net Salary"` — so `Gross Earnings` and `Net Pay` were not identities, and
+ *   an Australian register imported with gross 0 and net 0 on every row;
+ * - `@saas/ai`'s `ROLE_KEYS` matched a different, wider list that *would* have
+ *   caught `Net Pay`, and was not the path the wizard used.
+ *
+ * One vocabulary now, and the gross/net half of it defers to
+ * `totalColumnSide`, so the question "is this the gross column?" has exactly
+ * one answer in this repo.
+ */
+export type IdentityRole =
+  | "employee_id"
+  | "employee_name"
+  | "department"
+  | "gross_salary"
+  | "net_salary";
+
+/**
+ * Whole normalised headers, not word rules: an identifier is a short, closed
+ * set of names, and a `words.has("name")` rule would claim `Fund Name` and
+ * `Job Name`. `normaliseHeader` folds punctuation and accents, so
+ * `Employee ID`, `employee_id` and `EMPLOYEE-ID` are one entry.
+ */
+const IDENTITY_HEADERS: Readonly<Record<string, IdentityRole>> = {
+  id: "employee_id",
+  code: "employee_id",
+  "employee code": "employee_id",
+  "staff code": "employee_id",
+  "payroll code": "employee_id",
+  "employee id": "employee_id",
+  employeeid: "employee_id",
+  "emp id": "employee_id",
+  empid: "employee_id",
+  "employee number": "employee_id",
+  "employee no": "employee_id",
+  "payroll id": "employee_id",
+  "payroll number": "employee_id",
+  "personnel no": "employee_id",
+  "personnel number": "employee_id",
+  "staff id": "employee_id",
+  "staff number": "employee_id",
+
+  "employee name": "employee_name",
+  employeename: "employee_name",
+  "full name": "employee_name",
+  fullname: "employee_name",
+  "staff name": "employee_name",
+
+  department: "department",
+  dept: "department",
+  "department name": "department",
+  "dept name": "department",
+};
+
+/**
+ * Which identity a header states, or `null` when it states none.
+ *
+ * Order matters. A record role wins first — `Termination Date` must not be
+ * read as a money total by a later rule — then the closed identifier set, then
+ * the two register totals.
+ *
+ * `context` is passed through to `suggestColumnRole` so the Australian
+ * vocabulary applies where it should; the identifier and total answers do not
+ * depend on it.
+ */
+export function suggestIdentityRole(
+  header: string,
+  context: ColumnRoleContext = {},
+): IdentityRole | null {
+  const normalised = normaliseHeader(header);
+  if (normalised.length === 0) return null;
+
+  // An identifier is a closed set of exact names, so it wins outright — the
+  // precedence step 9 documents, and the reason a company whose department
+  // column is also a dimension name still gets its department.
+  const identifier = IDENTITY_HEADERS[normalised];
+  if (identifier) return identifier;
+
+  // A date, an FTE or a dimension is not a total. The role rules claim those
+  // first, or `Termination Date` could reach the money rules below and put a
+  // nine-digit number on the gross line.
+  if (suggestColumnRole(header, context) !== null) return null;
+
+  const side = totalColumnSide(header);
+  if (side === "gross") return "gross_salary";
+  if (side === "net") return "net_salary";
+
   return null;
 }

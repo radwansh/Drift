@@ -518,3 +518,122 @@ describe("the money breakdown is money only", () => {
     expect(summary.quantityBreakdown).toEqual([]);
   });
 });
+
+/**
+ * **The register has pay in it, and no gross or net.**
+ *
+ * The last line of defence against the Tidewell failure. The upload wizard
+ * recognised gross and net from a table of six literal strings, so a register
+ * whose totals are named `Gross Earnings` and `Net Pay` imported with gross 0
+ * and net 0 on every row while the components came through intact.
+ *
+ * Nothing was empty and nothing errored, which is what made it dangerous: the
+ * pay-run-cost card showed the employer superannuation alone, 1,124,666.80,
+ * under the label "gross plus employer costs", against a real gross of
+ * 11,312,550.04.
+ */
+describe("aggregateResults - gross and net missing from a register that has pay", () => {
+  const withComponents = (id: string, previous: number, current: number): ComparisonOutput =>
+    makeComparison({
+      employeeExternalId: id,
+      status: "unchanged",
+      // The shape the failure produces: the totals never reached the snapshot,
+      // so both sides are zero, while the components are all present.
+      currentGross: 0,
+      previousGross: 0,
+      currentNet: 0,
+      previousNet: 0,
+      previousComponents: { base_salary: previous },
+      currentComponents: { base_salary: current },
+      componentDeltas: [
+        {
+          component: "base_salary",
+          previousValue: previous,
+          currentValue: current,
+          absoluteDiff: current - previous,
+          percentageDiff: null,
+        },
+      ],
+    });
+
+  it("raises the flag when every gross and net is zero and components hold money", () => {
+    const result = aggregateResults([
+      withComponents("1", 5000, 5200),
+      withComponents("2", 4000, 4000),
+    ]);
+
+    expect(result.grossNetUnmapped).toBe(true);
+    // The symptom it explains: nobody moved, because status is read off net.
+    expect(result.employeesAffected.increased).toBe(0);
+    expect(result.employeesAffected.decreased).toBe(0);
+  });
+
+  it("stays down for an ordinary register", () => {
+    const result = aggregateResults([
+      makeComparison({
+        employeeExternalId: "1",
+        status: "increased",
+        previousGross: 5000,
+        currentGross: 5500,
+        previousNet: 4000,
+        currentNet: 4400,
+        netDelta: 400,
+        previousComponents: { base_salary: 5000 },
+        currentComponents: { base_salary: 5500 },
+        componentDeltas: [
+          {
+            component: "base_salary",
+            previousValue: 5000,
+            currentValue: 5500,
+            absoluteDiff: 500,
+            percentageDiff: 10,
+          },
+        ],
+      }),
+    ]);
+
+    expect(result.grossNetUnmapped).toBe(false);
+  });
+
+  /**
+   * A register with nothing in it at all is empty, not misconfigured, and
+   * saying "your gross column is unmapped" about it would send an admin to
+   * fix a mapping that is fine.
+   */
+  it("stays down for a register with no money anywhere", () => {
+    const result = aggregateResults([
+      makeComparison({
+        employeeExternalId: "1",
+        currentGross: 0,
+        previousGross: 0,
+        currentNet: 0,
+        previousNet: 0,
+      }),
+    ]);
+
+    expect(result.grossNetUnmapped).toBe(false);
+  });
+
+  it("stays down when gross is zero but net came through", () => {
+    const result = aggregateResults([
+      makeComparison({
+        employeeExternalId: "1",
+        currentGross: 0,
+        previousGross: 0,
+        currentNet: 4000,
+        previousNet: 4000,
+        componentDeltas: [
+          {
+            component: "base_salary",
+            previousValue: 5000,
+            currentValue: 5000,
+            absoluteDiff: 0,
+            percentageDiff: 0,
+          },
+        ],
+      }),
+    ]);
+
+    expect(result.grossNetUnmapped).toBe(false);
+  });
+});

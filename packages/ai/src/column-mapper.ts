@@ -1,4 +1,5 @@
 import type { AiColumnSuggestion } from "@saas/types";
+import { suggestIdentityRole } from "@saas/payroll-core";
 import { callClaude, isAiAvailable } from "./client";
 import { COLUMN_MAPPER_SYSTEM_PROMPT } from "./column-mapper/prompts";
 
@@ -85,16 +86,6 @@ const RULE_MAP: Record<string, string> = {
   pf: "pension_deduction",
 };
 
-// `satisfies` rather than a `Record<string, …>` annotation: the annotation adds an
-// index signature, which under noUncheckedIndexedAccess makes every ROLE_KEYS.x
-// possibly undefined. This keeps the literal keys and still checks the values.
-const ROLE_KEYS = {
-  employee_id: ["id", "emp_id", "employee_id", "employeeid", "empid", "code", "personnel_no", "personnelno"],
-  employee_name: ["name", "employee_name", "employeename", "full_name", "fullname"],
-  department: ["dept", "department", "dept_name", "departmentname", "cost_center", "costcenter"],
-  gross_salary: ["gross", "gross_salary", "grosssalary", "gross_pay", "grosspay"],
-  net_salary: ["net", "net_salary", "netsalary", "net_pay", "netpay", "paid"],
-} satisfies Record<string, (keyof typeof RULE_MAP)[]>;
 
 function normalizeHeader(h: string): string {
   return h.trim().toLowerCase().replace(/[^a-z0-9_]/g, "_").replace(/_+/g, "_").replace(/^_|_$/g, "");
@@ -110,11 +101,20 @@ function ruleBasedMapping(headers: string[]): AiColumnSuggestion {
       ? `Header "${header}" matches known pattern "${normalized}" -> ${suggestedComponent}`
       : `Header "${header}" did not match any known pattern, defaulting to other_allowance`;
 
-    const isEmployeeId = ROLE_KEYS.employee_id.includes(normalized as any);
-    const isEmployeeName = ROLE_KEYS.employee_name.includes(normalized as any);
-    const isDepartment = ROLE_KEYS.department.includes(normalized as any);
-    const isGrossSalary = ROLE_KEYS.gross_salary.includes(normalized as any);
-    const isNetSalary = ROLE_KEYS.net_salary.includes(normalized as any);
+    /**
+     * One vocabulary, shared with the upload wizard. This file used to keep
+     * its own `ROLE_KEYS` list, wider than the wizard's six-string table and
+     * able to catch `Net Pay` — but it is not the path the wizard takes, so a
+     * register with that header still imported with net 0 on every row. Two
+     * lists for one question is how that happened; there is one now, and its
+     * gross/net half is the classifier's own `totalColumnSide`.
+     */
+    const identity = suggestIdentityRole(header);
+    const isEmployeeId = identity === "employee_id";
+    const isEmployeeName = identity === "employee_name";
+    const isDepartment = identity === "department";
+    const isGrossSalary = identity === "gross_salary";
+    const isNetSalary = identity === "net_salary";
 
     return {
       sourceColumn: header,

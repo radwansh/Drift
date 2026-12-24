@@ -48,6 +48,7 @@ import type { PeriodType } from "@saas/types";
 import {
   isAustralianCompany,
   suggestColumnRole,
+  suggestIdentityRole,
   type Category,
   type PeriodField,
   type SnapshotField,
@@ -524,6 +525,26 @@ export function UploadModal({ open, onOpenChange, defaults }: UploadModalProps) 
     enabled: open,
   });
   const australian = isAustralianCompany(companyQuery.data ?? null);
+  /**
+   * **The company's currency, for every call this modal makes.**
+   *
+   * All four of them — both data checks and both imports — sent the literal
+   * `"USD"`. The server stores `detectedCurrency ?? input.currencyCode`, and
+   * `detectedCurrency` comes from a currency *column* in the file, which most
+   * registers do not have. So an Australian company's periods were all
+   * written as USD.
+   *
+   * Nothing then agreed about the money. The comparison reads the company
+   * (`comparisons.ts`: `company?.currencyCode`) and said AUD; the annual view
+   * prefers the company's currency only when the year's periods carry it and
+   * otherwise falls back to the most frequent stored one, so it said USD —
+   * two screens labelling one register in two currencies.
+   *
+   * `batchCurrency` already read this for the batch table's display. It was
+   * the only place that did, which is why the table looked right while the
+   * rows it described were being written as dollars.
+   */
+  const companyCurrency = companyQuery.data?.currencyCode ?? "USD";
   const [importError, setImportError] = useState<string | null>(null);
   const [importResult, setImportResult] = useState<{
     employeeCount: number;
@@ -629,25 +650,35 @@ export function UploadModal({ open, onOpenChange, defaults }: UploadModalProps) 
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const simulateAiSuggestions = useCallback((headers: string[], isAustralian: boolean) => {
-    const identifierHeaders: Record<string, Partial<ColumnMappingState>> = {
-      "Employee ID": { isEmployeeId: true },
-      "Employee Name": { isEmployeeName: true },
-      "Full Name": { isEmployeeName: true },
-      Department: { isDepartment: true },
-      "Gross Salary": { isGrossSalary: true },
-      "Net Salary": { isNetSalary: true },
-    };
-
     const result = headers.map((header) => {
       const trimmed = header.trim();
-      const ident = identifierHeaders[trimmed] ?? {};
-      const isIdent = !!(
-        ident.isEmployeeId ||
-        ident.isEmployeeName ||
-        ident.isDepartment ||
-        ident.isGrossSalary ||
-        ident.isNetSalary
-      );
+      /**
+       * `suggestIdentityRole` replaced a table of six literal strings here —
+       * `"Employee ID"`, `"Employee Name"`, `"Full Name"`, `"Department"`,
+       * `"Gross Salary"`, `"Net Salary"`. An exact match is a vocabulary of
+       * one spelling: a register whose totals are named `Gross Earnings` and
+       * `Net Pay` had neither recognised, so `processUpload` stored gross 0
+       * and net 0 for every row and nothing complained. The comparison then
+       * called all 1,030 matched people "unchanged" and the pay-run-cost card
+       * showed employer super alone.
+       *
+       * One shared vocabulary now, in `@saas/payroll-core`, whose gross/net
+       * half is the classifier's own `totalColumnSide`.
+       */
+      const identity = suggestIdentityRole(trimmed, { australian: isAustralian });
+      const ident: Partial<ColumnMappingState> =
+        identity === "employee_id"
+          ? { isEmployeeId: true }
+          : identity === "employee_name"
+            ? { isEmployeeName: true }
+            : identity === "department"
+              ? { isDepartment: true }
+              : identity === "gross_salary"
+                ? { isGrossSalary: true }
+                : identity === "net_salary"
+                  ? { isNetSalary: true }
+                  : {};
+      const isIdent = identity !== null;
       // Step 9: an identifier header wins, then a record role, then pay. The
       // admin confirms whatever this picks in the mapping step.
       const role = isIdent ? null : suggestColumnRole(trimmed, { australian: isAustralian });
@@ -832,7 +863,7 @@ export function UploadModal({ open, onOpenChange, defaults }: UploadModalProps) 
         const result = await checkData.mutateAsync({
           rows: fileData ? rowsFromData(fileData) : [],
           mappings,
-          currencyCode: "USD",
+          currencyCode: companyCurrency,
           controlTotalGross: parseControlTotal(controlGross),
           controlTotalNet: parseControlTotal(controlNet),
           // The same dates the import will use, so the check reports on the
@@ -1053,7 +1084,7 @@ export function UploadModal({ open, onOpenChange, defaults }: UploadModalProps) 
           const result = await checkData.mutateAsync({
             rows: rowsFromData(entry.data),
             mappings,
-            currencyCode: "USD",
+            currencyCode: companyCurrency,
             // Control totals are per file and a batch has none typed, so
             // they are sent as null rather than as the single-file boxes'
             // values, which belong to a different register.
@@ -1131,7 +1162,7 @@ export function UploadModal({ open, onOpenChange, defaults }: UploadModalProps) 
             // server and reported on its row, where the admin can land it on
             // its own and say what kind of run it is.
             runKind: undefined,
-            currencyCode: "USD",
+            currencyCode: companyCurrency,
             filename: entry.name,
             controlTotalGross: null,
             controlTotalNet: null,
@@ -1190,7 +1221,7 @@ export function UploadModal({ open, onOpenChange, defaults }: UploadModalProps) 
          * and not a guessed "regular".
          */
         runKind: runKind ?? undefined,
-        currencyCode: "USD",
+        currencyCode: companyCurrency,
         filename: fileName ?? "unknown",
         controlTotalGross: parseControlTotal(controlGross),
         controlTotalNet: parseControlTotal(controlNet),
@@ -1426,8 +1457,20 @@ export function UploadModal({ open, onOpenChange, defaults }: UploadModalProps) 
     return "";
   })();
 
-  /** The currency the check read off the register, for every figure in step 4. */
-  const checkCurrency = validationResult?.detectedCurrency ?? "USD";
+  /**
+   * The currency every figure in step 4 is printed in.
+   *
+   * **The same fallback chain the server stores by**, deliberately:
+   * `payrollPeriods.ingest` writes `detectedCurrency ?? input.currencyCode`,
+   * so reading the company here means the admin confirms the figures in the
+   * currency they will be saved in.
+   *
+   * It fell back to a literal `"USD"`, and `detectedCurrency` needs a currency
+   * *column* in the file, which most registers do not have — so an Australian
+   * register showed the admin "USD 11,312,550.04" on the one screen where the
+   * gross and the net are read before confirming the import.
+   */
+  const checkCurrency = validationResult?.detectedCurrency ?? companyCurrency;
 
   /**
    * The currency the batch table prints in (review PR 12.4).
@@ -1438,7 +1481,7 @@ export function UploadModal({ open, onOpenChange, defaults }: UploadModalProps) 
    * `USD 1,234.56` and never `$1,234.56`, which is the point of using it here
    * rather than `toFixed`.
    */
-  const batchCurrency = companyQuery.data?.currencyCode ?? "USD";
+  const batchCurrency = companyCurrency;
 
   /**
    * Review 3.2, point 4: with a money column unplaced, neither identity was
