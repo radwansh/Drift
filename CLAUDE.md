@@ -232,6 +232,8 @@ So an Australian construction register of 1,084 people imported with **gross 0 a
 
 **A zero-valued `actual` period is drawn, not left blank.** `annual-periods-chart.tsx` gives a `missing` slot a full-height hatched background precisely because a zero-height bar is invisible — and an `actual` slot worth zero was just as invisible. With gross and net unmapped every actual period was zero on the chart's default metric, so the only marks left were the hatched months nobody had uploaded: the chart read as though the uploaded months were the missing ones. A two-pixel baseline stub in the bar's own colour now marks it.
 
+**A period cannot be deleted once it has been compared.** Everything else cascades from `payroll_periods` — `employee_snapshots`, `period_component_totals`, `payday_super_*`, `anomaly_reviews` — but `comparison_runs.current_period_id` and `.previous_period_id` carry no `onDelete` rule, so `payrollPeriods.delete` and `.deleteAll` (the "Clear All" button) fail with `update or delete on table "payroll_periods" violates foreign key constraint "comparison_runs_previous_period_id_payroll_periods_id_fk"` — rendered verbatim on the periods list, which prints `{error.message}`. **Nothing in the product deletes a comparison run**: there is no delete procedure on `routers/comparisons.ts` and no `DELETE FROM comparison_runs` anywhere in the repo, so clearing a company's payroll needs SQL on that table first (`comparison_results` and `export_history` cascade from it, so the runs are the only row to name). Whether that becomes a cascade or a procedure is a migration-shaped decision, not a tidy-up; `docs/TIDEWELL_AU_FIX_PLAN.md` section 9 is the runbook that works around it.
+
 
 #### The marketing pages bypass Clerk entirely
 

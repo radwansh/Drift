@@ -395,3 +395,169 @@ Still outstanding, and needing the real database: the full 24-register
 re-upload, the FY2024-25 totals, the ~180 warnings across 23 comparisons, and
 the chart drawn solid on both metrics.
 
+---
+
+## 9. Re-upload runbook
+
+The 24 periods in production hold gross 0 and net 0 on every row. **They
+cannot be migrated** — `processUpload` wrote `grossMapping ? … : 0`, so the
+source values were never stored and there is nothing to recompute from. The
+registers have to be deleted and uploaded again.
+
+### 9.1 Before you start
+
+**No migration ships with this change.** Nothing under
+`packages/db/src/migrations` is touched, so `migrate-production.yml` does
+**not** need dispatching and `/api/schema-status` should answer 200 throughout.
+Check it once after the deploy anyway — it is the thing to check after any
+deploy, and a 503 here would mean something unrelated is pending.
+
+```
+GET https://www.clarivo-app.com/api/schema-status
+```
+
+Confirm the deploy actually carries the fix before deleting anything. The
+cheapest check is a register header: open the upload wizard on any file whose
+gross column is named `Gross Earnings` and confirm step 3 marks it as the gross
+identity rather than leaving it unmapped. **If it does not, stop** — deleting
+the periods first would leave the company with no data and no way to reload it
+correctly.
+
+### 9.2 The blocker: periods cannot be deleted while comparisons reference them
+
+Every dependent table cascades from `payroll_periods` — `employee_snapshots`,
+`period_component_totals`, `payday_super_*`, `anomaly_reviews` — **except
+`comparison_runs`**, whose two period columns carry no `onDelete` rule
+(`packages/db/src/schema/comparisonRuns.ts:9-10`). Verified against a real
+Postgres, not read off the schema: `payrollPeriods.delete` fails with
+
+```
+update or delete on table "payroll_periods" violates foreign key constraint
+"comparison_runs_previous_period_id_payroll_periods_id_fk" on table "comparison_runs"
+```
+
+and `payroll-periods/page.tsx:285` renders `{error.message}` verbatim, so that
+sentence is what the admin reads on screen. `deleteAll` — the "Clear All"
+button — fails the same way.
+
+**Nothing in the product deletes a comparison run.** There is no delete
+procedure on `routers/comparisons.ts` and no `DELETE FROM comparison_runs`
+anywhere in the repo. So the runs must go first, in SQL, before either button
+will work.
+
+`comparison_results` and `export_history` cascade from `comparison_runs`, so
+deleting the runs is enough; nothing else needs naming.
+
+### 9.3 Delete
+
+Take the company id first and use it in every statement — **never run these
+unscoped.** The preview and development environments share one `DATABASE_URL`,
+so an unscoped delete here reaches whatever preview serves.
+
+```sql
+SELECT id, name, currency_code FROM companies WHERE name ILIKE '%tidewell%';
+```
+
+Then, in one transaction so a half-deleted company cannot be served:
+
+```sql
+BEGIN;
+
+-- Runs first: they are the only thing that does not cascade.
+DELETE FROM comparison_runs WHERE company_id = '<company-id>';
+
+-- Then the periods. Snapshots, per-period totals, Payday Super rows and
+-- anomaly reviews all cascade from here.
+DELETE FROM payroll_periods WHERE company_id = '<company-id>';
+
+-- Expect 0 and 0.
+SELECT
+  (SELECT count(*) FROM payroll_periods WHERE company_id = '<company-id>') AS periods,
+  (SELECT count(*) FROM comparison_runs WHERE company_id = '<company-id>') AS runs;
+
+COMMIT;
+```
+
+Once the runs are gone, "Clear All" in the UI would also work for the periods —
+use whichever you prefer for the second statement. The runs still need SQL.
+
+**Leave these alone:**
+
+- `component_categories` — the company's own answers about what a component
+  is. They outlive the registers, and the resolver reads them on the next
+  upload.
+- `annual_insight_caches` — keyed on `dataHash`, so it invalidates itself when
+  the data changes. Clearing it only buys a regenerated narrative.
+- `company_column_mappings` — the wizard does **not** pre-apply saved mappings;
+  it derives them fresh from `suggestIdentityRole` on every upload, so there is
+  no stale `ignore` on `Gross Earnings` waiting to be reused.
+- `companies.settings` — currency, fiscal start, tolerances and the plan.
+  Confirm `currency_code` is `AUD` while you are in there; if it is not, fix it
+  **before** uploading, since `payrollPeriods.ingest` stores
+  `detectedCurrency ?? input.currencyCode` and these files carry no currency
+  column.
+
+### 9.4 Upload
+
+24 files, July 2024 to June 2026, in `registers/`. Every name carries its
+dates (`tidewell_payroll_2024_07_july.csv`), and `planBatch` prefers a file's
+own name over its position in the sequence, so order does not matter — but
+upload in date order anyway, so the gap report reads sensibly if one fails.
+
+Multi-file upload takes several at once. Four batches of six keeps each data
+check readable; the whole year in one go also works. Checks and imports carry
+on past a failure, so one bad file does not strand the rest.
+
+At **step 3**, on the first file, confirm:
+
+| Column | Expected |
+|---|---|
+| `Employee ID` | employee id |
+| `Employee Name` | employee name |
+| `Department` | department |
+| `Gross Earnings` | **gross pay** |
+| `Net Pay` | **net pay** |
+
+If either total column is unmapped, step 4 now raises an **error** naming it
+and Next is disabled — that is the gate working. Map it and continue.
+
+At **step 4**, on the July file, confirm the figures read **AUD** and not USD,
+and that gross is `9,950,808.04` rather than `0.00`.
+
+### 9.5 Verify
+
+Already verified locally against a real Postgres for Jul and Aug 2024 (see
+§8). Against production, after all 24 are in:
+
+| Where | Check | Expected |
+|---|---|---|
+| Periods list | row count | 24, all `ready` |
+| Periods list | reconciliation badge | passing on all 24 |
+| Dashboard, Aug vs Jul 2024 | pay run cost | gross 9,950,808.04 → 11,312,550.04 |
+| | employees affected | ~1,089, not 0 |
+| | largest increase / decrease | a named person, not "None" |
+| | top driver | Performance Bonus, ~+1,245,719 |
+| | currency | AUD |
+| Annual salaries, FY2024-25 | gross | AUD 140,293,587.99 |
+| | employer super | AUD 13,791,650.69 |
+| | total employment cost | AUD 154,085,238.68 |
+| | earnings balance | ≈ 0, not −31,888,929.43 |
+| | unreconciled balance | ≈ 0 |
+| | both rate cards | a percentage, not an em dash |
+| | currency | AUD |
+| Periods chart | paid months | solid bars on **both** Gross and Net |
+| Across the 23 comparisons | warning volume | ~180 |
+
+The annual summary is memoised for 30 seconds per instance, so give it that
+long before concluding a figure is still wrong.
+
+**If the pay-run-cost card says "Employer costs only"**, `grossNetUnmapped` is
+set: a register went in with its totals unmapped. Find it on the periods list by
+a gross of 0 and re-upload that one.
+
+### 9.6 Rollback
+
+There is nothing to roll back to — the old rows were wrong. If an upload goes
+wrong partway, delete the periods written so far (§9.3, which needs no run
+deletion if no comparison has been run yet) and start again. Keep the 24 source
+files until §9.5 passes.
