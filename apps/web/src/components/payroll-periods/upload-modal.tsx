@@ -1457,8 +1457,20 @@ export function UploadModal({ open, onOpenChange, defaults }: UploadModalProps) 
     return "";
   })();
 
-  /** The currency the check read off the register, for every figure in step 4. */
-  const checkCurrency = validationResult?.detectedCurrency ?? "USD";
+  /**
+   * The currency every figure in step 4 is printed in.
+   *
+   * **The same fallback chain the server stores by**, deliberately:
+   * `payrollPeriods.ingest` writes `detectedCurrency ?? input.currencyCode`,
+   * so reading the company here means the admin confirms the figures in the
+   * currency they will be saved in.
+   *
+   * It fell back to a literal `"USD"`, and `detectedCurrency` needs a currency
+   * *column* in the file, which most registers do not have — so an Australian
+   * register showed the admin "USD 11,312,550.04" on the one screen where the
+   * gross and the net are read before confirming the import.
+   */
+  const checkCurrency = validationResult?.detectedCurrency ?? companyCurrency;
 
   /**
    * The currency the batch table prints in (review PR 12.4).

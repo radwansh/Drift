@@ -367,3 +367,31 @@ outlier, and the seven false duplicate-payment criticals on new starters);
 net-change flag, so it could not have fired at all against the current data.
 
 Keep `ANSWER_KEY.md` away from anyone being shown a demo.
+### Verified, 24 December 2026
+
+Jul and Aug 2024 were ingested through `payrollPeriods.ingest` against a real
+Postgres (PGlite), with the mappings the wizard's own `suggestIdentityRole`
+produces for the real 42-header row — no hand-mapping anywhere:
+
+| Check | Result |
+|---|---|
+| Stored gross | 9,950,808.04 → 11,312,550.04 |
+| Stored currency / status | AUD, `ready`, both periods |
+| Comparison currency | AUD |
+| `summary.grossNetUnmapped` | `false` |
+| Employees affected | **1,089** — 384 increased, 553 decreased, 93 unchanged (was 0, all "unchanged") |
+| Top driver | **Performance Bonus +1,245,719** — the August bonus run, as the table above requires |
+| Annual bridge | gross 21,263,358.08, net 15,786,611.08, employer costs 2,169,972.59 |
+| Earnings balance / Unreconciled balance | **0 and 0** (was −31,888,929.43) |
+| Annual currency | AUD |
+
+The test is not committed: it reads the registers from outside the repo, so it
+cannot run in CI or on another machine. What *is* committed covers the same
+chain on fixtures — `provision-and-ingest.test.ts` asserts that `ingest`
+refuses an unmapped total column, writes no period when it refuses, and stores
+10,502.30 / 7,909.30 rather than 0 / 0 once mapped.
+
+Still outstanding, and needing the real database: the full 24-register
+re-upload, the FY2024-25 totals, the ~180 warnings across 23 comparisons, and
+the chart drawn solid on both metrics.
+

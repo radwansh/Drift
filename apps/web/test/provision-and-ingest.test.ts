@@ -782,3 +782,130 @@ describe("step 2: a stored period carrying a duplicate ID refuses at comparison 
     expect(runs.rows.map((r) => (r as { status: string }).status)).toEqual(["error"]);
   });
 });
+
+/**
+ * **A register whose own total columns are unmapped never becomes a period.**
+ *
+ * The acceptance criterion for the Tidewell failure, at the level that
+ * actually decides it. `validateRows` raising an error is only half: what
+ * refuses the import is `payrollPeriods.ingest` reading `validation.valid`,
+ * and a gate tested only through the validator would still pass if that wiring
+ * came loose.
+ *
+ * The register's totals are named `Gross Earnings` and `Net Pay`. The wizard
+ * matched gross and net against six literal strings, so neither was flagged
+ * and `processUpload` wrote `grossMapping ? … : 0` — 1,084 rows at gross 0 and
+ * net 0, with no error raised anywhere.
+ */
+function auSheet(flagIdentities: boolean) {
+  // Balanced to the cent: the earnings sum to Gross Earnings, and gross minus
+  // PAYG equals Net Pay. Anything else is refused by the reconciliation gate,
+  // which is a different test.
+  const employee = (id: string) => ({
+    "Employee ID": id,
+    "Base Pay": "8913.43",
+    "Overtime (1.5x)": "1588.87",
+    "Gross Earnings": "10502.30",
+    "PAYG Withholding": "-2593.00",
+    "Net Pay": "7909.30",
+  });
+
+  const col = (sourceColumn: string, over: Record<string, unknown> = {}) => ({
+    sourceColumn,
+    mappedComponent: "",
+    isEmployeeId: false,
+    isEmployeeName: false,
+    isDepartment: false,
+    isGrossSalary: false,
+    isNetSalary: false,
+    ...over,
+  });
+
+  return {
+    rows: [employee("TW-100001"), employee("TW-100002")],
+    mappings: [
+      col("Employee ID", { isEmployeeId: true }),
+      col("Base Pay", { mappedComponent: "base_salary" }),
+      col("Overtime (1.5x)", { mappedComponent: "overtime" }),
+      col("Gross Earnings", flagIdentities ? { isGrossSalary: true } : { mappedComponent: "ignore" }),
+      col("PAYG Withholding", { mappedComponent: "income_tax" }),
+      col("Net Pay", flagIdentities ? { isNetSalary: true } : { mappedComponent: "ignore" }),
+    ],
+  };
+}
+
+describe("an unmapped total column never becomes a period", () => {
+  it("refuses the register, naming both columns", async () => {
+    await ensureUser(ctx.db, "clerk_au_totals", { email: "au-totals@example.test" });
+
+    const error = await periodsCaller("clerk_au_totals")
+      .ingest({
+        ...auSheet(false),
+        periodType: "monthly",
+        periodStart: "2024-07-01",
+        periodEnd: "2024-07-31",
+        currencyCode: "AUD",
+        filename: "july.csv",
+      })
+      .catch((e: Error) => e);
+
+    expect(error).toBeInstanceOf(Error);
+    const message = (error as Error).message;
+    // `ingest` reports a count and the first problem, as it does for every
+    // error type; the admin reads the full list in the step-4 data check, which
+    // `upload-validate.test.ts` pins. Two problems means both columns were
+    // raised, not just the one the message happens to name.
+    expect(message).toContain("2 problem(s)");
+    expect(message).toContain("Gross Earnings");
+  });
+
+  it("writes nothing when it refuses", async () => {
+    const user = await ensureUser(ctx.db, "clerk_au_nothing", {
+      email: "au-nothing@example.test",
+    });
+
+    await periodsCaller("clerk_au_nothing")
+      .ingest({
+        ...auSheet(false),
+        periodType: "monthly",
+        periodStart: "2024-07-01",
+        periodEnd: "2024-07-31",
+        currencyCode: "AUD",
+        filename: "july.csv",
+      })
+      .catch(() => undefined);
+
+    // A period at gross 0 is worse than no period: it reads as a payroll.
+    const periods = await ctx.db.execute(
+      sql`SELECT count(*)::int AS n FROM payroll_periods WHERE company_id = ${user.companyId}`,
+    );
+    expect((periods.rows[0] as { n: number }).n).toBe(0);
+  });
+
+  it("accepts the same register once both are mapped, with its real totals", async () => {
+    await ensureUser(ctx.db, "clerk_au_mapped", { email: "au-mapped@example.test" });
+
+    const result = await periodsCaller("clerk_au_mapped").ingest({
+      ...auSheet(true),
+      periodType: "monthly",
+      periodStart: "2024-07-01",
+      periodEnd: "2024-07-31",
+      currencyCode: "AUD",
+      filename: "july.csv",
+    });
+
+    expect(result.employeeCount).toBe(2);
+    expect(result.totalGross).toBeCloseTo(21_004.6, 2);
+
+    const snapshots = await ctx.db.execute(sql`
+      SELECT gross_salary AS "gross", net_salary AS "net"
+      FROM employee_snapshots WHERE payroll_period_id = ${result.periodId}
+      ORDER BY employee_external_id
+    `);
+    // The whole defect in one assertion: these were 0 and 0.
+    for (const row of snapshots.rows as { gross: string; net: string }[]) {
+      expect(Number(row.gross)).toBeCloseTo(10_502.3, 2);
+      expect(Number(row.net)).toBeCloseTo(7_909.3, 2);
+    }
+  });
+});
